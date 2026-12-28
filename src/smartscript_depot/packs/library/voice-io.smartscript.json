@@ -1,0 +1,165 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "extends": "depot://bases/3gear-core",
+  "uri": "depot://library/voice-io",
+  "name": "Voice IO Contracts",
+  "version": "1.0.0",
+  "description": "Pluggable local-first S0 audio interface contracts covering WakeWordDetector, VadSegmenter, SttBackend, TtsBackend, AudioFrame, and VoiceSessionPipeline.",
+  "abilities": [
+    "s0_local"
+  ],
+  "gears": {
+    "s0": {
+      "ability": "s0_local",
+      "purpose": "Define deterministic, pluggable, local-first audio pipeline interfaces with zero cloud coupling.",
+      "contracts": {
+        "AudioFrame": {
+          "fields": [
+            "pcm_bytes",
+            "sample_rate_hz",
+            "channels",
+            "frame_ms",
+            "sequence_id",
+            "timestamp_ms"
+          ]
+        },
+        "WakeWordDetector": {
+          "methods": [
+            "detect(frame: AudioFrame) -> WakeEvent | None",
+            "reset() -> None"
+          ]
+        },
+        "VadSegmenter": {
+          "methods": [
+            "push(frame: AudioFrame) -> SpeechSegment | None",
+            "flush() -> SpeechSegment | None",
+            "reset() -> None"
+          ]
+        },
+        "SttBackend": {
+          "methods": [
+            "transcribe(segment: SpeechSegment) -> TranscriptChunk",
+            "supports_streaming() -> bool"
+          ]
+        },
+        "TtsBackend": {
+          "methods": [
+            "synthesize(text: str, voice_profile: dict) -> AudioStream",
+            "cancel(stream_id: str) -> bool"
+          ]
+        },
+        "VoiceSessionPipeline": {
+          "components": [
+            "WakeWordDetector",
+            "VadSegmenter",
+            "SttBackend",
+            "TtsBackend"
+          ],
+          "modes": [
+            "push_to_talk",
+            "wake_word",
+            "continuous_duplex"
+          ]
+        }
+      }
+    }
+  },
+  "input_schema": {
+    "type": "object",
+    "required": [
+      "mode",
+      "sample_rate_hz"
+    ],
+    "properties": {
+      "mode": {
+        "type": "string",
+        "enum": [
+          "push_to_talk",
+          "wake_word",
+          "continuous_duplex"
+        ]
+      },
+      "sample_rate_hz": {
+        "type": "integer",
+        "enum": [
+          16000,
+          24000,
+          48000
+        ]
+      },
+      "channels": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 2,
+        "default": 1
+      },
+      "frame_ms": {
+        "type": "integer",
+        "enum": [
+          10,
+          20,
+          30
+        ],
+        "default": 20
+      },
+      "local_only": {
+        "type": "boolean",
+        "default": true
+      }
+    }
+  },
+  "output_schema": {
+    "type": "object",
+    "required": [
+      "session_id",
+      "pipeline_state",
+      "active_contracts"
+    ],
+    "properties": {
+      "session_id": {
+        "type": "string"
+      },
+      "pipeline_state": {
+        "type": "string",
+        "enum": [
+          "idle",
+          "listening_wake",
+          "capturing_speech",
+          "transcribing",
+          "speaking",
+          "interrupted"
+        ]
+      },
+      "active_contracts": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "enum": [
+            "AudioFrame",
+            "WakeWordDetector",
+            "VadSegmenter",
+            "SttBackend",
+            "TtsBackend",
+            "VoiceSessionPipeline"
+          ]
+        }
+      },
+      "transcript_text": {
+        "type": "string"
+      },
+      "audio_stream_id": {
+        "type": "string"
+      }
+    }
+  },
+  "tags": [
+    "library",
+    "voice-io",
+    "s0-local",
+    "audio-contracts",
+    "stt",
+    "tts",
+    "vad",
+    "wake-word"
+  ]
+}

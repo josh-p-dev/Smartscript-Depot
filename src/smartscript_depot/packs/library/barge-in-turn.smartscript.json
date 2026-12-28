@@ -1,0 +1,176 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "extends": "depot://bases/3gear-core",
+  "uri": "depot://library/barge-in-turn",
+  "name": "Barge-In Turn",
+  "version": "1.0.0",
+  "description": "Concise spoken response formatter paired with an async non-cancelling background-job handoff state machine supporting <50ms TTS interrupt while background work continues.",
+  "abilities": [
+    "s0_local",
+    "s1_gate",
+    "s2_fast"
+  ],
+  "gears": {
+    "s0": {
+      "ability": "s0_local",
+      "purpose": "Enforce sub-50ms TTS barge-in interrupt, preserve background job handles without cancellation, and transition the turn state machine deterministically.",
+      "max_interrupt_latency_ms": 50,
+      "state_machine": {
+        "states": [
+          "idle",
+          "speaking",
+          "interrupted",
+          "listening",
+          "handoff_background",
+          "awaiting_completion"
+        ],
+        "transitions": [
+          {
+            "from": "speaking",
+            "event": "user_barge_in",
+            "to": "interrupted",
+            "actions": [
+              "halt_tts_under_50ms",
+              "detach_not_cancel_background_jobs"
+            ]
+          },
+          {
+            "from": "interrupted",
+            "event": "capture_new_turn",
+            "to": "listening"
+          },
+          {
+            "from": "listening",
+            "event": "submit_async_work",
+            "to": "handoff_background",
+            "actions": [
+              "emit_concise_spoken_ack",
+              "track_background_job_id"
+            ]
+          },
+          {
+            "from": "handoff_background",
+            "event": "ack_complete",
+            "to": "awaiting_completion"
+          },
+          {
+            "from": "awaiting_completion",
+            "event": "background_job_done",
+            "to": "speaking"
+          }
+        ]
+      }
+    },
+    "s1": {
+      "ability": "s1_gate",
+      "purpose": "Classify barge-in events as true user interruption, backchannel acknowledgment, or noise, and detect when a response should be shortened for spoken delivery.",
+      "max_latency_ms": 120,
+      "classification_labels": [
+        "true_barge_in",
+        "backchannel",
+        "acoustic_noise"
+      ]
+    },
+    "s2": {
+      "ability": "s2_fast",
+      "purpose": "Format rich or multi-step outputs into concise spoken responses suitable for TTS playback while summarizing detached background jobs cleanly.",
+      "max_latency_ms": 900,
+      "spoken_constraints": {
+        "max_sentences": 3,
+        "avoid_markdown_syntax": true,
+        "prefer_active_voice": true
+      }
+    }
+  },
+  "input_schema": {
+    "type": "object",
+    "required": [
+      "current_state",
+      "event_type"
+    ],
+    "properties": {
+      "current_state": {
+        "type": "string",
+        "enum": [
+          "idle",
+          "speaking",
+          "interrupted",
+          "listening",
+          "handoff_background",
+          "awaiting_completion"
+        ]
+      },
+      "event_type": {
+        "type": "string",
+        "enum": [
+          "user_barge_in",
+          "capture_new_turn",
+          "submit_async_work",
+          "ack_complete",
+          "background_job_done"
+        ]
+      },
+      "response_text": {
+        "type": "string"
+      },
+      "active_background_job_ids": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  "output_schema": {
+    "type": "object",
+    "required": [
+      "next_state",
+      "tts_interrupted",
+      "background_jobs_cancelled",
+      "spoken_text"
+    ],
+    "properties": {
+      "next_state": {
+        "type": "string",
+        "enum": [
+          "idle",
+          "speaking",
+          "interrupted",
+          "listening",
+          "handoff_background",
+          "awaiting_completion"
+        ]
+      },
+      "tts_interrupted": {
+        "type": "boolean"
+      },
+      "interrupt_latency_ms": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 50
+      },
+      "background_jobs_cancelled": {
+        "type": "boolean",
+        "const": false
+      },
+      "preserved_job_ids": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "spoken_text": {
+        "type": "string"
+      }
+    }
+  },
+  "tags": [
+    "library",
+    "voice",
+    "barge-in",
+    "tts-interrupt",
+    "async-handoff",
+    "state-machine",
+    "3gear"
+  ]
+}

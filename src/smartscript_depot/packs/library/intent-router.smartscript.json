@@ -1,0 +1,180 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "extends": "depot://bases/3gear-core",
+  "uri": "depot://library/intent-router",
+  "name": "Intent Router",
+  "version": "1.0.0",
+  "description": "S0 input normalization plus calibrated S1 (<180ms) intent classification across pluggable app skills with S2 escalation on ambiguity.",
+  "abilities": [
+    "s0_local",
+    "s1_gate",
+    "s2_fast"
+  ],
+  "gears": {
+    "s0": {
+      "ability": "s0_local",
+      "purpose": "Normalize raw utterances or text commands, strip filler tokens, extract explicit skill prefixes, and match deterministic fast-path rules before invoking any learned gate.",
+      "max_latency_ms": 15,
+      "steps": [
+        "trim_and_normalize_whitespace",
+        "collapse_repeated_filler_tokens",
+        "extract_explicit_skill_prefix",
+        "check_deterministic_keyword_overrides"
+      ],
+      "fallback_behavior": "pass_to_s1"
+    },
+    "s1": {
+      "ability": "s1_gate",
+      "purpose": "Calibrated sub-180ms intent classifier routing normalized inputs across registered pluggable app skills.",
+      "max_latency_ms": 180,
+      "confidence_threshold": 0.78,
+      "ambiguity_margin": 0.12,
+      "escalation_triggers": [
+        "top_confidence_below_threshold",
+        "margin_between_top_two_below_ambiguity_margin",
+        "multi_intent_conjunction_detected",
+        "unknown_skill_domain"
+      ],
+      "output_fields": [
+        "selected_skill_id",
+        "intent_label",
+        "confidence",
+        "candidates",
+        "escalate_to_s2"
+      ]
+    },
+    "s2": {
+      "ability": "s2_fast",
+      "purpose": "Resolve ambiguous, multi-intent, or low-confidence utterances into an ordered skill dispatch plan with slot extraction.",
+      "max_latency_ms": 1200,
+      "invoked_only_on": [
+        "s1_escalation",
+        "explicit_disambiguation_request"
+      ],
+      "output_fields": [
+        "dispatch_plan",
+        "resolved_slots",
+        "clarification_prompt",
+        "rationale_summary"
+      ]
+    }
+  },
+  "input_schema": {
+    "type": "object",
+    "required": [
+      "utterance",
+      "available_skills"
+    ],
+    "properties": {
+      "utterance": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Raw user utterance or text command to route."
+      },
+      "available_skills": {
+        "type": "array",
+        "minItems": 1,
+        "items": {
+          "type": "object",
+          "required": [
+            "skill_id",
+            "description"
+          ],
+          "properties": {
+            "skill_id": {
+              "type": "string"
+            },
+            "description": {
+              "type": "string"
+            },
+            "example_intents": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      "session_context": {
+        "type": "object",
+        "description": "Optional active skill, recent turn summary, and locale metadata."
+      }
+    }
+  },
+  "output_schema": {
+    "type": "object",
+    "required": [
+      "selected_skill_id",
+      "intent_label",
+      "confidence",
+      "gear_used"
+    ],
+    "properties": {
+      "selected_skill_id": {
+        "type": "string"
+      },
+      "intent_label": {
+        "type": "string"
+      },
+      "confidence": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1
+      },
+      "gear_used": {
+        "type": "string",
+        "enum": [
+          "s0_local",
+          "s1_gate",
+          "s2_fast"
+        ]
+      },
+      "candidates": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "skill_id": {
+              "type": "string"
+            },
+            "score": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          }
+        }
+      },
+      "dispatch_plan": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "skill_id": {
+              "type": "string"
+            },
+            "slots": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "clarification_prompt": {
+        "type": "string"
+      },
+      "latency_ms": {
+        "type": "number",
+        "minimum": 0
+      }
+    }
+  },
+  "tags": [
+    "library",
+    "routing",
+    "intent",
+    "s1-gate",
+    "pluggable-skills",
+    "3gear"
+  ]
+}
