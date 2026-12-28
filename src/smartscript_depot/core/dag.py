@@ -75,9 +75,11 @@ class DagManifest:
     params: dict[str, Any] = field(default_factory=dict)
     steps: list[DagNode] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
+    maturity: dict[str, Any] | None = None
+    expr: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result: dict[str, Any] = {
             "schema_version": self.schema_version,
             "id": self.id,
             "name": self.name,
@@ -90,6 +92,11 @@ class DagManifest:
             "steps": [step.to_dict() for step in self.steps],
             "metadata": copy.deepcopy(self.metadata),
         }
+        if self.maturity is not None:
+            result["maturity"] = copy.deepcopy(self.maturity)
+        if self.expr is not None:
+            result["expr"] = copy.deepcopy(self.expr)
+        return result
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> DagManifest:
@@ -118,6 +125,13 @@ class DagManifest:
         if isinstance(raw_mixins, str):
             raw_mixins = [raw_mixins]
 
+        raw_maturity = data.get("maturity")
+        if raw_maturity is not None and not isinstance(raw_maturity, dict):
+            raise DagValidationError("Manifest 'maturity' must be an object or null")
+        raw_expr = data.get("expr")
+        if raw_expr is not None and not isinstance(raw_expr, dict):
+            raise DagValidationError("Manifest 'expr' must be an object or null")
+
         manifest_id = str(data.get("id", ""))
         manifest_name = str(data.get("name", manifest_id))
         return cls(
@@ -132,6 +146,8 @@ class DagManifest:
             params=copy.deepcopy(dict(data.get("params") or {})),
             steps=steps,
             metadata=copy.deepcopy(dict(data.get("metadata") or {})),
+            maturity=copy.deepcopy(raw_maturity) if raw_maturity is not None else None,
+            expr=copy.deepcopy(raw_expr) if raw_expr is not None else None,
         )
 
 
@@ -175,6 +191,13 @@ def _merge_steps(base_steps: list[DagNode], overlay_steps: list[DagNode]) -> lis
 
 def deep_merge_manifests(base: DagManifest, overlay: DagManifest) -> DagManifest:
     """Deep-merge *overlay* onto *base*, preserving step order and overriding matching IDs."""
+    if isinstance(base.maturity, dict) and isinstance(overlay.maturity, dict):
+        merged_maturity: dict[str, Any] | None = _deep_merge_dicts(base.maturity, overlay.maturity)
+    else:
+        merged_maturity = copy.deepcopy(
+            overlay.maturity if overlay.maturity is not None else base.maturity
+        )
+    merged_expr = copy.deepcopy(overlay.expr if overlay.expr is not None else base.expr)
     return DagManifest(
         schema_version=overlay.schema_version or base.schema_version,
         id=overlay.id or base.id,
@@ -187,6 +210,8 @@ def deep_merge_manifests(base: DagManifest, overlay: DagManifest) -> DagManifest
         params=_deep_merge_dicts(base.params, overlay.params),
         steps=_merge_steps(base.steps, overlay.steps),
         metadata=_deep_merge_dicts(base.metadata, overlay.metadata),
+        maturity=merged_maturity,
+        expr=merged_expr,
     )
 
 
