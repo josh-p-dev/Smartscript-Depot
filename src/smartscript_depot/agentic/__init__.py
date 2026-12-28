@@ -9,7 +9,7 @@ from smartscript_depot.agentic.safety import (
     scan_prompt_injection,
     wrap_untrusted_nonce,
 )
-from smartscript_depot.agentic.toolsets import ReadOnlyCuriosityToolset, ToolSpec, Toolset
+from smartscript_depot.agentic.toolsets import ReadOnlyCuriosityToolset, Toolset, ToolSpec
 
 __all__ = [
     "AgenticEngineReceipt",

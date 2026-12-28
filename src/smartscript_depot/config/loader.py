@@ -345,7 +345,7 @@ def _probe_url(url: str, timeout: float = 2.0) -> tuple[bool, str]:
     except urllib.error.HTTPError as exc:
         # Receiving an HTTP response proves the endpoint is reachable.
         return True, f"http_{exc.code}"
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         return False, type(exc).__name__
 
 

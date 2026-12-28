@@ -102,16 +102,13 @@ def is_forbidden_path(rel_posix: str, *, for_write: bool = False) -> bool:
         return True
     if basename in FORBIDDEN_BASENAMES:
         return True
-    if pure.suffix.lower() in FORBIDDEN_EXTENSIONS:
-        return True
-
-    return False
+    return pure.suffix.lower() in FORBIDDEN_EXTENSIONS
 
 
 def resolve_safe_path(root: Path, rel_path: str, *, for_write: bool = False) -> Path:
     """Resolve ``rel_path`` under ``root``, blocking traversal and forbidden paths."""
     if not isinstance(rel_path, str):
-        raise ValueError("rel_path must be a string")
+        raise ValueError("rel_path must be a string")  # noqa: TRY004
 
     root_resolved = Path(root).resolve()
     normalized = _normalize_rel_posix(rel_path)

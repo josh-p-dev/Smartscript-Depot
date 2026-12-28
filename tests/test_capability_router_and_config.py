@@ -464,8 +464,57 @@ def test_invoke_s1_returns_calibrated_receipt_with_key(
     assert res["decision"] == "yes"
 
     assert len(transport.calls) == 1
-    assert transport.calls[0]["url"].endswith("/s1/score")
+    assert transport.calls[0]["url"] == "https://api.typesafe.ai/v1/systemone"
     assert transport.calls[0]["headers"].get("Authorization") == f"Bearer {fake_jev_key}"
+    sent = transport.calls[0]["payload"]
+    assert sent["model"] == "jev-1.16.0"
+    assert sent["state"] == {"prompt": "Rate complexity"}
+    assert sent["questions"] == {"q0": {"type": "score", "instruction": "Rate complexity"}}
+
+
+def test_invoke_s1_systemone_live_wire_format_and_base_url_normalization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_jev_key = _fake_secret("jev_")
+    monkeypatch.setenv("JEV_API_KEY", fake_jev_key)
+
+    transport = _RecordingTransport(
+        {
+            "model": "jev-1.16.0",
+            "answers": {
+                "q0": {
+                    "type": "choice",
+                    "choice": "high",
+                    "confidence": 0.97,
+                    "probabilities": {"low": 0.03, "high": 0.97},
+                }
+            },
+            "usage": {"input_tokens": 12, "output_tokens": 4},
+        }
+    )
+    jev = JevS1Client(base_url="https://api.typesafe.ai", transport=transport)
+    router = CapabilityRouter(jev_client=jev)
+
+    res = router.invoke_s1(
+        "choice",
+        "Pick priority",
+        options=["low", "high"],
+        context="production incident",
+    )
+    assert res["status"] == "ok"
+    assert res["primitive"] == "choice"
+    assert res["decision"] == "high"
+    assert res["probability"] == 0.97
+    assert isinstance(res["jev_call_id"], str) and res["jev_call_id"].startswith("jev-")
+
+    assert len(transport.calls) == 1
+    assert transport.calls[0]["url"] == "https://api.typesafe.ai/v1/systemone"
+    sent = transport.calls[0]["payload"]
+    assert sent["model"] == "jev-1.16.0"
+    assert sent["state"] == {"prompt": "Pick priority", "context": "production incident"}
+    assert sent["questions"] == {
+        "q0": {"type": "choice", "criteria": {"low": "low", "high": "high"}}
+    }
 
 
 # ---------------------------------------------------------------------------

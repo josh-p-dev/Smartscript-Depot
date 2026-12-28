@@ -27,7 +27,7 @@ def _try_create_default_router() -> Any:
         return None
     try:
         return CapabilityRouter()
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
 
 

@@ -14,8 +14,8 @@ from smartscript_depot.library.idea_distiller import (
 )
 from smartscript_depot.library.intent_router import (
     IntentRouteRequest,
-    IntentRouterSmartScript,
     IntentRouteResult,
+    IntentRouterSmartScript,
     SkillDefinition,
 )
 from smartscript_depot.library.taste_profiler import (

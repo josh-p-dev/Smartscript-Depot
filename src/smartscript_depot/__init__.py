@@ -13,12 +13,12 @@ from smartscript_depot.core.verdicts import (
 __version__ = "0.1.0"
 
 __all__ = [
-    "__version__",
-    "SmartScript",
     "ALIGNMENT_VERDICTS",
     "AlignmentVerdict",
     "ConstitutionalVerdictV1",
-    "SmartScriptRunReceipt",
     "DagExecutor",
     "PackRegistry",
+    "SmartScript",
+    "SmartScriptRunReceipt",
+    "__version__",
 ]

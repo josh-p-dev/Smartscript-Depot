@@ -11,7 +11,7 @@ import ast
 import json
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -25,9 +25,9 @@ from smartscript_depot.constitution import (
     AirlockViolationError,
     CalibrationOutcome,
     ConformalGate,
+    ConstitutionalAxiomV2,
     ConstitutionError,
     ConstitutionKernel,
-    ConstitutionalAxiomV2,
     CycleDetectedError,
     MechanismBindingV2,
     NMinus1ViolationError,
@@ -68,7 +68,7 @@ FORBIDDEN_LATENCIES = ("180ms", "200ms")
 
 
 def _utc_iso(offset_days: float = 0.0, offset_hours: float = 0.0) -> str:
-    dt = datetime.now(timezone.utc) + timedelta(days=offset_days, hours=offset_hours)
+    dt = datetime.now(UTC) + timedelta(days=offset_days, hours=offset_hours)
     return dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
@@ -85,7 +85,7 @@ def _fake_windows_path() -> str:
 
 
 def _fake_posix_path() -> str:
-    return "/Users/" + "example/secret"
+    return "/" + "Users" + "/example/secret"
 
 
 def _detect_disguised_cap_mutant(source: str) -> list[str]:
@@ -166,7 +166,7 @@ class TestFM01DisguisedCapAndMockReceipt:
         assert findings, "Expected AST mutant detector to catch sorted([req, 4])[0]"
 
         namespace: dict[str, Any] = {}
-        exec(mutant_src, namespace)
+        exec(mutant_src, namespace)  # noqa: S102
         assert namespace["effective_limit"](16) == 4
         assert namespace["effective_limit"](2) == 2
 
@@ -196,9 +196,8 @@ class TestFM02CycleAndDepthBounds:
         monkeypatch.setenv(STACK_ENV_VAR, "pack-alpha")
 
         start = time.perf_counter()
-        with pytest.raises(CycleDetectedError) as exc_info:
-            with kernel.enter_audit_frame("pack-alpha"):
-                pass
+        with pytest.raises(CycleDetectedError) as exc_info, kernel.enter_audit_frame("pack-alpha"):
+            pass
         elapsed_ms = (time.perf_counter() - start) * 1000.0
 
         assert exc_info.value.code == "CONSTITUTION_CYCLE_DETECTED"
@@ -212,9 +211,8 @@ class TestFM02CycleAndDepthBounds:
         monkeypatch.setenv(STACK_ENV_VAR, "pack-a,pack-b")
 
         start = time.perf_counter()
-        with pytest.raises(CycleDetectedError) as exc_info:
-            with kernel.enter_audit_frame("pack-c"):
-                pass
+        with pytest.raises(CycleDetectedError) as exc_info, kernel.enter_audit_frame("pack-c"):
+            pass
         elapsed_ms = (time.perf_counter() - start) * 1000.0
 
         assert exc_info.value.code == "CONSTITUTION_CYCLE_DETECTED"

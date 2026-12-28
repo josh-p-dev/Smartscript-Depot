@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 MAX_BINDING_TTL_DAYS = 90
@@ -22,8 +22,8 @@ class TemporalConstitutionError(ValueError):
 
 def _normalize_utc(dt: datetime) -> datetime:
     if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 def _parse_iso_utc(value: str, field_name: str) -> datetime:
@@ -117,7 +117,7 @@ class MechanismBindingV2:
         if self.created_utc is not None:
             ref_dt = _parse_iso_utc(self.created_utc, "created_utc")
         else:
-            ref_dt = _normalize_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
+            ref_dt = _normalize_utc(now_utc) if now_utc is not None else datetime.now(UTC)
 
         if expiry_dt - ref_dt > timedelta(days=MAX_BINDING_TTL_DAYS):
             raise TemporalConstitutionError(
@@ -164,7 +164,7 @@ class TemporalConstitutionV2:
         now_utc: datetime | None = None,
     ) -> list[dict[str, Any]]:
         """Return expired bindings formatted as sunset candidates."""
-        now = _normalize_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
+        now = _normalize_utc(now_utc) if now_utc is not None else datetime.now(UTC)
         candidates: list[dict[str, Any]] = []
         for binding in self.bindings:
             expiry_dt = _parse_iso_utc(binding.expiry_utc, "expiry_utc")
@@ -184,8 +184,8 @@ class TemporalConstitutionV2:
 
 __all__ = [
     "MAX_BINDING_TTL_DAYS",
-    "TemporalConstitutionError",
     "ConstitutionalAxiomV2",
     "MechanismBindingV2",
+    "TemporalConstitutionError",
     "TemporalConstitutionV2",
 ]

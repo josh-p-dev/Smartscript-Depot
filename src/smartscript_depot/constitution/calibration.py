@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Iterable
 
 
 @dataclass(frozen=True)
@@ -62,7 +62,7 @@ class PairedLabelCalibrationLedger:
         return error
 
     @classmethod
-    def from_pairs(cls, pairs: Iterable[tuple[float, int]]) -> "PairedLabelCalibrationLedger":
+    def from_pairs(cls, pairs: Iterable[tuple[float, int]]) -> PairedLabelCalibrationLedger:
         """Convenience constructor from an iterable of (p_hat, y_true) tuples."""
         ledger = cls()
         for p_hat, y_true in pairs:
@@ -96,9 +96,12 @@ class ConformalGate:
 
     def effective_thresholds(self) -> tuple[float, float]:
         """Return (act_threshold, hold_threshold), widened if calibration exceeds limits."""
-        if self.ledger is not None and len(self.ledger) >= self.min_samples:
-            if self.ledger.ece() > self.max_ece or self.ledger.brier_score() > self.max_brier:
-                return (self.widened_act_threshold, self.widened_hold_threshold)
+        if (
+            self.ledger is not None
+            and len(self.ledger) >= self.min_samples
+            and (self.ledger.ece() > self.max_ece or self.ledger.brier_score() > self.max_brier)
+        ):
+            return (self.widened_act_threshold, self.widened_hold_threshold)
         return (self.act_threshold, self.hold_threshold)
 
     def route(self, p_hat: float) -> str:
@@ -116,6 +119,6 @@ class ConformalGate:
 
 __all__ = [
     "CalibrationOutcome",
-    "PairedLabelCalibrationLedger",
     "ConformalGate",
+    "PairedLabelCalibrationLedger",
 ]

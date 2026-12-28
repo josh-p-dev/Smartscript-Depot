@@ -54,13 +54,11 @@ def _is_high_complexity(result: dict[str, Any]) -> bool:
     decision = result.get("decision")
     if decision is True:
         return True
-    if isinstance(decision, str) and decision.strip().lower() in (
+    return isinstance(decision, str) and decision.strip().lower() in (
         "yes",
         "complex",
         "escalate",
-    ):
-        return True
-    return False
+    )
 
 
 def _messages_to_complexity_prompt(messages: list[dict[str, Any]]) -> str:

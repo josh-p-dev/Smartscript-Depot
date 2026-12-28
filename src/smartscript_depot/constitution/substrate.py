@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
-from typing import Iterable, Mapping
+from datetime import UTC, datetime, timedelta
 
 COOLDOWN_DAYS = 14
 LATENCY_HYSTERESIS_FACTOR = 3.0
@@ -17,8 +17,8 @@ MIN_HYSTERESIS_HOURS = 24.0
 
 def _normalize_utc(dt: datetime) -> datetime:
     if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 def _parse_iso_utc(value: str) -> datetime | None:
@@ -77,7 +77,7 @@ def capture_substrate_manifest(
 
 def dedup_fingerprint(binding_id: str, trigger_id: str, target_manifest_sha256: str) -> str:
     """Compute a deterministic SHA-256 deduplication fingerprint for a trigger."""
-    raw = f"{binding_id}:{trigger_id}:{target_manifest_sha256}".encode("utf-8")
+    raw = f"{binding_id}:{trigger_id}:{target_manifest_sha256}".encode()
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -153,7 +153,7 @@ def diff_substrate_manifests(
                     (f"cost_shift:{key}", f"cost_shift:{key}:{old_cost}->{new_cost}")
                 )
 
-    now = _normalize_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
+    now = _normalize_utc(now_utc) if now_utc is not None else datetime.now(UTC)
     cooldown_window = timedelta(days=COOLDOWN_DAYS)
     ledger = cooldown_ledger or {}
 
@@ -185,12 +185,12 @@ def diff_substrate_manifests(
 
 __all__ = [
     "COOLDOWN_DAYS",
-    "LATENCY_HYSTERESIS_FACTOR",
     "COST_HYSTERESIS_FACTOR",
+    "LATENCY_HYSTERESIS_FACTOR",
     "MIN_HYSTERESIS_CALLS",
     "MIN_HYSTERESIS_HOURS",
-    "SubstrateManifestV1",
     "SubstrateDiffResult",
+    "SubstrateManifestV1",
     "capture_substrate_manifest",
     "dedup_fingerprint",
     "diff_substrate_manifests",
