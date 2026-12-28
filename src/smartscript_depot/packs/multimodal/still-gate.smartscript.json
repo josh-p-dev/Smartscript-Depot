@@ -1,0 +1,64 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "depot://multimodal/still-gate",
+  "name": "still-gate",
+  "version": "0.2.0",
+  "ability": "multimodal.still_gate",
+  "maturity": "beta",
+  "expr": {
+    "engine": "smartscript.expr.v1",
+    "allow": [
+      "status == 'ok'",
+      "status == 'INTELLIGENCE_UNAVAILABLE'"
+    ]
+  },
+  "params": {
+    "allowed_mime_types": [
+      "image/png",
+      "image/jpeg"
+    ],
+    "min_dim_px": 280,
+    "max_dim_px": 1568,
+    "model": "jev-1.16.0",
+    "api_key_env": "JEV_API_KEY",
+    "primitives": [
+      "noul",
+      "choice",
+      "score",
+      "box"
+    ]
+  },
+  "steps": [
+    {
+      "id": "validate_still_image",
+      "kind": "det",
+      "ref": "smartscript_depot.multimodal.still_gate:validate_still_image",
+      "params": {
+        "allowed_mime_types": [
+          "image/png",
+          "image/jpeg"
+        ],
+        "min_dim_px": 280,
+        "max_dim_px": 1568
+      },
+      "depends_on": [],
+      "on_error": "fail"
+    },
+    {
+      "id": "evaluate_jev_s1_still_gate",
+      "kind": "s1",
+      "ref": "smartscript_depot.multimodal.still_gate:evaluate_still_gate",
+      "params": {
+        "model": "jev-1.16.0",
+        "required_header": "TypeSafe-Danger-Zone-Images"
+      },
+      "depends_on": [
+        "validate_still_image"
+      ],
+      "on_error": "fail"
+    }
+  ],
+  "metadata": {
+    "description": "Hosted Jev S1 still-image gate supporting PNG/JPEG validation, contact-strip metadata, and noul/choice/score/box primitives."
+  }
+}
