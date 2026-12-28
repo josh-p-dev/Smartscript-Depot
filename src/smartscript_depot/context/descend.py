@@ -14,20 +14,21 @@ from __future__ import annotations
 
 import hashlib
 import heapq
+import math
 import re
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from .contracts import (
+    SIGNAL_BASES,
     ContextGrant,
     ContextNeed,
     ContextSignal,
     ContextSlice,
-    SIGNAL_BASES,
     narrow_need,
 )
 from .obsidian_store import BucketView, ObsidianVaultStore, VaultNote
@@ -143,10 +144,10 @@ def _estimate_tokens(text: str) -> int:
 
 def _format_now_iso(now: datetime | None) -> str:
     if now is None:
-        return datetime.now(timezone.utc).isoformat()
+        return datetime.now(UTC).isoformat()
     if now.tzinfo is None:
-        return now.replace(tzinfo=timezone.utc).isoformat()
-    return now.astimezone(timezone.utc).isoformat()
+        return now.replace(tzinfo=UTC).isoformat()
+    return now.astimezone(UTC).isoformat()
 
 
 def _truncate(text: str, max_len: int) -> str:
@@ -174,14 +175,15 @@ def _check_judge_destination(
                 f"Blocked judge with destination={destination!r} "
                 f"(is_remote={is_remote}) under local_only policy."
             )
-    elif processing == "approved_destinations":
-        if (is_remote or destination != "local") and (
-            destination not in approved_destinations
-        ):
-            raise DestinationPolicyError(
-                f"Blocked judge with unapproved destination={destination!r}; "
-                f"approved={sorted(approved_destinations)}."
-            )
+    elif (
+        processing == "approved_destinations"
+        and (is_remote or destination != "local")
+        and (destination not in approved_destinations)
+    ):
+        raise DestinationPolicyError(
+            f"Blocked judge with unapproved destination={destination!r}; "
+            f"approved={sorted(approved_destinations)}."
+        )
 
 
 def is_influence_permitted(slice_obj: ContextSlice, requested_use: str) -> bool:
@@ -213,11 +215,11 @@ def fence_outbound_influence(
 
 def compute_merkle_root(git_head_sha: str, file_hashes: dict[str, str]) -> str:
     """Compute a deterministic SHA-256 Merkle root over head SHA and file hashes."""
-    head_leaf = hashlib.sha256(f"HEAD\0{git_head_sha}".encode("utf-8")).hexdigest()
+    head_leaf = hashlib.sha256(f"HEAD\0{git_head_sha}".encode()).hexdigest()
     leaves: list[str] = [head_leaf]
     for path_key in sorted(file_hashes):
         digest = file_hashes[path_key]
-        leaf = hashlib.sha256(f"{path_key}\0{digest}".encode("utf-8")).hexdigest()
+        leaf = hashlib.sha256(f"{path_key}\0{digest}".encode()).hexdigest()
         leaves.append(leaf)
 
     level = leaves
@@ -226,7 +228,7 @@ def compute_merkle_root(git_head_sha: str, file_hashes: dict[str, str]) -> str:
         for idx in range(0, len(level), 2):
             left = level[idx]
             right = level[idx + 1] if idx + 1 < len(level) else left
-            combined = hashlib.sha256(f"{left}\0{right}".encode("utf-8")).hexdigest()
+            combined = hashlib.sha256(f"{left}\0{right}".encode()).hexdigest()
             next_level.append(combined)
         level = next_level
     return level[0]
@@ -336,7 +338,7 @@ def _coerce_signal_value(value: Any) -> str | int | float | bool | None:
     if isinstance(value, (bool, int)):
         return value
     if isinstance(value, float):
-        if value != value or value in (float("inf"), float("-inf")):
+        if math.isnan(value) or value in (float("inf"), float("-inf")):
             return None
         return value
     if isinstance(value, str):
@@ -945,12 +947,12 @@ class ContextDescendEngine:
 
 
 __all__ = [
+    "JUDGE_ACTIONS",
     "ContextDescendEngine",
     "ContextDescendResult",
     "DefaultLocalJudge",
     "DescendReceipt",
     "DestinationPolicyError",
-    "JUDGE_ACTIONS",
     "Judge",
     "JudgeAction",
     "JudgeRequest",

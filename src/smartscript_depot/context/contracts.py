@@ -10,7 +10,7 @@ import hashlib
 import json
 import math
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 CONTEXT_NEED_KIND = "context.need.v1"
@@ -177,8 +177,8 @@ def _parse_iso_datetime(value: str, name: str) -> datetime:
             f"{name} must be a valid ISO-8601 date-time string, got {value!r}"
         ) from exc
     if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 def _require_iso_datetime(
@@ -564,11 +564,11 @@ class ContextGrant:
             return False
         expiry = _parse_iso_datetime(self.expires_at, "ContextGrant.expires_at")
         if now is None:
-            current = datetime.now(timezone.utc)
+            current = datetime.now(UTC)
         elif now.tzinfo is None:
-            current = now.replace(tzinfo=timezone.utc)
+            current = now.replace(tzinfo=UTC)
         else:
-            current = now.astimezone(timezone.utc)
+            current = now.astimezone(UTC)
         return current >= expiry
 
     def grant_digest(self) -> str:
@@ -652,17 +652,17 @@ def narrow_need(
 __all__ = [
     "CONTEXT_NEED_KIND",
     "CONTEXT_SLICE_KIND",
-    "ContractValidationError",
-    "ContextBudget",
-    "ContextGrant",
-    "ContextNeed",
-    "ContextSignal",
-    "ContextSlice",
     "EMPTY_SIGNAL_STATUSES",
     "NEED_MODES",
     "PROCESSING_MODES",
     "SIGNAL_BASES",
     "SLICE_STATUSES",
     "STOP_REASONS",
+    "ContextBudget",
+    "ContextGrant",
+    "ContextNeed",
+    "ContextSignal",
+    "ContextSlice",
+    "ContractValidationError",
     "narrow_need",
 ]

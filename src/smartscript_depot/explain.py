@@ -9,7 +9,7 @@ from typing import Any
 
 from smartscript_depot.core.registry import PackRegistry
 
-__all__ = ["explain_pack", "explain_dict", "infer_effects"]
+__all__ = ["explain_dict", "explain_pack", "infer_effects"]
 
 _CANONICAL_EFFECTS: tuple[str, ...] = ("read_only", "fs_write", "net", "process")
 _EFFECT_ORDER: dict[str, int] = {name: idx for idx, name in enumerate(_CANONICAL_EFFECTS)}
@@ -153,9 +153,7 @@ def _extract_children(node: dict[str, Any], keys: tuple[str, ...]) -> list[Any]:
         if key not in node or node[key] is None:
             continue
         val = node[key]
-        if isinstance(val, list):
-            children.extend(val)
-        elif isinstance(val, tuple):
+        if isinstance(val, (list, tuple)):
             children.extend(val)
         else:
             children.append(val)
@@ -393,5 +391,5 @@ def explain_pack(pack_uri_or_path: str | Path, registry: PackRegistry | None = N
     path = active_registry.resolve_uri(str(pack_uri_or_path))
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
-        raise ValueError(f"Expected JSON object in pack manifest: {pack_uri_or_path!r}")
+        raise TypeError(f"Expected JSON object in pack manifest: {pack_uri_or_path!r}")
     return explain_dict(data)

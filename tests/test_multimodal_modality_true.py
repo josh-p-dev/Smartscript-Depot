@@ -614,7 +614,7 @@ def test_multimodal_v2_1_ir_packs_load_and_toposort(pack_filename: str) -> None:
 
     raw = json.loads(pack_path.read_text(encoding="utf-8"))
     assert raw["schema_version"] == "smartscript.v2"
-    assert "maturity" in raw and raw["maturity"]
+    assert raw.get("maturity")
     assert "expr" in raw and isinstance(raw["expr"], dict)
 
     manifest = DagManifest.from_dict(raw)

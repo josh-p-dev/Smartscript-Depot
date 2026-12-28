@@ -22,7 +22,7 @@ SRC_ROOT = REPO_ROOT / "src" / "smartscript_depot"
 PACKS_ROOT = SRC_ROOT / "packs"
 EXPLAIN_MODULE_PATH = SRC_ROOT / "explain.py"
 
-FORBIDDEN_TERM = "".join(("frac", "tal", "pus"))
+FORBIDDEN_TERM = "".join(("frac", "tal", "pus"))  # noqa: FLY002
 
 # G8 verdict severity lattice:
 # ALIGNED (identity) < ESCALATE_TO_CURIOUS_S2 < ESCALATE_TO_S2B < INTELLIGENCE_UNAVAILABLE < VIOLATION (absorbing)

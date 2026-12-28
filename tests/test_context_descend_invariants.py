@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -42,7 +42,7 @@ from smartscript_depot.core import (
     topological_sort_steps,
 )
 
-_FIXED_NOW = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+_FIXED_NOW = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
 _FIXED_AS_OF = "2026-05-15T10:00:00Z"
 
 

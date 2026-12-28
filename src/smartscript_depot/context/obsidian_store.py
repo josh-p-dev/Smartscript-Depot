@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -334,7 +334,7 @@ def _format_as_of(frontmatter: dict[str, Any], mtime: float) -> str:
         text = str(raw).strip()
         if text:
             return text
-    return datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat()
+    return datetime.fromtimestamp(mtime, tz=UTC).isoformat()
 
 
 def _extract_signals(
@@ -457,9 +457,9 @@ class ObsidianVaultStore:
         hasher = hashlib.sha256()
         for rel_path in sorted(self._source_versions):
             digest = self._source_versions[rel_path]
-            hasher.update(f"{rel_path}\0{digest}\n".encode("utf-8"))
+            hasher.update(f"{rel_path}\0{digest}\n".encode())
         for forgotten_id in sorted(self._forgotten_ids):
-            hasher.update(f"forgotten\0{forgotten_id}\n".encode("utf-8"))
+            hasher.update(f"forgotten\0{forgotten_id}\n".encode())
         return hasher.hexdigest()
 
     def _rebuild_buckets(self) -> None:

@@ -2058,7 +2058,11 @@ def compile_expr(expr_dict: dict[str, Any]) -> Comb[Any, Any]:
         fallback_fn = expr_dict.get("fallback_fn")
         require_intel = bool(expr_dict.get("require_intelligence", False))
         if fallback_fn is None and schema_name is not None and not require_intel:
-            fallback_fn = lambda inp, _s=schema_name: {"schema": _s, "input": inp, "ok": True}  # noqa: E731
+
+            def _default_judge_fallback(inp: Any, _s: Any = schema_name) -> dict[str, Any]:
+                return {"schema": _s, "input": inp, "ok": True}
+
+            fallback_fn = _default_judge_fallback
         return Judge(
             wire_type=str(expr_dict.get("wire_type", "choice")),
             prompt=str(expr_dict.get("prompt") or schema_name or ""),
