@@ -1,0 +1,105 @@
+{
+  "schema_version": "smartscript.v2",
+  "schema": "smartscript.v2",
+  "id": "meta/do",
+  "name": "Meta Do Router",
+  "uri": "depot://meta/do",
+  "version": "0.2.0",
+  "description": "Meta-router for /do requests: enforces airlock and stack guards, bypasses precision leaf tasks, evaluates the six S1 meta-questions, dispatches or composes via S2, and signs a do.receipt.v1.",
+  "ability": "meta.do",
+  "maturity": {
+    "stage": 1,
+    "provenance": "live_execution",
+    "fallback_ref": "depot://meta/do@0.1.0",
+    "usage_count": 0,
+    "expiry": null
+  },
+  "expr": {
+    "op": "Pipe",
+    "args": [
+      {
+        "op": "Fence",
+        "name": "airlock+do_stack"
+      },
+      {
+        "op": "Branch",
+        "condition": "precision_leaf",
+        "then": {
+          "op": "Invoke",
+          "target": "local"
+        },
+        "else": {
+          "op": "Pipe",
+          "args": [
+            {
+              "op": "Judge",
+              "schema": "do.s1_router.v1"
+            },
+            {
+              "op": "Compose",
+              "target": "dispatch_or_compose"
+            }
+          ]
+        }
+      },
+      {
+        "op": "Store",
+        "target": "do.receipt.v1"
+      }
+    ]
+  },
+  "steps": [
+    {
+      "id": "s0_airlock_and_stack_guard",
+      "kind": "det",
+      "params": {
+        "action": "airlock_and_stack_guard",
+        "guards": ["airlock", "do_stack_depth", "cycle_detection"]
+      },
+      "depends_on": []
+    },
+    {
+      "id": "s0_precision_leaf_bypass",
+      "kind": "det",
+      "params": {
+        "action": "precision_leaf_bypass",
+        "bypass_target": "local"
+      },
+      "depends_on": ["s0_airlock_and_stack_guard"]
+    },
+    {
+      "id": "s1_six_meta_questions",
+      "kind": "jev_s1",
+      "params": {
+        "schema": "do.s1_router.v1",
+        "questions": [
+          "route_action",
+          "existing_fit_confidence",
+          "composition_tractable",
+          "authority_fence_clear",
+          "non_convergence_risk",
+          "friction_fuel_worth_harvesting"
+        ]
+      },
+      "depends_on": ["s0_precision_leaf_bypass"]
+    },
+    {
+      "id": "s2_dispatch_or_compose",
+      "kind": "embedded_s2",
+      "params": {
+        "mode": "dispatch_or_compose",
+        "composer_ref": "depot://meta/smartscript-composer"
+      },
+      "depends_on": ["s1_six_meta_questions"]
+    },
+    {
+      "id": "s0_sign_receipt",
+      "kind": "det",
+      "params": {
+        "action": "sign_receipt",
+        "receipt_schema": "do.receipt.v1"
+      },
+      "depends_on": ["s2_dispatch_or_compose"]
+    }
+  ]
+}
