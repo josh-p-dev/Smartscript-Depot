@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from typing import Any
+from typing import Any, ClassVar
 
 from smartscript_depot.core.algebra import AlgebraicResult, Comb, ExecContext, MaturityMeta, Stage
 from smartscript_depot.core.base import SmartScript
@@ -166,7 +166,7 @@ class SmartScriptFactory:
         resolved_meta = meta if meta is not None else _coerce_meta(graph.meta)
 
         class _ComposedSmartScript(SmartScript):
-            bindings: dict[str, Any] = {}
+            bindings: ClassVar[dict[str, Any]] = {}
             maturity_meta: MaturityMeta = resolved_meta
 
             def execute(

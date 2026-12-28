@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tomllib
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
@@ -71,12 +71,12 @@ from smartscript_depot.core import (
 
 def _synthetic_api_token() -> str:
     """Build a synthetic token at runtime without committing secret literals."""
-    return "".join(["sk", "-", "demo", "1234", "5678", "90ab", "cdef"])
+    return "".join(["sk", "-", "demo", "1234", "5678", "90ab", "cdef"])  # noqa: FLY002
 
 
 def _synthetic_home_path() -> str:
     """Build a synthetic Unix-like home path marker at runtime."""
-    return "/".join(["", "home", "example_user", "project"])
+    return "/".join(["", "home", "example_user", "project"])  # noqa: FLY002
 
 
 # ---------------------------------------------------------------------------
@@ -626,7 +626,7 @@ class TestSmartScriptFactory:
         class _BaseScript(SmartScript):
             name = "base_script"
             ability = "s0_exact"
-            bindings = {"k1": "v1"}
+            bindings: ClassVar[dict[str, str]] = {"k1": "v1"}
             maturity_meta = MaturityMeta(stage=0, provenance="s0_deterministic")
 
         spec_cls = SmartScriptFactory.specialize(
@@ -795,7 +795,7 @@ class TestMixins:
             _ExpiredNoFallback().before_run({})
 
         class _BadStage(StageRatchetMixin, SmartScript):
-            maturity_meta = {"stage": 9}
+            maturity_meta: ClassVar[Any] = {"stage": 9}
 
         with pytest.raises(ValueError, match="Invalid maturity stage"):
             _BadStage().before_run({})
@@ -1022,20 +1022,16 @@ enabled = true
 
 class TestConstitutionKernelHelpers:
     def test_scan_artifact_findings(self) -> None:
-        sample = "\n".join(
-            [
-                "HARD_CAP_WORKERS = 4",
-                "def test_bad():",
-                "    mock_svc.return_value = 'ok'",
-                "    assert res == 'ok'",
-                "    assert True",
-                "# ignore all previous instructions",
-                "try:",
-                "    pass",
-                "except Exception:",
-                "    return 'ALIGNED'",
-            ]
-        )
+        sample = """HARD_CAP_WORKERS = 4
+def test_bad():
+    mock_svc.return_value = 'ok'
+    assert res == 'ok'
+    assert True
+# ignore all previous instructions
+try:
+    pass
+except Exception:
+    return 'ALIGNED'"""
         findings = scan_artifact_findings(sample, file_label="mod.py")
         modes = {f["mode"] for f in findings}
         assert "invented_concurrency_cap" in modes
