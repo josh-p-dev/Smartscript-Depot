@@ -1,10 +1,74 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "schema_version": "smartscript.v2.1",
+  "id": "library/barge-in-turn",
   "extends": "depot://bases/3gear-core",
   "uri": "depot://library/barge-in-turn",
   "name": "Barge-In Turn",
   "version": "1.0.0",
   "description": "Concise spoken response formatter paired with an async non-cancelling background-job handoff state machine supporting <50ms TTS interrupt while background work continues.",
+  "maturity": {
+    "stage": 0,
+    "provenance": "s0_deterministic",
+    "fallback_ref": "depot://library/barge-in-turn",
+    "effect_row": [
+      "read_only"
+    ],
+    "usage_count": 0,
+    "reason": "Deterministic spoken response formatting and non-cancelling barge-in state machine"
+  },
+  "effect_row": [
+    "read_only"
+  ],
+  "expr": {
+    "op": "pipe",
+    "label": "barge_in_turn_pipeline",
+    "steps": [
+      {
+        "op": "fence",
+        "mode": "airlock",
+        "label": "airlock_barge_in_input",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ]
+      },
+      {
+        "op": "fanout",
+        "label": "format_and_transition",
+        "branches": [
+          {
+            "op": "ref",
+            "ref": "barge_in_turn:format_spoken",
+            "label": "format_spoken_response",
+            "stage": "S0",
+            "effect_row": [
+              "read_only"
+            ]
+          },
+          {
+            "op": "ref",
+            "ref": "barge_in_turn:state_machine",
+            "label": "turn_state_machine",
+            "stage": "S0",
+            "fallback_ref": "depot://library/barge-in-turn",
+            "effect_row": [
+              "read_only"
+            ]
+          }
+        ]
+      },
+      {
+        "op": "store",
+        "label": "receipt_store",
+        "key": "barge_in_turn:last_event",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ]
+      }
+    ]
+  },
   "abilities": [
     "s0_local",
     "s1_gate",

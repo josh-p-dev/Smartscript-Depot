@@ -7,6 +7,17 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from smartscript_depot.core.algebra import (
+    AlgebraicResult,
+    Comb,
+    ExecContext,
+    FanOut,
+    Fence,
+    MaturityMeta,
+    Pipe,
+    Store,
+)
+
 try:
     from smartscript_depot.core.base import SmartScript
 except ImportError:
@@ -146,4 +157,93 @@ class IntentRouterSmartScript(SmartScript):
             tier_used=tier_used,
             escalated=escalated,
             candidates=candidates,
+        )
+
+    @property
+    def maturity(self) -> MaturityMeta:
+        """Graduation stage, provenance, fallback pin, and effect metadata."""
+        return MaturityMeta(
+            stage=0,
+            provenance="s0_deterministic",
+            fallback_ref=self.pack_uri,
+            reason=(
+                "effect_row=read_only; deterministic S0 normalization and keyword "
+                "scoring with optional S1/S2 escalation hooks"
+            ),
+        )
+
+    def to_comb(self) -> Comb[Any, Any]:
+        """Compile intent routing into a runnable Fence >> Normalize >> (Score | Route) >> Store combinator."""
+        meta = self.maturity
+
+        def _coerce_request(inp: Any) -> IntentRouteRequest:
+            if isinstance(inp, IntentRouteRequest):
+                return inp
+            if isinstance(inp, dict):
+                raw_skills = inp.get("skills") or ()
+                skills: list[SkillDefinition] = []
+                for skill in raw_skills:
+                    if isinstance(skill, SkillDefinition):
+                        skills.append(skill)
+                    elif isinstance(skill, dict):
+                        skills.append(
+                            SkillDefinition(
+                                name=str(skill.get("name") or skill.get("skill_id") or ""),
+                                description=str(skill.get("description") or ""),
+                                keywords=tuple(str(k) for k in skill.get("keywords") or ()),
+                            )
+                        )
+                return IntentRouteRequest(
+                    text=str(inp.get("text") or inp.get("utterance") or ""),
+                    skills=tuple(skills),
+                    context=inp.get("context"),
+                    escalation_threshold=float(inp.get("escalation_threshold", 0.65)),
+                )
+            return IntentRouteRequest(text=str(inp), skills=())
+
+        def _normalize_fn(inp: Any, _ctx: ExecContext) -> AlgebraicResult[dict[str, Any]]:
+            req = _coerce_request(inp)
+            return AlgebraicResult(
+                value={"request": req, "normalized": self.normalize_s0(req.text)},
+                ok=True,
+                provenance=meta.provenance,
+                verdict="ALIGNED",
+                evidence_refs=("intent_router:normalize_s0",),
+                meta=meta,
+            )
+
+        def _score_fn(state: dict[str, Any], _ctx: ExecContext) -> AlgebraicResult[list[dict[str, float | str]]]:
+            req: IntentRouteRequest = state["request"]
+            normalized: str = state["normalized"]
+            return AlgebraicResult(
+                value=self._score_local(normalized, req.skills),
+                ok=True,
+                provenance=meta.provenance,
+                verdict="ALIGNED",
+                evidence_refs=("intent_router:score_local",),
+                meta=meta,
+            )
+
+        def _route_fn(state: dict[str, Any], _ctx: ExecContext) -> AlgebraicResult[IntentRouteResult]:
+            req: IntentRouteRequest = state["request"]
+            return AlgebraicResult(
+                value=self.route(req),
+                ok=True,
+                provenance=meta.provenance,
+                verdict="ALIGNED",
+                evidence_refs=("intent_router:route",),
+                meta=meta,
+            )
+
+        fence_comb = Fence("airlock", label="intent_request", meta=meta)
+        normalize_comb = Comb(_normalize_fn, op="intent_router:normalize_s0", meta=meta)
+        score_comb = Comb(_score_fn, op="intent_router:score_local", meta=meta)
+        route_comb = Comb(_route_fn, op="intent_router:route", meta=meta)
+        store_comb = Store("receipt", key="intent_router:last_result", meta=meta)
+
+        analysis = FanOut(score_comb, route_comb, meta=meta)
+        return Pipe(
+            Pipe(fence_comb, normalize_comb, meta=meta),
+            Pipe(analysis, store_comb, meta=meta),
+            meta=meta,
         )
