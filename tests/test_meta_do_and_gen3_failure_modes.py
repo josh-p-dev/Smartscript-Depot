@@ -134,21 +134,25 @@ def test_gen3_fm_04_cycle_depth_and_budget_kill_switches() -> None:
     router = DoRouter()
 
     t0 = time.perf_counter()
-    with pytest.raises(DoCycleError) as cyc_exc:
-        with router.enter_do_frame("verb_a", "digest_a"):
-            with router.enter_do_frame("verb_b", "digest_b"):
-                with router.enter_do_frame("verb_a", "digest_a"):
-                    pass
+    with (
+        pytest.raises(DoCycleError) as cyc_exc,
+        router.enter_do_frame("verb_a", "digest_a"),
+        router.enter_do_frame("verb_b", "digest_b"),
+        router.enter_do_frame("verb_a", "digest_a"),
+    ):
+        pass
     assert (time.perf_counter() - t0) * 1000.0 < 50.0
     assert cyc_exc.value.code == "DO_CYCLE_DETECTED"
 
-    with pytest.raises(DoDepthError) as depth_exc:
-        with router.enter_do_frame("v1", "d1"):
-            with router.enter_do_frame("v2", "d2"):
-                with router.enter_do_frame("v3", "d3"):
-                    with router.enter_do_frame("v4", "d4"):
-                        with router.enter_do_frame("v5", "d5"):
-                            pass
+    with (
+        pytest.raises(DoDepthError) as depth_exc,
+        router.enter_do_frame("v1", "d1"),
+        router.enter_do_frame("v2", "d2"),
+        router.enter_do_frame("v3", "d3"),
+        router.enter_do_frame("v4", "d4"),
+        router.enter_do_frame("v5", "d5"),
+    ):
+        pass
     assert depth_exc.value.code == "DO_DEPTH_EXCEEDED"
 
     ledger = DoCostLedger(root_trace_id="trace-1", max_cost_usd=0.05, max_s2_calls=5)

@@ -10,7 +10,7 @@ import uuid
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +22,7 @@ _VALID_STAGES = (0, 1, 2, 3)
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
@@ -128,7 +128,7 @@ class ActiveDoPinStore:
         with self._pin_path.open("r", encoding="utf-8") as handle:
             data = json.load(handle)
         if not isinstance(data, dict):
-            raise ValueError("Invalid active_do.pin.json format: expected object")
+            raise TypeError("Invalid active_do.pin.json format: expected object")
         return data
 
     def save_pin(self, pin: Mapping[str, Any]) -> None:
@@ -264,8 +264,7 @@ class StageController:
             raise StagePromotionError(
                 "STAGE_PROMOTION_CRITERIA_UNMET",
                 reasons=[
-                    f"invalid stage transition {self._stage} -> {target_stage}; "
-                    f"expected {self._stage + 1}"
+                    f"invalid stage transition {self._stage} -> {target_stage}; expected {self._stage + 1}"
                 ],
             )
 
@@ -440,10 +439,10 @@ class StageController:
 
 
 __all__ = [
-    "ActiveDoPinStore",
     "DEFAULT_CAPABILITY_GAPS_FILENAME",
     "DEFAULT_DO_PIN_FILENAME",
     "DEFAULT_STAGE_STATE_FILENAME",
+    "ActiveDoPinStore",
     "EscapeLease",
     "StageController",
     "StagePromotionError",
