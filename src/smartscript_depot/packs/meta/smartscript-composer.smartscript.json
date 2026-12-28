@@ -1,0 +1,86 @@
+{
+  "schema_version": "smartscript.v2",
+  "schema": "smartscript.v2",
+  "id": "meta/smartscript-composer",
+  "name": "SmartScript Composer",
+  "uri": "depot://meta/smartscript-composer",
+  "version": "0.2.0",
+  "description": "Primitives-first SmartScript composer: enforces nonce/airlock/AST security fencing, deduplicates semantically at 0.88, synthesizes v2.1 IR packs, and stores ephemeral artifacts with 7d TTL and usage_count >= 3 promotion gate.",
+  "ability": "meta.compose",
+  "maturity": {
+    "stage": 1,
+    "provenance": "live_execution",
+    "fallback_ref": "depot://meta/smartscript-composer@0.1.0",
+    "usage_count": 0,
+    "expiry": null
+  },
+  "expr": {
+    "op": "Pipe",
+    "args": [
+      {
+        "op": "Fence",
+        "name": "nonce+airlock+ast"
+      },
+      {
+        "op": "Judge",
+        "schema": "semantic_dedup_0.88"
+      },
+      {
+        "op": "Branch",
+        "condition": "dedup_hit",
+        "then": {
+          "op": "Partial",
+          "target": "parameterize_existing"
+        },
+        "else": {
+          "op": "Structurize",
+          "schema": "smartscript.v2.1"
+        }
+      },
+      {
+        "op": "Store",
+        "target": "ephemeral_7d"
+      }
+    ]
+  },
+  "steps": [
+    {
+      "id": "s0_security_fence",
+      "kind": "det",
+      "params": {
+        "action": "security_fence",
+        "nonce_fenced": true,
+        "guards": ["injection", "airlock", "ast"]
+      },
+      "depends_on": []
+    },
+    {
+      "id": "s1_semantic_dedup",
+      "kind": "jev_s1",
+      "params": {
+        "threshold": 0.88,
+        "on_hit": "parameterize_existing"
+      },
+      "depends_on": ["s0_security_fence"]
+    },
+    {
+      "id": "s2_primitives_first_synthesize",
+      "kind": "embedded_s2",
+      "params": {
+        "strategy": "primitives_first",
+        "target_ir": "smartscript.v2.1"
+      },
+      "depends_on": ["s1_semantic_dedup"]
+    },
+    {
+      "id": "s0_validate_and_store_ephemeral",
+      "kind": "det",
+      "params": {
+        "action": "validate_and_store_ephemeral",
+        "ttl_days": 7,
+        "promotion_min_usage_count": 3
+      },
+      "depends_on": ["s2_primitives_first_synthesize"]
+    }
+  ]
+}

@@ -6,7 +6,9 @@ This guide shows how to author custom SmartScripts, compose them with `depot://`
 
 ## 1. Writing a Custom SmartScript
 
-Refer only to **semantic ability tiers** (`s0_local`, `s1_gate`, `s2_fast`, `s2_deep`) inside your SmartScript—never hardcode provider-specific model slugs. That way every user's `~/.smartscript-depot/config.toml` decides how each tier is fulfilled.
+> *"From each model according to its ability, to each task according to its need."*
+
+Refer only to **semantic `[abilities.*]` names** inside your SmartScript—never hardcode provider-specific model slugs. That way every user's `~/.smartscript-depot/config.toml` decides how each ability is fulfilled.
 
 ```python
 from smartscript_depot import SmartScript, SmartScriptContext, SmartScriptResult
@@ -79,24 +81,97 @@ After `pip install -e .`, run `smartscript-depot doctor` to verify that your pac
 
 ---
 
-## 4. Configuring Per-App Overrides
+## 4. Configuring Providers, Abilities, Context, and Per-App Overrides (v0.2.0)
 
-Users can override tiers or routing policies for any host application in `~/.smartscript-depot/config.toml`:
+SmartScript Depot v0.2.0 keeps configuration DRY in `~/.smartscript-depot/config.toml` using open, declarative tables: `[providers.http.*]`, `[providers.process.*]`, `[abilities.*]`, `[context]`, and open `[apps.<name>]`.
 
 ```toml
+# HTTP API providers (hosted gates, OpenRouter :floor, multimodal models)
+[providers.http.jev]
+base_url = "https://api.example.invalid/jev"
+model = "jev-1.16.0"
+timeout_ms = 180
+
+[providers.http.openrouter]
+base_url = "https://openrouter.ai/api/v1"
+strategy = "floor"
+
+# Local subprocess providers (speech, wake word, deterministic tools)
+[providers.process.whisper]
+command = ["whisper", "--model", "base"]
+
+[providers.process.piper]
+command = ["piper"]
+
+[providers.process.wake]
+command = ["openwakeword"]
+
+# Semantic ability bindings
+[abilities.s0_exact]
+kind = "deterministic"
+
+[abilities.s1_gate]
+provider = "http.jev"
+timeout_ms = 180
+
+[abilities.s1_vision_still]
+provider = "http.jev"
+modality = "image"
+
+[abilities.s2_fast]
+provider = "http.openrouter"
+
+[abilities.s2_video]
+provider = "http.openrouter"
+modality = "video"
+
+[abilities.s2_curious]
+provider = "http.openrouter"
+max_context = 1000000
+
+[abilities.local_stt]
+provider = "process.whisper"
+
+[abilities.local_tts]
+provider = "process.piper"
+
+[abilities.local_wake]
+provider = "process.wake"
+
+# Shared context policy (used by depot://context/descend)
+[context]
+max_depth = 8
+preserve_provenance = true
+
+# Open per-app overrides — add any [apps.<name>] section without code changes
 [apps.obsidian]
-default_tier = "s2_fast"
-gate_tier = "s1_gate"
+default_ability = "s2_fast"
+gate_ability = "s1_gate"
 
 [apps.voice_shell]
-default_tier = "s2_fast"
-gate_tier = "s1_gate"
+default_ability = "s2_fast"
+gate_ability = "s1_gate"
 timeout_ms = 180
 ```
 
+### Modality-True Multimodal
+
+Always match the ability to the input modality. **Never force `jev-1.16.0` to be a video model** — route still vision to `s1_vision_still` and video to `s2_video`.
+
 ---
 
-## 5. Calling from TypeScript, Obsidian, or Rust (`serve-rpc`)
+## 5. v0.2.0 Fractal Algebra & Meta SmartScripts
+
+SmartScript Depot v0.2.0 exposes **Fractal Algebra** — composable combinators over `SmartScript`s so small, single-purpose scripts combine algebraically into deeper workflows without losing ARMOR provenance or Self-Applying Constitutions:
+
+- **Sequence & branching combinators** compose SmartScripts while propagating structured envelopes, tier receipts, and failure semantics.
+- **Parallel & fallback combinators** fan out independent steps or degrade gracefully across semantic `[abilities.*]` without duplicating orchestration glue.
+- **`depot://meta/do`** — the meta-execution SmartScript that accepts a structured plan or natural-language goal, selects and composes the right registered `depot://` SmartScripts, and preserves full execution receipts.
+- **`depot://context/descend`** — recursively descends through layered context under the `[context]` policy, pulling only the relevant structured artifacts into System 1/System 2 without flattening provenance or blowing the context budget.
+
+---
+
+## 6. Calling from TypeScript, Obsidian, or Rust (`serve-rpc`)
 
 Run the JSON-RPC server:
 

@@ -1,0 +1,48 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "depot://multimodal/video-judge",
+  "name": "video-judge",
+  "version": "0.2.0",
+  "ability": "multimodal.video_judge",
+  "maturity": "beta",
+  "expr": {
+    "engine": "smartscript.expr.v1",
+    "allow": [
+      "status == 'ok'",
+      "status == 'INTELLIGENCE_UNAVAILABLE'"
+    ]
+  },
+  "params": {
+    "media_ref": "",
+    "prompt": "",
+    "offline": false
+  },
+  "steps": [
+    {
+      "id": "assert_video_modality_guard",
+      "kind": "det",
+      "ref": "smartscript_depot.multimodal.video_judge:assert_video_capable_backend",
+      "params": {},
+      "depends_on": [],
+      "on_error": "fail"
+    },
+    {
+      "id": "dispatch_video_backend",
+      "kind": "det",
+      "ref": "smartscript_depot.multimodal.video_judge:evaluate_video_judge",
+      "params": {
+        "media_ref": "${params.media_ref}",
+        "prompt": "${params.prompt}",
+        "offline": "${params.offline}"
+      },
+      "depends_on": [
+        "assert_video_modality_guard"
+      ],
+      "on_error": "fail"
+    }
+  ],
+  "metadata": {
+    "description": "Video-capable judge adapter supporting HTTP OpenAI-compatible backends (with OpenRouter price-floor routing) and shell-free local CLI backends. Rejects still-only Jev/TypeSafe S1 providers.",
+    "modality": "video"
+  }
+}

@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import subprocess
 import urllib.error
 import urllib.request
 import uuid
@@ -45,6 +46,34 @@ def _default_json_post_transport(
     if not isinstance(parsed, dict):
         raise RuntimeError(f"Expected JSON object response from {url}")  # noqa: TRY004
     return parsed
+
+
+def _is_number(value: Any) -> bool:
+    """Return True if *value* is an int or float (excluding bool)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _extract_cost_usd(response: dict[str, Any]) -> float:
+    """Extract a deterministic non-null float USD cost from a provider response."""
+    top_cost = response.get("cost_usd")
+    if _is_number(top_cost):
+        return float(top_cost)
+
+    usage = response.get("usage")
+    if isinstance(usage, dict):
+        for key in ("cost", "total_cost"):
+            val = usage.get(key)
+            if _is_number(val):
+                return float(val)
+
+        raw_prompt = usage.get("prompt_tokens")
+        raw_completion = usage.get("completion_tokens")
+        prompt_tokens = float(raw_prompt) if _is_number(raw_prompt) else 0.0
+        completion_tokens = float(raw_completion) if _is_number(raw_completion) else 0.0
+        if prompt_tokens > 0.0 or completion_tokens > 0.0:
+            return float(round(prompt_tokens * 1e-7 + completion_tokens * 2e-7, 10))
+
+    return 0.0
 
 
 class OpenRouterClient:
@@ -94,9 +123,14 @@ class OpenRouterClient:
 
         cache_path = self.cache_dir / f"{self._cache_key(payload)}.json"
         if use_cache and cache_path.is_file():
-            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            with cache_path.open("r", encoding="utf-8") as fh:
+                cached = json.load(fh)
             if isinstance(cached, dict):
-                return {**cached, "cache_hit": True}
+                return {
+                    **cached,
+                    "cost_usd": _extract_cost_usd(cached),
+                    "cache_hit": True,
+                }
 
         headers: dict[str, str] = {"Content-Type": "application/json"}
         api_key = resolve_secret(self.api_key_env)
@@ -105,15 +139,27 @@ class OpenRouterClient:
 
         url = f"{self.base_url}/chat/completions"
         response = self._transport(url, payload, headers, self.timeout_s)
+        cost_usd = _extract_cost_usd(response)
+        enriched = {**response, "cost_usd": cost_usd}
 
         if use_cache:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
-            cache_path.write_text(
-                json.dumps(response, sort_keys=True, indent=2),
-                encoding="utf-8",
-            )
+            with cache_path.open("w", encoding="utf-8") as fh:
+                json.dump(enriched, fh, sort_keys=True, indent=2)
 
-        return {**response, "cache_hit": False}
+        return {**enriched, "cache_hit": False}
+
+
+def _parse_image_asset(raw: str) -> dict[str, str]:
+    """Normalize a raw base64 string or data URI into a Jev image asset dict."""
+    fmt = "png"
+    raw_b64 = raw
+    if raw.startswith("data:image/") and ";base64," in raw:
+        header, raw_b64 = raw.split(";base64,", 1)
+        parsed_fmt = header[len("data:image/") :].strip().lower()
+        if parsed_fmt in {"png", "jpg", "jpeg", "webp", "gif"}:
+            fmt = parsed_fmt
+    return {"type": "image", "format": fmt, "data_base64": raw_b64}
 
 
 class JevS1Client:
@@ -143,10 +189,13 @@ class JevS1Client:
 
     def evaluate(
         self,
-        primitive: Literal["noul", "choice", "score"],
+        primitive: Literal["noul", "choice", "score", "box"],
         prompt: str,
         options: list[str] | None = None,
         context: str | None = None,
+        images: list[str] | None = None,
+        image: str | None = None,
+        danger_zone_images: bool = False,
         **extra: Any,
     ) -> dict[str, Any]:
         api_key = resolve_secret(self.api_key_env)
@@ -159,26 +208,58 @@ class JevS1Client:
                 "reason": f"Missing secret in env var {self.api_key_env}",
             }
 
-        q_spec: dict[str, Any] = {"type": primitive}
+        extra_images = extra.pop("images", None)
+        image_list: list[str] = []
+        if image is not None:
+            image_list.append(image)
+        if images:
+            image_list.extend(images)
+        if isinstance(extra_images, (list, tuple)):
+            image_list.extend(extra_images)
+        elif isinstance(extra_images, str):
+            image_list.append(extra_images)
+
+        q_spec: dict[str, Any] = {"type": primitive, "instructions": prompt}
         if primitive == "choice" and options:
             q_spec["criteria"] = {opt: opt for opt in options}
-        else:
-            q_spec["instruction"] = prompt
+
+        state: dict[str, Any] = {
+            "prompt": prompt,
+            **({"context": context} if context is not None else {}),
+        }
+
+        existing_assets = extra.pop("assets", None)
+        assets: dict[str, Any] = dict(existing_assets) if isinstance(existing_assets, dict) else {}
+        image_refs: list[str] = []
+        if image_list:
+            idx = 0
+            for raw_img in image_list:
+                if raw_img in assets:
+                    image_refs.append(raw_img)
+                    continue
+                while f"<img_{idx}>" in assets:
+                    idx += 1
+                key = f"<img_{idx}>"
+                assets[key] = _parse_image_asset(raw_img)
+                image_refs.append(key)
+                idx += 1
+            state["images"] = list(assets.keys())
 
         payload: dict[str, Any] = {
             "model": self.model,
-            "state": {
-                "prompt": prompt,
-                **({"context": context} if context is not None else {}),
-            },
+            "state": state,
             "questions": {"q0": q_spec},
             **extra,
         }
+        if assets:
+            payload["assets"] = assets
 
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
         }
+        if image_list or danger_zone_images:
+            headers["TypeSafe-Danger-Zone-Images"] = "true"
         url = (
             f"{self.base_url}/systemone"
             if self.base_url.endswith("/v1")
@@ -193,15 +274,16 @@ class JevS1Client:
             or q0.get("decision")
             or response.get("decision")
         )
-        probability = (
-            q0.get("confidence")
-            if "confidence" in q0
-            else (
-                q0.get("probability")
-                if "probability" in q0
-                else response.get("probability")
-            )
-        )
+        if "noul" in q0 and _is_number(q0["noul"]):
+            probability: Any = float(q0["noul"])
+            if decision is None:
+                decision = probability >= 0.5
+        elif "confidence" in q0:
+            probability = q0.get("confidence")
+        elif "probability" in q0:
+            probability = q0.get("probability")
+        else:
+            probability = response.get("probability")
         score = q0.get("score") if "score" in q0 else response.get("score")
         jev_call_id = (
             response.get("jev_call_id")
@@ -259,6 +341,128 @@ class LocalOpenAICompatClient:
 
         url = f"{self.base_url}/chat/completions"
         return self._transport(url, payload, headers, self.timeout_s)
+
+
+def _validate_argv(
+    argv: list[str] | tuple[str, ...],
+    *,
+    allow_empty: bool = False,
+    name: str = "argv",
+) -> list[str]:
+    """Validate an argv sequence of non-empty strings (never str/bytes)."""
+    if isinstance(argv, (str, bytes)) or not isinstance(argv, (list, tuple)):
+        raise ValueError(f"{name} must be a list or tuple of non-empty strings")  # noqa: TRY004
+    if not allow_empty and not argv:
+        raise ValueError(f"{name} must be a non-empty list or tuple of strings")
+    validated: list[str] = []
+    for item in argv:
+        if not isinstance(item, str) or not item:
+            raise ValueError(f"{name} entries must be non-empty strings")
+        validated.append(item)
+    return validated
+
+
+class ProcessInvokeClient:
+    """Safe subprocess invocation client (shell=False always)."""
+
+    def __init__(
+        self,
+        argv: list[str] | tuple[str, ...] | None = None,
+        *,
+        timeout_s: float = 60.0,
+        env: dict[str, str] | None = None,
+        cwd: str | None = None,
+        runner: Callable[..., Any] | None = None,
+    ) -> None:
+        self.argv: list[str] | None = (
+            _validate_argv(argv, allow_empty=False, name="argv")
+            if argv is not None
+            else None
+        )
+        self.timeout_s = timeout_s
+        self.env = dict(env) if env is not None else None
+        self.cwd = cwd
+        self._runner = runner
+
+    def invoke(
+        self,
+        argv: list[str] | tuple[str, ...] | None = None,
+        *,
+        stdin_text: str | None = None,
+        extra_args: list[str] | tuple[str, ...] | None = None,
+        timeout_s: float | None = None,
+        env: dict[str, str] | None = None,
+        cwd: str | None = None,
+    ) -> dict[str, Any]:
+        base = argv if argv is not None else self.argv
+        if base is None:
+            raise ValueError("argv must be provided to ProcessInvokeClient or invoke()")
+        cmd = _validate_argv(base, allow_empty=False, name="argv")
+        if extra_args is not None:
+            cmd.extend(_validate_argv(extra_args, allow_empty=True, name="extra_args"))
+
+        effective_timeout = self.timeout_s if timeout_s is None else timeout_s
+        effective_cwd = self.cwd if cwd is None else cwd
+        effective_env: dict[str, str] | None
+        if self.env is not None or env is not None:
+            effective_env = {**os.environ, **(self.env or {}), **(env or {})}
+        else:
+            effective_env = None
+
+        run_fn = self._runner if self._runner is not None else subprocess.run
+        proc = run_fn(
+            cmd,
+            shell=False,
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            timeout=effective_timeout,
+            env=effective_env,
+            cwd=effective_cwd,
+        )
+
+        returncode = int(proc.returncode)
+        stdout = (
+            proc.stdout
+            if isinstance(proc.stdout, str)
+            else ("" if proc.stdout is None else str(proc.stdout))
+        )
+        stderr = (
+            proc.stderr
+            if isinstance(proc.stderr, str)
+            else ("" if proc.stderr is None else str(proc.stderr))
+        )
+
+        result: dict[str, Any] = {
+            "ok": returncode == 0,
+            "returncode": returncode,
+            "stdout": stdout,
+            "stderr": stderr,
+            "argv": cmd,
+        }
+        stripped = stdout.strip()
+        if stripped:
+            try:
+                result["json"] = json.loads(stripped)
+            except ValueError:
+                pass
+        return result
+
+    def chat(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        **extra: Any,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            **extra,
+        }
+        return self.invoke(stdin_text=json.dumps(payload))
+
+
+ProcessInvoke = ProcessInvokeClient
 
 
 @dataclass

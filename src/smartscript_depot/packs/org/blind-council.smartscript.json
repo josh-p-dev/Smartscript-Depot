@@ -1,0 +1,204 @@
+{
+  "schema_version": "smartscript.v2.1",
+  "uri": "depot://org/blind-council",
+  "id": "org/blind-council",
+  "name": "blind-council",
+  "version": "0.2.0",
+  "ability": "multi-lens-blind-council-synthesis",
+  "extends": null,
+  "uses": [],
+  "mixins": [],
+  "maturity": {
+    "stage": "experimental",
+    "provenance": "builtin",
+    "fallback_ref": "depot://bases/3gear-core",
+    "usage_count": 0,
+    "expiry": null,
+    "reason": "Initial v2.1 organizational pack modeling blind multi-lens synthesis and bounded cross-examination."
+  },
+  "params": {
+    "lenses": [
+      "risk",
+      "architecture",
+      "evidence"
+    ],
+    "max_rounds": 2,
+    "recursion_budget": 6,
+    "blind_mode": true,
+    "verdict_schema": "blind_council_verdict.v1"
+  },
+  "expr": {
+    "op": "Pipe",
+    "effects": [
+      "net"
+    ],
+    "steps": [
+      {
+        "op": "Map",
+        "effects": [
+          "read_only"
+        ],
+        "fn": {
+          "op": "Ref",
+          "ref": "depot://org/blind-council#prepare-lens",
+          "effects": [
+            "read_only"
+          ]
+        }
+      },
+      {
+        "op": "FanOut",
+        "effects": [
+          "net"
+        ],
+        "branches": [
+          {
+            "op": "Ref",
+            "ref": "depot://org/blind-council#lens-risk",
+            "effects": [
+              "net"
+            ]
+          },
+          {
+            "op": "Ref",
+            "ref": "depot://org/blind-council#lens-architecture",
+            "effects": [
+              "net"
+            ]
+          },
+          {
+            "op": "Ref",
+            "ref": "depot://org/blind-council#lens-evidence",
+            "effects": [
+              "net"
+            ]
+          }
+        ]
+      },
+      {
+        "op": "Recurse",
+        "max_depth": 2,
+        "budget": 6,
+        "cycle_guard": true,
+        "effects": [
+          "net"
+        ],
+        "body": {
+          "op": "Ref",
+          "ref": "depot://org/blind-council#cross-examine",
+          "effects": [
+            "net"
+          ]
+        }
+      },
+      {
+        "op": "Structurize",
+        "schema": "blind_council_verdict.v1",
+        "effects": [
+          "read_only"
+        ]
+      }
+    ]
+  },
+  "steps": [
+    {
+      "id": "prepare_lenses",
+      "kind": "det",
+      "ref": "",
+      "params": {
+        "action": "isolate_lens_prompts",
+        "blind_mode": true,
+        "lenses": [
+          "risk",
+          "architecture",
+          "evidence"
+        ]
+      },
+      "depends_on": [],
+      "on_error": "fail"
+    },
+    {
+      "id": "lens_eval_risk",
+      "kind": "embedded_s2",
+      "ref": "",
+      "params": {
+        "stage": "lens_eval",
+        "lens": "risk",
+        "isolated": true
+      },
+      "depends_on": [
+        "prepare_lenses"
+      ],
+      "on_error": "fail"
+    },
+    {
+      "id": "lens_eval_architecture",
+      "kind": "embedded_s2",
+      "ref": "",
+      "params": {
+        "stage": "lens_eval",
+        "lens": "architecture",
+        "isolated": true
+      },
+      "depends_on": [
+        "prepare_lenses"
+      ],
+      "on_error": "fail"
+    },
+    {
+      "id": "lens_eval_evidence",
+      "kind": "embedded_s2",
+      "ref": "",
+      "params": {
+        "stage": "lens_eval",
+        "lens": "evidence",
+        "isolated": true
+      },
+      "depends_on": [
+        "prepare_lenses"
+      ],
+      "on_error": "fail"
+    },
+    {
+      "id": "cross_examine",
+      "kind": "embedded_s2",
+      "ref": "",
+      "params": {
+        "mode": "cross_examination",
+        "max_depth": 2,
+        "budget": 6,
+        "cycle_guard": true
+      },
+      "depends_on": [
+        "lens_eval_risk",
+        "lens_eval_architecture",
+        "lens_eval_evidence"
+      ],
+      "on_error": "fail"
+    },
+    {
+      "id": "structurize_verdict",
+      "kind": "det",
+      "ref": "",
+      "params": {
+        "action": "structurize",
+        "schema": "blind_council_verdict.v1"
+      },
+      "depends_on": [
+        "cross_examine"
+      ],
+      "on_error": "fail"
+    }
+  ],
+  "metadata": {
+    "role": "org",
+    "description": "Parallel multi-lens blind synthesis with bounded recursive cross-examination and structured verdict emission.",
+    "tags": [
+      "org",
+      "council",
+      "blind-review",
+      "synthesis",
+      "v2.1"
+    ]
+  }
+}

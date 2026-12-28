@@ -46,6 +46,10 @@ def _build_parser() -> argparse.ArgumentParser:
     inspect_p.add_argument("uri", help="Pack URI (depot://...) or filesystem path.")
     inspect_p.add_argument("--json", action="store_true", help="Emit JSON output.")
 
+    explain_p = sub.add_parser("explain", help="Explain a SmartScript pack tree and inferred effects.")
+    explain_p.add_argument("target", help="Pack URI (depot://...) or filesystem path.")
+    explain_p.add_argument("--json", action="store_true", help="Emit JSON output.")
+
     sub.add_parser("serve-rpc", help="Run newline-delimited JSON-RPC 2.0 server over stdio.")
 
     init_p = sub.add_parser("init", help="Initialize global SmartScript Depot configuration.")
@@ -53,6 +57,14 @@ def _build_parser() -> argparse.ArgumentParser:
 
     doctor_p = sub.add_parser("doctor", help="Run SmartScript Depot environment self-check.")
     doctor_p.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    do_p = sub.add_parser("do", help="Route an intent through the meta /do router.")
+    do_p.add_argument("intent", nargs="?", default="", help="Intent string to route.")
+    do_p.add_argument("--context", default="{}", help="JSON object passed as execution context.")
+    do_p.add_argument("--read-only-leaf", action="store_true", help="Execute via S0 precision leaf bypass.")
+    do_p.add_argument("--stage-demote", action="store_true", help="Immediately demote capability stage.")
+    do_p.add_argument("--stage-status", action="store_true", help="Show current capability stage status.")
+    do_p.add_argument("--json", action="store_true", help="Emit JSON output.")
 
     return parser
 
@@ -105,6 +117,16 @@ def main(argv: list[str] | None = None) -> int:
         _emit(payload, as_json=bool(args.json))
         return 0
 
+    if args.command == "explain":
+        from smartscript_depot.explain import explain_pack
+
+        rendered = explain_pack(args.target)
+        if args.json:
+            _emit({"target": args.target, "explanation": rendered}, as_json=True)
+        else:
+            print(rendered)
+        return 0
+
     if args.command == "serve-rpc":
         server = JsonRpcServer(registry=registry)
         return server.serve_stdio()
@@ -141,6 +163,41 @@ def main(argv: list[str] | None = None) -> int:
         except ImportError:
             report = _local_doctor(registry)
         _emit(report, as_json=args.json)
+        return 0
+
+    if args.command == "do":
+        from smartscript_depot.meta.do_router import DoRouter
+        from smartscript_depot.meta.stage_controller import StageController
+
+        controller = StageController()
+        if args.stage_status:
+            payload = {
+                "stage": controller.stage,
+                "escape_rate": controller.escape_rate,
+                "failure_rate": controller.failure_rate,
+                "capability_gaps_logged": controller.capability_gaps_logged,
+            }
+            _emit(payload, as_json=args.json)
+            return 0
+        if args.stage_demote:
+            payload = controller.demote(reason="cli_stage_demote")
+            _emit(payload, as_json=args.json)
+            return 0
+        try:
+            ctx = json.loads(args.context) if args.context else {}
+        except json.JSONDecodeError as exc:
+            print(f"Invalid --context JSON: {exc}", file=sys.stderr)
+            return 2
+        if not isinstance(ctx, dict):
+            print("Invalid --context: expected a JSON object", file=sys.stderr)
+            return 2
+        router = DoRouter(registry=registry, stage_controller=controller)
+        receipt = router.dispatch(
+            args.intent,
+            context=ctx,
+            read_only_leaf=bool(args.read_only_leaf),
+        )
+        _emit(receipt, as_json=args.json)
         return 0
 
     parser.print_help()
