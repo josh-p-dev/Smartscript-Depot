@@ -45,12 +45,12 @@ def resolve_secret(
 
     try:
         import keyring  # type: ignore[import-not-found]
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
 
     try:
         secret = keyring.get_password(keyring_service, env_var)
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
 
     if isinstance(secret, str) and secret.strip():

@@ -33,8 +33,8 @@ from smartscript_depot.core.verdicts import (
 
 __all__ = [
     "ALIGNMENT_VERDICTS",
-    "AlignmentVerdict",
     "AirgapSafeMixin",
+    "AlignmentVerdict",
     "ConstitutionalMixin",
     "ConstitutionalVerdictV1",
     "CuriousS2Mixin",

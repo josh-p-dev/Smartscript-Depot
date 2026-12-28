@@ -53,7 +53,7 @@ class PackRegistry:
                         if isinstance(root, (str, Path)) and Path(root).is_dir():
                             self.register_root(str(ns), root)
                 discovered[ep.name] = target
-            except Exception as exc:  # pragma: no cover - defensive for external plugins
+            except Exception as exc:  # noqa: BLE001  # pragma: no cover - defensive for external plugins
                 discovered[ep.name] = {"error": str(exc)}
         return discovered
 
@@ -143,7 +143,7 @@ class PackRegistry:
                         continue
                     seen_paths.add(resolved)
                     rel = path.relative_to(root).as_posix()
-                    pack_name = rel[: -len(".smartscript.json")] if rel.endswith(".smartscript.json") else rel
+                    pack_name = rel.removesuffix(".smartscript.json")
                     try:
                         data = json.loads(path.read_text(encoding="utf-8"))
                         pack_id = str(data.get("id") or f"{ns}/{pack_name}")

@@ -12,9 +12,10 @@ import os
 import urllib.error
 import urllib.request
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import Any, Literal
 
 from .secrets import resolve_secret
 
@@ -42,7 +43,7 @@ def _default_json_post_transport(
 
     parsed = json.loads(raw) if raw else {}
     if not isinstance(parsed, dict):
-        raise RuntimeError(f"Expected JSON object response from {url}")
+        raise RuntimeError(f"Expected JSON object response from {url}")  # noqa: TRY004
     return parsed
 
 

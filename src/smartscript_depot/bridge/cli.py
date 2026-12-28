@@ -102,7 +102,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "inspect":
         manifest = registry.load_manifest(args.uri)
         payload = _serialize_manifest(manifest)
-        _emit(payload, as_json=True if args.json else False)
+        _emit(payload, as_json=bool(args.json))
         return 0
 
     if args.command == "serve-rpc":

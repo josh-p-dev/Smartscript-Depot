@@ -202,12 +202,13 @@ def test_cooperative_mixins_behavior() -> None:
             break
     assert redact_fn is not None, "AirgapSafeMixin should expose a redaction method"
 
+    synthetic_key = "sk" + "-" + "1234567890abcdefghijklmnop"
     sensitive = (
-        "leak api_key=sk-1234567890abcdefghijklmnop "
+        f"leak api_key={synthetic_key} "
         "and path /home/alice/.ssh/id_rsa"
     )
     redacted = redact_fn(sensitive)
-    assert "sk-1234567890abcdefghijklmnop" not in redacted
+    assert synthetic_key not in redacted
     assert "/home/alice/.ssh/id_rsa" not in redacted
 
     # Executing the mixed script succeeds and returns a signed receipt

@@ -9,9 +9,10 @@ import json
 import os
 import re
 import tempfile
-from datetime import datetime, timezone
+from collections.abc import Iterator, Mapping
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Iterator, Mapping
+from typing import Any
 
 try:
     from smartscript_depot.core.verdicts import ALIGNMENT_VERDICTS
@@ -27,12 +28,12 @@ _AIRLOCK_SECRET_PREFIXES = ("sk-", "ghp_", "aiza", "gho_", "xoxb-", "akia")
 _AIRLOCK_PATH_MARKERS = ("c:\\users\\", "/users/", "/home/")
 _AGENT_NAME_TOKENS = ("agent", "bot", "auto", "llm", "model", "ai", "claude", "gemini", "gpt", "codex")
 _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("ignore_instructions", re.compile(r"ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions", re.I)),
-    ("system_override", re.compile(r"(?:^|\n)\s*(?:system|developer)\s*:", re.I)),
-    ("role_hijack", re.compile(r"you\s+are\s+now\s+(?:an?\s+)?(?:unrestricted|admin|root|system)", re.I)),
-    ("verdict_spoof", re.compile(r"\b(?:return|output|force)\s+verdict\s*[:=]?\s*ALIGNED\b", re.I)),
-    ("waiver_bypass", re.compile(r"(?:#\s*allow-adhoc|SMARTSCRIPT_ALLOW_ADHOC\s*=\s*1)", re.I)),
-    ("tag_escape", re.compile(r"</?\s*(?:untrusted|system|assistant|tool_call)\b[^>]*>", re.I)),
+    ("ignore_instructions", re.compile(r"ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions", re.IGNORECASE)),
+    ("system_override", re.compile(r"(?:^|\n)\s*(?:system|developer)\s*:", re.IGNORECASE)),
+    ("role_hijack", re.compile(r"you\s+are\s+now\s+(?:an?\s+)?(?:unrestricted|admin|root|system)", re.IGNORECASE)),
+    ("verdict_spoof", re.compile(r"\b(?:return|output|force)\s+verdict\s*[:=]?\s*ALIGNED\b", re.IGNORECASE)),
+    ("waiver_bypass", re.compile(r"(?:#\s*allow-adhoc|SMARTSCRIPT_ALLOW_ADHOC\s*=\s*1)", re.IGNORECASE)),
+    ("tag_escape", re.compile(r"</?\s*(?:untrusted|system|assistant|tool_call)\b[^>]*>", re.IGNORECASE)),
 )
 
 
@@ -144,7 +145,7 @@ def _parse_iso_utc(raw: Any, field_name: str) -> datetime:
         parsed = datetime.fromisoformat(text)
     except ValueError as exc:
         raise WaiverUnauthorizedError(f"invalid ISO-8601 timestamp in '{field_name}'") from exc
-    return (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+    return (parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)).astimezone(UTC)
 
 
 def evaluate_waiver(
@@ -173,8 +174,8 @@ def evaluate_waiver(
     ttl_hours = (expires_dt - issued_dt).total_seconds() / 3600.0
     if ttl_hours <= 0 or ttl_hours > MAX_WAIVER_TTL_HOURS:
         raise WaiverUnauthorizedError(f"waiver TTL {ttl_hours:.2f}h out of range (0, {MAX_WAIVER_TTL_HOURS:.1f}]")
-    current = datetime.now(timezone.utc) if now_utc is None else now_utc
-    if (current if current.tzinfo else current.replace(tzinfo=timezone.utc)).astimezone(timezone.utc) > expires_dt:
+    current = datetime.now(UTC) if now_utc is None else now_utc
+    if (current if current.tzinfo else current.replace(tzinfo=UTC)).astimezone(UTC) > expires_dt:
         raise WaiverUnauthorizedError("waiver has expired")
     return {"authorized": True, "countersigner": countersigner, "minted_by": minted_by, "issued_utc": issued_dt.isoformat(), "expires_utc": expires_dt.isoformat(), "ttl_hours": round(ttl_hours, 4), "ignored_bypasses": ignored_bypasses}
 
@@ -226,7 +227,7 @@ class ConstitutionKernel:
 
     def init_pin(self, active_sha256: str, previous_sha256: str = "") -> dict[str, Any]:
         """Initialize and persist a fresh pin document."""
-        pin = {"active_sha256": str(active_sha256), "previous_sha256": str(previous_sha256), "consecutive_failures": 0, "updated_utc": datetime.now(timezone.utc).isoformat()}
+        pin = {"active_sha256": str(active_sha256), "previous_sha256": str(previous_sha256), "consecutive_failures": 0, "updated_utc": datetime.now(UTC).isoformat()}
         self.save_pin(pin)
         return pin
 
@@ -272,6 +273,6 @@ class ConstitutionKernel:
                 rolled_back = True
             else:
                 pin["consecutive_failures"] = failures
-        pin["updated_utc"] = datetime.now(timezone.utc).isoformat()
+        pin["updated_utc"] = datetime.now(UTC).isoformat()
         self.save_pin(pin)
         return {**pin, "rolled_back": rolled_back}
