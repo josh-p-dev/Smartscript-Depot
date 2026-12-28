@@ -1,0 +1,68 @@
+{
+  "schema_version": "smartscript.v2",
+  "schema": "smartscript.v2",
+  "id": "verify/slice",
+  "name": "Verify Slice Nozzle",
+  "uri": "depot://verify/slice",
+  "version": "0.2.0",
+  "description": "Deterministic slice verification nozzle: runs AST syntax and airlock/injection checks, executes targeted verification checks, and signs an HMAC-SHA256 do.receipt.v1.",
+  "ability": "verify.slice",
+  "maturity": {
+    "stage": 1,
+    "provenance": "live_execution",
+    "fallback_ref": "depot://verify/slice@0.1.0",
+    "usage_count": 0,
+    "expiry": null
+  },
+  "expr": {
+    "op": "Pipe",
+    "args": [
+      {
+        "op": "FanOut",
+        "args": [
+          {
+            "op": "Invoke",
+            "target": "ast_syntax"
+          },
+          {
+            "op": "Fence",
+            "name": "airlock+injection"
+          }
+        ]
+      },
+      {
+        "op": "Store",
+        "target": "do.receipt.v1.hmac"
+      }
+    ]
+  },
+  "steps": [
+    {
+      "id": "s0_syntax_and_airlock",
+      "kind": "det",
+      "params": {
+        "action": "syntax_and_airlock",
+        "checks": ["ast_syntax", "airlock", "injection"]
+      },
+      "depends_on": []
+    },
+    {
+      "id": "s0_targeted_checks",
+      "kind": "det",
+      "params": {
+        "action": "targeted_checks"
+      },
+      "depends_on": ["s0_syntax_and_airlock"]
+    },
+    {
+      "id": "s0_sign_do_receipt",
+      "kind": "det",
+      "params": {
+        "action": "sign_do_receipt",
+        "algorithm": "HMAC-SHA256",
+        "receipt_schema": "do.receipt.v1"
+      },
+      "depends_on": ["s0_targeted_checks"]
+    }
+  ]
+}
