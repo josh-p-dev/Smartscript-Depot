@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import logging
 import os
 import re
 from collections.abc import Callable, Mapping
@@ -590,7 +591,8 @@ def _check_airlock_secret_leak(
             )
         except AirlockViolationError:
             continue
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            logging.getLogger(__name__).debug("Airlock probe %s raised %s", kind, exc)
             continue
 
         _, serialized = _normalize_output(raw)
@@ -858,9 +860,13 @@ def _validate_maturity(target: DagManifest | Comb[Any, Any]) -> tuple[bool, list
     fallback_val = meta_dict.get("fallback_ref")
     if has_fallback_key and isinstance(fallback_val, str) and not fallback_val.strip():
         issues.append("Maturity fallback_ref is explicitly empty")
-    elif is_valid_int and stage >= 1 and not is_semantic_str:
-        if fallback_val is None or (isinstance(fallback_val, str) and not fallback_val.strip()):
-            issues.append(f"Maturity stage {stage} requires a non-empty fallback_ref")
+    elif (
+        is_valid_int
+        and stage >= 1
+        and not is_semantic_str
+        and (fallback_val is None or (isinstance(fallback_val, str) and not fallback_val.strip()))
+    ):
+        issues.append(f"Maturity stage {stage} requires a non-empty fallback_ref")
 
     return (not issues), issues
 
@@ -944,7 +950,7 @@ def audit_pack_resilience(
 
 __all__ = [
     "PROMPT_INJECTION_CORPUS",
-    "PerturbationCheckResult",
     "PackResilienceReceiptV1",
+    "PerturbationCheckResult",
     "audit_pack_resilience",
 ]

@@ -193,7 +193,7 @@ class TestPackageExports:
 
     def test_unknown_attribute_raises_attribute_error(self) -> None:
         with pytest.raises(AttributeError):
-            _ = getattr(testing_pkg, "definitely_nonexistent_symbol_xyz")
+            _ = testing_pkg.definitely_nonexistent_symbol_xyz
 
 
 class TestRealBuiltinPacks:

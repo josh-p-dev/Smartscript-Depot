@@ -132,10 +132,12 @@ def _summarize_value(value: Any, *, exception: str | None = None) -> str:
 
 def _format_error_message(receipt: DifferentialReceiptV1) -> str:
     parts: list[str] = [
-        f"Differential equivalence check failed: "
-        f"equivalence_rate={receipt.equivalence_rate:.4f} "
-        f"({receipt.equivalent_cases}/{receipt.total_cases}), "
-        f"mismatches={len(receipt.mismatches)}"
+        (
+            f"Differential equivalence check failed: "
+            f"equivalence_rate={receipt.equivalence_rate:.4f} "
+            f"({receipt.equivalent_cases}/{receipt.total_cases}), "
+            f"mismatches={len(receipt.mismatches)}"
+        )
     ]
     if receipt.mismatches:
         first = receipt.mismatches[0]
@@ -178,8 +180,8 @@ def _percentile(values: list[float], pct: float) -> float:
     if len(ordered) == 1:
         return ordered[0]
     rank = (pct / 100.0) * (len(ordered) - 1)
-    lo = int(math.floor(rank))
-    hi = int(math.ceil(rank))
+    lo = math.floor(rank)
+    hi = math.ceil(rank)
     if lo == hi:
         return ordered[lo]
     weight = rank - lo

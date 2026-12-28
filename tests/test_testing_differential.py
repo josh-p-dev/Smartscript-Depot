@@ -133,7 +133,7 @@ def test_exception_mismatch_and_match() -> None:
         return x
 
     def returns_zero(x: int) -> int:
-        return 0 if x < 0 else x
+        return max(x, 0)
 
     def raises_key(x: int) -> int:
         if x < 0:

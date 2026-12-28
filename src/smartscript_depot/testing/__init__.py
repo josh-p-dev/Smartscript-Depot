@@ -41,31 +41,28 @@ _DIFFERENTIAL_EXPORTS: frozenset[str] = frozenset(
 )
 
 __all__ = [
-    # perturbation
     "PROMPT_INJECTION_CORPUS",
-    "PerturbationCheckResult",
-    "PackResilienceReceiptV1",
-    "audit_pack_resilience",
-    # cassette (lazy)
-    "CassetteMode",
-    "CassetteMissPolicy",
-    "CassetteError",
-    "CassetteMissError",
     "CassetteAirlockError",
     "CassetteEntryV1",
-    "canonical_request_key",
-    "scrub_for_cassette",
-    "CassetteStore",
+    "CassetteError",
+    "CassetteHarness",
+    "CassetteMissError",
+    "CassetteMissPolicy",
+    "CassetteMode",
     "CassetteRecorder",
     "CassetteReplayer",
-    "CassetteHarness",
-    # differential (lazy)
-    "DifferentialEquivalenceError",
+    "CassetteStore",
     "DifferentialCaseResult",
+    "DifferentialEquivalenceError",
     "DifferentialMismatch",
     "DifferentialReceiptV1",
-    "run_differential_equivalence",
+    "PackResilienceReceiptV1",
+    "PerturbationCheckResult",
     "assert_differential_equivalence",
+    "audit_pack_resilience",
+    "canonical_request_key",
+    "run_differential_equivalence",
+    "scrub_for_cassette",
 ]
 
 
