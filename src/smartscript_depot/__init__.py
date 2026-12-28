@@ -12,8 +12,20 @@ from smartscript_depot.core.verdicts import (
     SmartScriptRunReceipt,
 )
 from smartscript_depot.explain import explain_pack
+from smartscript_depot.frontier import (
+    DistilledMotif,
+    Race,
+    Speculate,
+    TournamentReceiptV1,
+    TraceEventV1,
+    compile_motif_to_manifest,
+    mine_repeated_motifs,
+    render_ascii_tree,
+    render_html_report,
+    render_mermaid,
+)
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 
 def do(
@@ -34,10 +46,20 @@ __all__ = [
     "AlignmentVerdict",
     "ConstitutionalVerdictV1",
     "DagExecutor",
+    "DistilledMotif",
     "PackRegistry",
+    "Race",
     "SmartScript",
     "SmartScriptRunReceipt",
+    "Speculate",
+    "TournamentReceiptV1",
+    "TraceEventV1",
     "__version__",
+    "compile_motif_to_manifest",
     "do",
     "explain_pack",
+    "mine_repeated_motifs",
+    "render_ascii_tree",
+    "render_html_report",
+    "render_mermaid",
 ]

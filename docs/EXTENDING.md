@@ -160,18 +160,40 @@ Always match the ability to the input modality. **Never force `jev-1.16.0` to be
 
 ---
 
-## 5. v0.2.0 Fractal Algebra & Meta SmartScripts
+## 5. v0.2.2 Fractal Algebra, `v2.1` Packs & Meta SmartScripts
 
-SmartScript Depot v0.2.0 exposes **Fractal Algebra** — composable combinators over `SmartScript`s so small, single-purpose scripts combine algebraically into deeper workflows without losing ARMOR provenance or Self-Applying Constitutions:
+SmartScript Depot v0.2.2 expands **Fractal Algebra** — composable combinators over `SmartScript`s so small, single-purpose scripts combine algebraically into deeper workflows without losing ARMOR provenance, `MaturityMeta` lifecycle metadata, or Self-Applying Constitutions:
 
-- **Sequence & branching combinators** compose SmartScripts while propagating structured envelopes, tier receipts, and failure semantics.
-- **Parallel & fallback combinators** fan out independent steps or degrade gracefully across semantic `[abilities.*]` without duplicating orchestration glue.
+- **Sequence & branching combinators (`Pipe >>`, `Race`, `Speculate`)** compose SmartScripts while propagating structured envelopes, tier receipts, and failure semantics.
+- **Parallel, barrier & fallback combinators (`FanOut |`, `Recurse`, `Fence`, `Store`)** fan out independent steps, enforce airlock/injection barriers, memoize receipts, or degrade gracefully across semantic `[abilities.*]` without duplicating orchestration glue.
+- **`.to_comb()` lowering:** Author library SmartScripts as clean Python classes and lower them into algebraic combinators via `.to_comb()` so they participate directly in DAG compilation, explanation, visualization, and replay receipts.
+- **`MaturityMeta` & `smartscript.v2.1` packs:** Declarative `smartscript.v2.1` manifests carry both:
+  - `expr` — the canonical algebraic combinator expression tree (`Pipe`, `FanOut`, `Recurse`, `Fence`, `Store`, `Race`, `Speculate`), and
+  - `maturity` — a `MaturityMeta` block tracking creation timestamp, expiry window, and lifecycle metadata for safe pack evolution.
 - **`depot://meta/do`** — the meta-execution SmartScript that accepts a structured plan or natural-language goal, selects and composes the right registered `depot://` SmartScripts, and preserves full execution receipts.
 - **`depot://context/descend`** — recursively descends through layered context under the `[context]` policy, pulling only the relevant structured artifacts into System 1/System 2 without flattening provenance or blowing the context budget.
 
+### Wiring Permissioned Local Context (Obsidian `IdeaDistiller` Pattern)
+
+Use `depot://context/descend` alongside `IdeaDistillerSmartScript` to keep personal knowledge graphs local, scoped, and lossless:
+
+1. **Preserve verbatim source text:** `IdeaDistillerSmartScript.distill()` archives the raw note in `verbatim_archive` while extracting atomic `ConceptNode`s, `#tags`, entities, and `[[wikilinks]]`.
+2. **Scope before exposure:** Declare scopes in note frontmatter inside your Obsidian vault (`obsidian_store`). `depot://context/descend` filters by authorized scope *before* building summaries or exposing slices to downstream System 1/System 2 steps.
+3. **Compose cleanly:** Wire `depot://context/descend` into your custom SmartScript or `depot://meta/do` workflow so mixed-permission folders rebuild safe local bucket views without leaking restricted notes.
+
 ---
 
-## 6. Calling from TypeScript, Obsidian, or Rust (`serve-rpc`)
+## 6. Visualizing, Distilling & Exposing Packs over MCP
+
+Turn authored or mined SmartScripts into inspectable artifacts and universal agent tools:
+
+- **Visualize (`smartscript-depot viz`):** Render any `depot://` pack or `smartscript.v2.1` manifest (plus optional execution receipts showing latency and cost overlays) into Mermaid, ASCII, HTML, or JSON graphs. Labels are HTML-escaped and sanitized offline.
+- **Distill (`smartscript-depot distill`):** Compile repeated successful `TraceEventV1` motifs into declarative `smartscript.v2.1` manifests complete with lifted typed parameters, `expr` trees, and `MaturityMeta`. Every candidate motif passes fail-closed `check_airlock()`, prompt-injection, shell-injection, and secret-leakage gates before emission.
+- **Expose over MCP (`smartscript-depot mcp`):** Launch the zero-dependency universal stdio MCP server to expose all 8 `depot_*` tools and `depot://` resources to Antigravity, Codex CLI, Claude Code, and Cursor. See the full setup and tool reference in [MCP_SERVER.md](MCP_SERVER.md).
+
+---
+
+## 7. Calling from TypeScript, Obsidian, or Rust (`serve-rpc`)
 
 Run the JSON-RPC server:
 
