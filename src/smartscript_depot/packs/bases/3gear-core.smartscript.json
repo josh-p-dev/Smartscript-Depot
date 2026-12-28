@@ -1,0 +1,51 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "bases/3gear-core",
+  "name": "3gear-core",
+  "version": "0.1.0",
+  "ability": "canonical-3gear-execution",
+  "extends": null,
+  "uses": [],
+  "mixins": [],
+  "params": {},
+  "steps": [
+    {
+      "id": "s0",
+      "kind": "det",
+      "ref": "",
+      "params": {
+        "action": "extract"
+      },
+      "depends_on": [],
+      "on_error": "fail"
+    },
+    {
+      "id": "s1",
+      "kind": "jev_s1",
+      "ref": "",
+      "params": {
+        "gate": "alignment"
+      },
+      "depends_on": [
+        "s0"
+      ],
+      "on_error": "fail"
+    },
+    {
+      "id": "s2",
+      "kind": "embedded_s2",
+      "ref": "",
+      "params": {
+        "mode": "reason"
+      },
+      "depends_on": [
+        "s1"
+      ],
+      "on_error": "fail"
+    }
+  ],
+  "metadata": {
+    "role": "base",
+    "description": "Canonical S0 -> S1 -> S2 3-gear SmartScript base manifest."
+  }
+}
