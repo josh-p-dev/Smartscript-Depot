@@ -1,0 +1,53 @@
+{
+  "schema": "smartscript.v2",
+  "extends": [
+    "depot://bases/3gear-core",
+    "depot://bases/mixin-constitutional"
+  ],
+  "id": "constitution-review",
+  "name": "Constitution Review Portal",
+  "description": "Audits proposed artifacts, diffs, and packs against the active pinned N-1 constitution with airlock, injection fencing, and signed receipts.",
+  "version": "1.0.0",
+  "verdicts": [
+    "ALIGNED",
+    "VIOLATION",
+    "ESCALATE_TO_CURIOUS_S2",
+    "ESCALATE_TO_S2B",
+    "INTELLIGENCE_UNAVAILABLE"
+  ],
+  "gears": {
+    "s0": {
+      "role": "deterministic_gate",
+      "checks": [
+        "check_airlock",
+        "detect_prompt_injection",
+        "fence_untrusted_content",
+        "assert_n_minus_1_auditor",
+        "enter_audit_frame",
+        "compute_cache_key"
+      ],
+      "on_missing_keys": "INTELLIGENCE_UNAVAILABLE"
+    },
+    "s1": {
+      "role": "calibrated_triage",
+      "engine": "jev-1.16.0",
+      "task": "score_constitutional_alignment",
+      "allowed_verdicts": [
+        "ALIGNED",
+        "VIOLATION",
+        "ESCALATE_TO_CURIOUS_S2",
+        "INTELLIGENCE_UNAVAILABLE"
+      ]
+    },
+    "s2a": {
+      "role": "curious_reasoner",
+      "task": "deep_review_ambiguous_clauses",
+      "escalate_on_uncertainty": "ESCALATE_TO_S2B"
+    },
+    "s2b": {
+      "role": "final_arbiter",
+      "task": "resolve_contested_constitutional_review",
+      "requires_signed_receipt": true
+    }
+  }
+}

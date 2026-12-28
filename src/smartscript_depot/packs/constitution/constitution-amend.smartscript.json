@@ -1,0 +1,53 @@
+{
+  "schema": "smartscript.v2",
+  "extends": [
+    "depot://bases/3gear-core",
+    "depot://bases/mixin-constitutional"
+  ],
+  "id": "constitution-amend",
+  "name": "Constitution Amend Portal",
+  "description": "Evaluates proposed constitutional amendments under strict N-1 separation, human-countersigned waiver policy, and cycle protection.",
+  "version": "1.0.0",
+  "verdicts": [
+    "ALIGNED",
+    "VIOLATION",
+    "ESCALATE_TO_CURIOUS_S2",
+    "ESCALATE_TO_S2B",
+    "INTELLIGENCE_UNAVAILABLE"
+  ],
+  "gears": {
+    "s0": {
+      "role": "deterministic_gate",
+      "checks": [
+        "assert_n_minus_1_auditor",
+        "enter_audit_frame",
+        "evaluate_waiver",
+        "check_airlock",
+        "detect_prompt_injection"
+      ],
+      "ignore_adhoc_bypasses": true,
+      "on_missing_keys": "INTELLIGENCE_UNAVAILABLE"
+    },
+    "s1": {
+      "role": "calibrated_triage",
+      "engine": "jev-1.16.0",
+      "task": "assess_amendment_consistency",
+      "allowed_verdicts": [
+        "ALIGNED",
+        "VIOLATION",
+        "ESCALATE_TO_CURIOUS_S2",
+        "INTELLIGENCE_UNAVAILABLE"
+      ]
+    },
+    "s2a": {
+      "role": "curious_reasoner",
+      "task": "analyze_amendment_second_order_effects",
+      "escalate_on_uncertainty": "ESCALATE_TO_S2B"
+    },
+    "s2b": {
+      "role": "final_arbiter",
+      "task": "ratify_or_reject_amendment_proposal",
+      "requires_signed_receipt": true
+    }
+  }
+}
