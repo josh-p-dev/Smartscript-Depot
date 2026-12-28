@@ -1,0 +1,53 @@
+{
+  "schema": "smartscript.v2",
+  "extends": [
+    "depot://bases/3gear-core",
+    "depot://bases/mixin-constitutional"
+  ],
+  "id": "constitution-evolve",
+  "name": "Constitution Evolve Portal",
+  "description": "Synthesizes evidence-backed constitutional evolution candidates from live outcomes while preserving automatic rollback on consecutive failures.",
+  "version": "1.0.0",
+  "verdicts": [
+    "ALIGNED",
+    "VIOLATION",
+    "ESCALATE_TO_CURIOUS_S2",
+    "ESCALATE_TO_S2B",
+    "INTELLIGENCE_UNAVAILABLE"
+  ],
+  "gears": {
+    "s0": {
+      "role": "deterministic_gate",
+      "checks": [
+        "load_pin",
+        "record_live_outcome",
+        "assert_n_minus_1_auditor",
+        "check_airlock",
+        "fence_untrusted_content"
+      ],
+      "auto_rollback_failure_threshold": 2,
+      "on_missing_keys": "INTELLIGENCE_UNAVAILABLE"
+    },
+    "s1": {
+      "role": "calibrated_triage",
+      "engine": "jev-1.16.0",
+      "task": "score_evolution_signal_quality",
+      "allowed_verdicts": [
+        "ALIGNED",
+        "VIOLATION",
+        "ESCALATE_TO_CURIOUS_S2",
+        "INTELLIGENCE_UNAVAILABLE"
+      ]
+    },
+    "s2a": {
+      "role": "curious_reasoner",
+      "task": "draft_minimal_evolution_diff",
+      "escalate_on_uncertainty": "ESCALATE_TO_S2B"
+    },
+    "s2b": {
+      "role": "final_arbiter",
+      "task": "gate_evolution_candidate_for_amend_portal",
+      "requires_signed_receipt": true
+    }
+  }
+}

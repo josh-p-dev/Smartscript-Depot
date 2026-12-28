@@ -1,0 +1,51 @@
+{
+  "schema": "smartscript.v2",
+  "extends": [
+    "depot://bases/3gear-core",
+    "depot://bases/mixin-constitutional"
+  ],
+  "id": "constitution-drift",
+  "name": "Constitution Drift Portal",
+  "description": "Detects semantic and structural drift between live depot packs/code and the active pinned constitution over time.",
+  "version": "1.0.0",
+  "verdicts": [
+    "ALIGNED",
+    "VIOLATION",
+    "ESCALATE_TO_CURIOUS_S2",
+    "ESCALATE_TO_S2B",
+    "INTELLIGENCE_UNAVAILABLE"
+  ],
+  "gears": {
+    "s0": {
+      "role": "deterministic_gate",
+      "checks": [
+        "load_pin",
+        "check_airlock",
+        "fence_untrusted_content",
+        "compute_cache_key"
+      ],
+      "on_missing_keys": "INTELLIGENCE_UNAVAILABLE"
+    },
+    "s1": {
+      "role": "calibrated_triage",
+      "engine": "jev-1.16.0",
+      "task": "classify_drift_severity",
+      "allowed_verdicts": [
+        "ALIGNED",
+        "VIOLATION",
+        "ESCALATE_TO_CURIOUS_S2",
+        "INTELLIGENCE_UNAVAILABLE"
+      ]
+    },
+    "s2a": {
+      "role": "curious_reasoner",
+      "task": "diagnose_root_cause_of_drift",
+      "escalate_on_uncertainty": "ESCALATE_TO_S2B"
+    },
+    "s2b": {
+      "role": "final_arbiter",
+      "task": "adjudicate_remediation_or_rollback",
+      "requires_signed_receipt": true
+    }
+  }
+}
