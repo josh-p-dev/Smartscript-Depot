@@ -3,6 +3,7 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
+from smartscript_depot.core.algebra import ExecContext, compile_expr
 from smartscript_depot.core.dag import (
     DagManifest,
     DagNode,
@@ -151,6 +152,72 @@ class DagExecutor:
             )
             outputs[f"use:{use_ref}"] = sub_receipt.outputs
             last_provenance = sub_receipt.provenance
+
+        # Execute v2.1 algebraic expression when present
+        if manifest.expr is not None:
+            comb = compile_expr(manifest.expr)
+            exec_ctx = ExecContext(
+                inputs=dict(ctx),
+                bindings=dict(manifest.params),
+                budget_remaining_usd=ctx.get("budget_remaining_usd"),
+                router=active_router,
+                registry=self.registry,
+            )
+            res = comb(ctx, exec_ctx)
+            raw_verdict = (
+                res.verdict if res.verdict in ALIGNMENT_VERDICTS else AlignmentVerdict.ALIGNED.value
+            )
+            if raw_verdict == AlignmentVerdict.VIOLATION.value:
+                status = "violation"
+                g8_action = "halt"
+            elif raw_verdict == AlignmentVerdict.INTELLIGENCE_UNAVAILABLE.value:
+                status = "degraded"
+                g8_action = "escalate"
+            elif raw_verdict.startswith("ESCALATE"):
+                status = "ok" if res.ok else "error"
+                g8_action = "escalate"
+            elif not res.ok:
+                status = "error"
+                g8_action = "proceed"
+            else:
+                status = "ok"
+                g8_action = "proceed"
+
+            final_verdict = ConstitutionalVerdictV1(
+                verdict=raw_verdict,
+                g8_action=g8_action,
+                provenance=res.provenance,
+                evidence_refs=list(res.evidence_refs),
+            )
+            step_receipts.append(
+                {
+                    "step": "expr",
+                    "kind": "expr",
+                    "op": manifest.expr.get("op"),
+                    "status": status,
+                    "ok": res.ok,
+                    "verdict": raw_verdict,
+                    "provenance": res.provenance,
+                    "cost_usd": res.cost_usd,
+                    "latency_ms": res.latency_ms,
+                    "evidence_refs": list(res.evidence_refs),
+                    "error": res.error,
+                    "trace": list(exec_ctx.trace),
+                }
+            )
+            outputs["value"] = res.value
+            outputs["error"] = res.error
+            receipt = SmartScriptRunReceipt(
+                script_id=script_id,
+                run_id=run_id,
+                status=status,
+                provenance=res.provenance,
+                verdict=final_verdict,
+                step_receipts=step_receipts,
+                outputs=outputs,
+            )
+            receipt.sign()
+            return receipt
 
         # Execute DAG steps in topological order
         ordered_steps = topological_sort_steps(manifest.steps)

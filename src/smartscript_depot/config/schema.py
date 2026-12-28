@@ -13,6 +13,8 @@ ProviderKind = Literal[
     "local_openai",
     "local_audio",
     "local_exact",
+    "process",
+    "http",
 ]
 
 BUILTIN_ABILITY_NAMES: tuple[str, ...] = (
@@ -24,6 +26,12 @@ BUILTIN_ABILITY_NAMES: tuple[str, ...] = (
     "local_stt",
     "local_tts",
     "local_wake",
+)
+
+ALL_BUILTIN_ABILITY_NAMES: tuple[str, ...] = (
+    *BUILTIN_ABILITY_NAMES,
+    "s1_vision_still",
+    "s2_video",
 )
 
 DEFAULT_S2_MODEL = "deepseek/deepseek-v4.1-flash-1214"
@@ -52,6 +60,8 @@ class ProviderConfig:
     api_key_env: str | None = None
     local: bool = False
     extra: dict[str, Any] = field(default_factory=dict)
+    argv: list[str] = field(default_factory=list)
+    timeout_s: float = 60.0
 
 
 @dataclass
@@ -98,6 +108,7 @@ class DepotConfig:
     providers: dict[str, ProviderConfig] = field(default_factory=dict)
     abilities: dict[str, AbilityConfig] = field(default_factory=dict)
     apps: dict[str, dict[str, Any]] = field(default_factory=dict)
+    context: dict[str, Any] = field(default_factory=dict)
 
     def app(self, name: str) -> dict[str, Any]:
         """Return the open configuration namespace for an app, or {}."""
@@ -161,6 +172,14 @@ def default_depot_config() -> DepotConfig:
             privacy="cloud_ok",
             fallbacks=["local_exact"],
         ),
+        "s1_vision_still": AbilityConfig(
+            name="s1_vision_still",
+            provider="jev",
+            model="jev-1.16.0",
+            latency="realtime",
+            privacy="cloud_ok",
+            fallbacks=["local_exact"],
+        ),
         "s2_fast": AbilityConfig(
             name="s2_fast",
             provider="openrouter",
@@ -182,6 +201,14 @@ def default_depot_config() -> DepotConfig:
             provider="openrouter",
             model=DEFAULT_S2_MODEL,
             latency="interactive",
+            privacy="cloud_ok",
+            fallbacks=["local_openai"],
+        ),
+        "s2_video": AbilityConfig(
+            name="s2_video",
+            provider="openrouter",
+            model=DEFAULT_S2_MODEL,
+            latency="background",
             privacy="cloud_ok",
             fallbacks=["local_openai"],
         ),
@@ -216,4 +243,5 @@ def default_depot_config() -> DepotConfig:
         providers=providers,
         abilities=abilities,
         apps={},
+        context={},
     )

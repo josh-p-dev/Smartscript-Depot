@@ -121,7 +121,15 @@ fallbacks = []
 # enabled = true
 """
 
-_PROVIDER_KNOWN_KEYS = {"name", "kind", "base_url", "api_key_env", "local", "extra"}
+_PROVIDER_SCALAR_KEYS = {
+    "kind",
+    "base_url",
+    "api_key_env",
+    "local",
+    "argv",
+    "timeout_s",
+}
+_PROVIDER_KNOWN_KEYS = {"name", *_PROVIDER_SCALAR_KEYS, "extra"}
 _ABILITY_KNOWN_KEYS = {
     "name",
     "provider",
@@ -171,6 +179,59 @@ def _merge_core(core: CoreConfig, raw: dict[str, Any]) -> None:
         core.escalation_enabled = bool(raw["escalation_enabled"])
 
 
+def _is_nested_provider_namespace(name: str, entry: Any) -> bool:
+    return (
+        name in ("http", "process")
+        and isinstance(entry, dict)
+        and bool(entry)
+        and all(isinstance(val, dict) for val in entry.values())
+        and not any(key in entry for key in _PROVIDER_SCALAR_KEYS)
+    )
+
+
+def _merge_single_provider(
+    providers: dict[str, ProviderConfig],
+    name: str,
+    entry: dict[str, Any],
+    *,
+    default_kind: str | None = None,
+    default_local: bool = False,
+) -> None:
+    existing = providers.get(name)
+    extra: dict[str, Any] = copy.deepcopy(existing.extra) if existing else {}
+    if isinstance(entry.get("extra"), dict):
+        extra = _deep_merge_dict(extra, entry["extra"])
+    for key, value in entry.items():
+        if key not in _PROVIDER_KNOWN_KEYS:
+            extra[key] = copy.deepcopy(value)
+
+    if existing is None:
+        providers[name] = ProviderConfig(
+            name=name,
+            kind=str(entry.get("kind", default_kind if default_kind is not None else name)),
+            base_url=str(entry.get("base_url", "")),
+            api_key_env=entry.get("api_key_env"),
+            local=bool(entry.get("local", default_local)),
+            extra=extra,
+            argv=[str(item) for item in entry["argv"]] if "argv" in entry else [],
+            timeout_s=float(entry.get("timeout_s", 60.0)),
+        )
+    else:
+        if "kind" in entry:
+            existing.kind = str(entry["kind"])
+        if "base_url" in entry:
+            existing.base_url = str(entry["base_url"])
+        if "api_key_env" in entry:
+            existing.api_key_env = entry["api_key_env"]
+        if "local" in entry:
+            existing.local = bool(entry["local"])
+        if "argv" in entry:
+            existing.argv = [str(item) for item in entry["argv"]]
+        if "timeout_s" in entry:
+            existing.timeout_s = float(entry["timeout_s"])
+        existing.extra = extra
+
+
 def _merge_providers(
     providers: dict[str, ProviderConfig],
     raw_providers: dict[str, Any],
@@ -178,33 +239,18 @@ def _merge_providers(
     for name, entry in raw_providers.items():
         if not isinstance(entry, dict):
             continue
-        existing = providers.get(name)
-        extra: dict[str, Any] = copy.deepcopy(existing.extra) if existing else {}
-        if isinstance(entry.get("extra"), dict):
-            extra = _deep_merge_dict(extra, entry["extra"])
-        for key, value in entry.items():
-            if key not in _PROVIDER_KNOWN_KEYS:
-                extra[key] = copy.deepcopy(value)
-
-        if existing is None:
-            providers[name] = ProviderConfig(
-                name=name,
-                kind=str(entry.get("kind", name)),
-                base_url=str(entry.get("base_url", "")),
-                api_key_env=entry.get("api_key_env"),
-                local=bool(entry.get("local", False)),
-                extra=extra,
-            )
+        if _is_nested_provider_namespace(name, entry):
+            default_local = name == "process"
+            for sub_name, sub_entry in entry.items():
+                _merge_single_provider(
+                    providers,
+                    sub_name,
+                    sub_entry,
+                    default_kind=name,
+                    default_local=default_local,
+                )
         else:
-            if "kind" in entry:
-                existing.kind = str(entry["kind"])
-            if "base_url" in entry:
-                existing.base_url = str(entry["base_url"])
-            if "api_key_env" in entry:
-                existing.api_key_env = entry["api_key_env"]
-            if "local" in entry:
-                existing.local = bool(entry["local"])
-            existing.extra = extra
+            _merge_single_provider(providers, name, entry)
 
 
 def _merge_abilities(
@@ -279,6 +325,10 @@ def _apply_layer(config: DepotConfig, layer: dict[str, Any], source: str) -> Non
             else:
                 config.apps[app_name] = copy.deepcopy(app_cfg)
 
+    raw_context = layer.get("context")
+    if isinstance(raw_context, dict):
+        config.context = _deep_merge_dict(config.context, raw_context)
+
 
 def _read_toml(path: Path) -> dict[str, Any]:
     with path.open("rb") as handle:
@@ -349,6 +399,17 @@ def _probe_url(url: str, timeout: float = 2.0) -> tuple[bool, str]:
         return False, type(exc).__name__
 
 
+def _is_known_provider(
+    provider_ref: str, providers: dict[str, ProviderConfig]
+) -> bool:
+    if provider_ref in providers:
+        return True
+    for prefix in ("http.", "process."):
+        if provider_ref.startswith(prefix) and provider_ref[len(prefix) :] in providers:
+            return True
+    return False
+
+
 def run_doctor(
     config: DepotConfig | None = None,
     live: bool = False,
@@ -385,6 +446,9 @@ def run_doctor(
                     warnings.append(
                         f"Provider '{name}' endpoint unreachable ({detail})."
                     )
+            elif provider.kind == "process":
+                report["reachable"] = True
+                report["reachability_detail"] = "local_process"
             else:
                 report["reachable"] = True
                 report["reachability_detail"] = "local_in_process"
@@ -394,14 +458,14 @@ def run_doctor(
     ability_reports: dict[str, dict[str, Any]] = {}
     all_providers_known = True
     for name, ability in cfg.abilities.items():
-        provider_known = ability.provider in cfg.providers
+        provider_known = _is_known_provider(ability.provider, cfg.providers)
         if not provider_known:
             all_providers_known = False
             warnings.append(
                 f"Ability '{name}' references unknown provider '{ability.provider}'."
             )
         missing_fallbacks = [
-            fb for fb in ability.fallbacks if fb not in cfg.providers
+            fb for fb in ability.fallbacks if not _is_known_provider(fb, cfg.providers)
         ]
         if missing_fallbacks:
             warnings.append(

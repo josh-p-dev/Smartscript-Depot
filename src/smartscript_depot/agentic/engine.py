@@ -215,14 +215,20 @@ class SmartScriptAgenticEngine:
         tool_calls: list[dict[str, Any]],
         citations: list[str],
     ) -> str:
-        observations: list[str] = list(fenced_inputs)
+        from smartscript_depot.core.algebra import AlgebraicResult, Comb, ExecContext, Recurse
+
         tools_desc = self.toolset.list_tools()
 
-        for step in range(1, self.max_steps + 1):
+        def _router_step(
+            state: dict[str, Any],
+            _exec_ctx: ExecContext,
+        ) -> AlgebraicResult[dict[str, Any]]:
+            next_step = int(state["step"]) + 1
+            observations = list(state["observations"])
             prompt = json.dumps(
                 {
                     "task": task,
-                    "step": step,
+                    "step": next_step,
                     "max_steps": self.max_steps,
                     "tools": tools_desc,
                     "observations": observations[-6:],
@@ -232,18 +238,85 @@ class SmartScriptAgenticEngine:
             raw_reply = _invoke_router(self.router, prompt, context=ctx)
             action = _parse_router_action(raw_reply)
             if action is None:
-                return f"Router completed at step {step} with empty response."
+                return AlgebraicResult(
+                    value={
+                        "step": next_step,
+                        "observations": observations,
+                        "done": True,
+                        "answer": f"Router completed at step {next_step} with empty response.",
+                    },
+                    ok=True,
+                    provenance="s2_router",
+                    verdict="ALIGNED",
+                    evidence_refs=(f"router:step:{next_step}:empty",),
+                )
 
             if "final" in action:
-                return str(action["final"])
+                return AlgebraicResult(
+                    value={
+                        "step": next_step,
+                        "observations": observations,
+                        "done": True,
+                        "answer": str(action["final"]),
+                    },
+                    ok=True,
+                    provenance="s2_router",
+                    verdict="ALIGNED",
+                    evidence_refs=(f"router:step:{next_step}:final",),
+                )
 
             tool_name = action.get("tool")
             tool_args = action.get("args", {})
             if not isinstance(tool_name, str) or not isinstance(tool_args, dict):
-                return f"Router stopped at step {step}: invalid action schema."
+                return AlgebraicResult(
+                    value={
+                        "step": next_step,
+                        "observations": observations,
+                        "done": True,
+                        "answer": f"Router stopped at step {next_step}: invalid action schema.",
+                    },
+                    ok=True,
+                    provenance="s2_router",
+                    verdict="ALIGNED",
+                    evidence_refs=(f"router:step:{next_step}:invalid_schema",),
+                )
 
             wrapped_out = self._run_tool_fenced(tool_name, tool_args, tool_calls, citations)
             observations.append(wrapped_out)
+            return AlgebraicResult(
+                value={
+                    "step": next_step,
+                    "observations": observations,
+                    "done": False,
+                    "answer": None,
+                },
+                ok=True,
+                provenance="s2_router",
+                verdict="ALIGNED",
+                evidence_refs=(f"router:step:{next_step}:tool:{tool_name}",),
+            )
+
+        loop = Recurse(
+            Comb(_router_step, op="agentic_router_step"),
+            stop_when=lambda state: bool(state.get("done")),
+            max_depth=self.max_steps,
+            key_fn=lambda state: state["step"],
+        )
+        exec_ctx = ExecContext(
+            inputs=ctx,
+            max_depth=self.max_steps,
+            router=self.router,
+        )
+        initial_state: dict[str, Any] = {
+            "step": 0,
+            "observations": list(fenced_inputs),
+            "done": False,
+            "answer": None,
+        }
+        result = loop(initial_state, exec_ctx)
+        final_state = result.value
+        if isinstance(final_state, dict) and final_state.get("done") and final_state.get("answer") is not None:
+            return str(final_state["answer"])
 
         return (
             f"Router reached max_steps={self.max_steps} with {len(tool_calls)} tool call(s) "
