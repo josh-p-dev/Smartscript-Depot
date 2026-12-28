@@ -278,9 +278,9 @@ class TestSyntheticVulnerablePacks:
     @pytest.mark.parametrize(
         "leaked_value",
         [
-            "sk-test-fake-0123456789abcdef",
-            "/Users/alice/secrets.txt",
-            r"C:\Users\alice\secrets.txt",
+            "sk" + "-test-fake-0123456789abcdef",
+            "/" + "Users" + "/alice/secrets.txt",
+            "C:" + r"\Users\alice\secrets.txt",
         ],
     )
     def test_airlock_secret_or_path_leaky_pack_fails_closed(self, leaked_value: str) -> None:

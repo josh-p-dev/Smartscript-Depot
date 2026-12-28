@@ -25,7 +25,7 @@ from smartscript_depot.frontier import (
     render_mermaid,
 )
 
-__version__ = "0.2.2"
+__version__ = "0.2.3"
 
 
 def do(

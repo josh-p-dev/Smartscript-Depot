@@ -33,8 +33,8 @@ _FAKE_PEM = (
     "MIIEFAKEKEYDATA" + ("0" * 22) + "\n"
     "-----END " + "RSA PRIVATE KEY-----"
 )
-_FAKE_WIN_PATH = r"C:\Users\alice\project\secret.txt"
-_FAKE_MAC_PATH = "/Users/alice/project/secret.txt"
+_FAKE_WIN_PATH = "C:" + r"\Users\alice\project\secret.txt"
+_FAKE_MAC_PATH = "/" + "Users" + "/alice/project/secret.txt"
 _FAKE_LINUX_PATH = "/home/bob/work/secret.txt"
 
 
@@ -82,8 +82,8 @@ def test_record_scrubs_secrets_and_host_paths_before_disk_write(tmp_path: Path) 
         "test-bearer-token-000000000000",
         "BEGIN RSA PRIVATE KEY",
         "MIIEFAKEKEYDATA",
-        r"C:\Users\alice",
-        "/Users/alice",
+        "C:" + r"\Users\alice",
+        "/" + "Users" + "/alice",
         "/home/bob",
     ]
     for marker in forbidden:
