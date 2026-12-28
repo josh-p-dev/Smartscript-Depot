@@ -290,7 +290,7 @@ def _validate_argv(
 ) -> list[str]:
     """Validate an argv sequence of non-empty strings (never str/bytes)."""
     if isinstance(argv, (str, bytes)) or not isinstance(argv, (list, tuple)):
-        raise ValueError(f"{name} must be a list or tuple of non-empty strings")
+        raise ValueError(f"{name} must be a list or tuple of non-empty strings")  # noqa: TRY004
     if not allow_empty and not argv:
         raise ValueError(f"{name} must be a non-empty list or tuple of strings")
     validated: list[str] = []

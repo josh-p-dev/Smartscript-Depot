@@ -67,10 +67,10 @@ _SCHEMA_TYPE_MAP: dict[str, type[Any] | tuple[type[Any], ...]] = {
     "any": object,
 }
 
-I = TypeVar("I")  # noqa: E741
-O = TypeVar("O")  # noqa: E741
+TIn = TypeVar("TIn")
+TOut = TypeVar("TOut")
 P = TypeVar("P")
-I_co = TypeVar("I_co", contravariant=True)
+I_contra = TypeVar("I_contra", contravariant=True)
 O_co = TypeVar("O_co", covariant=True)
 
 
@@ -215,10 +215,10 @@ class MaturityMeta:
 
 
 @dataclass(frozen=True)
-class AlgebraicResult(Generic[O]):
+class AlgebraicResult(Generic[TOut]):
     """Immutable result envelope returned by every algebraic primitive and combinator."""
 
-    value: O
+    value: TOut
     ok: bool = True
     provenance: Provenance = "s0_deterministic"
     verdict: str = "ALIGNED"
@@ -247,21 +247,21 @@ class ExecContext:
 
 
 @runtime_checkable
-class Primitive(Protocol[I_co, O_co]):
+class Primitive(Protocol[I_contra, O_co]):
     """Structural protocol for an algebraic primitive."""
 
     op: str
     meta: MaturityMeta
 
-    def __call__(self, inp: I_co, ctx: ExecContext) -> AlgebraicResult[O_co]: ...
+    def __call__(self, inp: I_contra, ctx: ExecContext) -> AlgebraicResult[O_co]: ...
 
 
-class Comb(Generic[I, O]):
+class Comb(Generic[TIn, TOut]):
     """Composable wrapper around a Primitive callable supporting >> and | operators."""
 
     def __init__(
         self,
-        fn: Callable[[I, ExecContext], AlgebraicResult[O]],
+        fn: Callable[[TIn, ExecContext], AlgebraicResult[TOut]],
         op: str = "comb",
         meta: MaturityMeta = MaturityMeta(),
     ) -> None:
@@ -269,17 +269,17 @@ class Comb(Generic[I, O]):
         self.op = op
         self.meta = meta
 
-    def __call__(self, inp: I, ctx: ExecContext | None = None) -> AlgebraicResult[O]:
+    def __call__(self, inp: TIn, ctx: ExecContext | None = None) -> AlgebraicResult[TOut]:
         active_ctx = ctx if ctx is not None else ExecContext()
         result = self.fn(inp, active_ctx)
         if not isinstance(result, AlgebraicResult):
             result = AlgebraicResult(value=result, meta=self.meta, provenance=self.meta.provenance)
         return result
 
-    def __rshift__(self, other: Comb[O, P]) -> Comb[I, P]:
+    def __rshift__(self, other: Comb[TOut, P]) -> Comb[TIn, P]:
         return Pipe(self, other)
 
-    def __or__(self, other: Comb[I, P]) -> Comb[I, tuple[O, P]]:
+    def __or__(self, other: Comb[TIn, P]) -> Comb[TIn, tuple[TOut, P]]:
         return FanOut(self, other)
 
     def __repr__(self) -> str:
@@ -532,7 +532,7 @@ def Invoke(
             )
             _record_trace(ctx, op_name, res)
             return res
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             res = AlgebraicResult(
                 value=None,
                 ok=False,
@@ -665,7 +665,7 @@ def Encode(
                 latency_ms=(time.perf_counter() - start) * 1000.0,
                 meta=meta,
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             res = AlgebraicResult(
                 value=None,
                 ok=False,
@@ -717,7 +717,7 @@ def Decode(
                 latency_ms=(time.perf_counter() - start) * 1000.0,
                 meta=meta,
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             res = AlgebraicResult(
                 value=None,
                 ok=False,
@@ -784,7 +784,7 @@ def Judge(
                     raw = invoke_s1(**call_kwargs)
                 else:
                     raw = invoke_s1(wire_type, prompt, options=opts)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 res = AlgebraicResult(
                     value=None,
                     ok=False,
@@ -956,9 +956,8 @@ def _matches_expected_type(val: Any, expected: Any) -> bool:
         if mapped is int and isinstance(val, bool):
             return False
         return isinstance(val, mapped)
-    if isinstance(expected, Mapping):
-        if "type" in expected:
-            return _matches_expected_type(val, expected["type"])
+    if isinstance(expected, Mapping) and "type" in expected:
+        return _matches_expected_type(val, expected["type"])
     return True
 
 
@@ -1018,7 +1017,7 @@ def Structurize(
         if isinstance(inp, str):
             try:
                 parsed = _extract_json_object(inp)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 res = AlgebraicResult(
                     value=None,
                     ok=False,
@@ -1468,14 +1467,14 @@ def Compose(
 
 
 def Pipe(
-    left: Comb[I, O],
-    right: Comb[O, P],
+    left: Comb[TIn, TOut],
+    right: Comb[TOut, P],
     *,
     meta: MaturityMeta = MaturityMeta(),
-) -> Comb[I, P]:
+) -> Comb[TIn, P]:
     """Sequential composition with short-circuiting on failure or VIOLATION."""
 
-    def _run(inp: I, ctx: ExecContext) -> AlgebraicResult[P]:
+    def _run(inp: TIn, ctx: ExecContext) -> AlgebraicResult[P]:
         l_res = left(inp, ctx)
         if not l_res.ok or l_res.verdict == "VIOLATION":
             return l_res  # type: ignore[return-value]
@@ -1496,14 +1495,14 @@ def Pipe(
 
 
 def FanOut(
-    left: Comb[I, O],
-    right: Comb[I, P],
+    left: Comb[TIn, TOut],
+    right: Comb[TIn, P],
     *,
     meta: MaturityMeta = MaturityMeta(),
-) -> Comb[I, tuple[O, P]]:
+) -> Comb[TIn, tuple[TOut, P]]:
     """Parallel-semantics product returning (left_val, right_val) with G8 verdict reduction."""
 
-    def _run(inp: I, ctx: ExecContext) -> AlgebraicResult[tuple[O, P]]:
+    def _run(inp: TIn, ctx: ExecContext) -> AlgebraicResult[tuple[TOut, P]]:
         l_res = left(inp, ctx)
         r_res = right(inp, ctx)
         err = l_res.error or r_res.error
@@ -1523,14 +1522,14 @@ def FanOut(
 
 
 def Map(
-    inner: Comb[I, O],
+    inner: Comb[TIn, TOut],
     *,
     max_workers: int | None = None,
     meta: MaturityMeta = MaturityMeta(),
-) -> Comb[Sequence[I], list[O]]:
+) -> Comb[Sequence[TIn], list[TOut]]:
     """Element-wise lift over a sequence with zero invented concurrency caps."""
 
-    def _run(inp: Sequence[I], ctx: ExecContext) -> AlgebraicResult[list[O]]:
+    def _run(inp: Sequence[TIn], ctx: ExecContext) -> AlgebraicResult[list[TOut]]:
         start = time.perf_counter()
         items = list(inp)
         if not items:
@@ -1554,7 +1553,7 @@ def Map(
         total_cost = 0.0
         errors: list[str] = []
         all_ok = True
-        values: list[O] = []
+        values: list[TOut] = []
         for idx, item_res in enumerate(results):
             values.append(item_res.value)
             verdict = _worst_verdict(verdict, item_res.verdict)
@@ -1581,15 +1580,15 @@ def Map(
 
 
 def Filter(
-    pred: Comb[I, Any] | Callable[..., Any],
+    pred: Comb[TIn, Any] | Callable[..., Any],
     *,
     meta: MaturityMeta = MaturityMeta(),
-) -> Comb[Sequence[I], list[I]]:
+) -> Comb[Sequence[TIn], list[TIn]]:
     """Keep elements of a sequence for which pred evaluates truthy."""
 
-    def _run(inp: Sequence[I], ctx: ExecContext) -> AlgebraicResult[list[I]]:
+    def _run(inp: Sequence[TIn], ctx: ExecContext) -> AlgebraicResult[list[TIn]]:
         start = time.perf_counter()
-        kept: list[I] = []
+        kept: list[TIn] = []
         evidence: tuple[str, ...] = ()
         total_cost = 0.0
         verdict = "ALIGNED"
@@ -1633,15 +1632,15 @@ def Filter(
 
 
 def Branch(
-    pred: Comb[I, Any] | Callable[..., Any],
-    on_true: Comb[I, O],
-    on_false: Comb[I, O] | None = None,
+    pred: Comb[TIn, Any] | Callable[..., Any],
+    on_true: Comb[TIn, TOut],
+    on_false: Comb[TIn, TOut] | None = None,
     *,
     meta: MaturityMeta = MaturityMeta(),
-) -> Comb[I, O | I]:
+) -> Comb[TIn, TOut | TIn]:
     """Conditional routing between on_true and on_false (or identity when omitted)."""
 
-    def _run(inp: I, ctx: ExecContext) -> AlgebraicResult[O | I]:
+    def _run(inp: TIn, ctx: ExecContext) -> AlgebraicResult[TOut | TIn]:
         if isinstance(pred, Comb):
             p_res = pred(inp, ctx)
             if not p_res.ok or p_res.verdict == "VIOLATION":
@@ -1851,10 +1850,10 @@ def Recurse(
     return Comb(_run, op=f"recurse({step.op})", meta=meta)
 
 
-def Partial(comb: Comb[Any, O], **bound: Any) -> Comb[Any, O]:
+def Partial(comb: Comb[Any, TOut], **bound: Any) -> Comb[Any, TOut]:
     """Bind default mapping arguments into a combinator invocation."""
 
-    def _run(inp: Any, ctx: ExecContext) -> AlgebraicResult[O]:
+    def _run(inp: Any, ctx: ExecContext) -> AlgebraicResult[TOut]:
         merged = {**bound, **inp} if isinstance(inp, Mapping) else dict(bound)
         return comb(merged, ctx)
 
@@ -2071,34 +2070,34 @@ def compile_expr(expr_dict: dict[str, Any]) -> Comb[Any, Any]:
 
 
 __all__ = [
-    "Stage",
-    "Provenance",
-    "EffectRow",
     "VALID_EFFECT_ROWS",
+    "Adapt",
     "AlgebraCompileError",
-    "MaturityMeta",
     "AlgebraicResult",
-    "ExecContext",
-    "Primitive",
+    "Branch",
     "Comb",
+    "Compose",
+    "Decode",
+    "EffectRow",
+    "Encode",
+    "ExecContext",
+    "FanOut",
+    "Fence",
+    "Filter",
+    "Invoke",
+    "Judge",
+    "Map",
+    "MaturityMeta",
+    "Partial",
+    "Pipe",
+    "Primitive",
+    "Provenance",
+    "Recurse",
+    "Resolve",
+    "Stage",
+    "Store",
+    "Structurize",
+    "compile_expr",
     "ctx_var",
     "from_output",
-    "Invoke",
-    "Resolve",
-    "Encode",
-    "Decode",
-    "Judge",
-    "Structurize",
-    "Store",
-    "Fence",
-    "Compose",
-    "Pipe",
-    "FanOut",
-    "Map",
-    "Filter",
-    "Branch",
-    "Recurse",
-    "Partial",
-    "Adapt",
-    "compile_expr",
 ]

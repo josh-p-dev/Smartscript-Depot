@@ -71,6 +71,7 @@ from smartscript_depot.core.verdicts import (
 
 __all__ = [
     "ALIGNMENT_VERDICTS",
+    "VALID_EFFECT_ROWS",
     "Adapt",
     "AirgapSafeMixin",
     "AlgebraCompileError",
@@ -119,7 +120,6 @@ __all__ = [
     "StageRatchetMixin",
     "Store",
     "Structurize",
-    "VALID_EFFECT_ROWS",
     "canonical_json_dumps",
     "compile_expr",
     "compute_hmac_signature",
