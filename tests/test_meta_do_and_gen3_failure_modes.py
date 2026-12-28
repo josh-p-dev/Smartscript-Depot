@@ -253,7 +253,9 @@ def test_v21_packs_load_and_execute(rel_path: str) -> None:
     executor = DagExecutor(registry=registry)
     receipt = executor.execute(str(pack_path), context={"intent": "smoke"})
     payload = receipt.to_dict() if hasattr(receipt, "to_dict") else receipt
-    assert payload.get("status") in ("ok", "completed", "passed")
+    assert payload.get("status") in ("ok", "completed", "passed", "degraded")
+    if payload.get("status") == "degraded":
+        assert payload.get("provenance") == "intelligence_unavailable"
 
 
 def test_cli_do_subcommand_smoke(capsys: pytest.CaptureFixture[str]) -> None:
