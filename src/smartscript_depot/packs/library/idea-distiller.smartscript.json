@@ -1,15 +1,111 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "schema_version": "smartscript.v2.1",
+  "id": "idea-distiller",
   "extends": "depot://bases/3gear-core",
   "uri": "depot://library/idea-distiller",
   "name": "Idea Distiller",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Transforms raw stream-of-consciousness rants into a verbatim archive plus atomic concept nodes, tags, entities, and [[wikilinks]] ready for an Obsidian Ideas Graph.",
   "abilities": [
     "s0_local",
     "s1_gate",
     "s2_fast"
   ],
+  "effects": [
+    "read_only"
+  ],
+  "maturity": {
+    "stage": 0,
+    "provenance": "s0_deterministic",
+    "fallback_ref": "depot://library/idea-distiller#s0",
+    "usage_count": 0,
+    "reason": "S0 deterministic distillation with optional local-only depot://context/descend vault linking."
+  },
+  "expr": {
+    "op": "Pipe",
+    "label": "idea_distiller_pipeline",
+    "effects": [
+      "read_only"
+    ],
+    "steps": [
+      {
+        "op": "Invoke",
+        "kind": "local",
+        "target": "normalize_input",
+        "label": "Normalize Input",
+        "effects": [
+          "read_only"
+        ]
+      },
+      {
+        "op": "Fence",
+        "variant": "airlock",
+        "mode": "local_only",
+        "boundary": "no_outbound_network",
+        "name": "idea_local_only",
+        "label": "Local-Only Fence",
+        "effects": [
+          "read_only"
+        ]
+      },
+      {
+        "op": "FanOut",
+        "label": "Extract Concepts | Context Descend",
+        "effects": [
+          "read_only"
+        ],
+        "branches": [
+          {
+            "op": "Invoke",
+            "kind": "local",
+            "target": "extract_atomic_concepts",
+            "label": "Extract Atomic Concepts",
+            "effects": [
+              "read_only"
+            ]
+          },
+          {
+            "op": "Invoke",
+            "kind": "local",
+            "target": "context_descend",
+            "ref": "depot://context/descend",
+            "label": "Context Descend (local_only)",
+            "effects": [
+              "read_only"
+            ],
+            "params": {
+              "app_id": "obsidian_ideas",
+              "slot": "prior_ideas",
+              "scopes": [
+                "10-Ideas",
+                "20-Architecture"
+              ],
+              "processing": "local_only"
+            }
+          }
+        ]
+      },
+      {
+        "op": "Invoke",
+        "kind": "local",
+        "target": "merge_idea_graph",
+        "label": "Merge Wikilinks & Duplicates",
+        "effects": [
+          "read_only"
+        ]
+      },
+      {
+        "op": "Store",
+        "store_op": "put",
+        "key": "idea_distiller:last_graph",
+        "label": "Store Distilled Graph",
+        "effects": [
+          "read_only"
+        ]
+      }
+    ]
+  },
   "gears": {
     "s0": {
       "ability": "s0_local",
@@ -18,7 +114,8 @@
         "store_verbatim_archive_entry",
         "compute_content_hash",
         "split_into_candidate_segments",
-        "extract_explicit_hashtags_and_mentions"
+        "extract_explicit_hashtags_and_mentions",
+        "optional_local_only_context_descend"
       ]
     },
     "s1": {
@@ -75,6 +172,35 @@
           "type": "string"
         },
         "description": "Known node titles to prefer when emitting [[wikilinks]]."
+      },
+      "vault_root": {
+        "type": "string",
+        "description": "Optional local Obsidian vault directory queried read-only via depot://context/descend."
+      },
+      "scopes": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "default": [
+          "10-Ideas",
+          "20-Architecture"
+        ],
+        "description": "Authorized vault scopes for local-only context descent."
+      },
+      "app_id": {
+        "type": "string",
+        "default": "obsidian_ideas"
+      },
+      "slot": {
+        "type": "string",
+        "default": "prior_ideas"
+      },
+      "duplicate_threshold": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1,
+        "default": 0.45
       }
     }
   },
@@ -168,6 +294,21 @@
           "type": "string"
         },
         "description": "Deduplicated list of Obsidian-compatible [[wikilinks]]."
+      },
+      "duplicate_candidates": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        },
+        "description": "Authorized prior notes overlapping above duplicate_threshold."
+      },
+      "possible_duplicate": {
+        "type": "boolean",
+        "default": false
+      },
+      "context_receipt": {
+        "type": "object",
+        "description": "Verifiable local-only depot://context/descend receipt when vault_root is provided."
       }
     }
   },
@@ -177,6 +318,9 @@
     "obsidian",
     "wikilinks",
     "distillation",
+    "context-descend",
+    "algebra",
+    "v2.1",
     "3gear"
   ]
 }

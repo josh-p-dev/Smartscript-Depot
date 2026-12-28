@@ -1,10 +1,73 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "schema_version": "smartscript.v2.1",
+  "id": "library/voice-io",
   "extends": "depot://bases/3gear-core",
   "uri": "depot://library/voice-io",
   "name": "Voice IO Contracts",
   "version": "1.0.0",
   "description": "Pluggable local-first S0 audio interface contracts covering WakeWordDetector, VadSegmenter, SttBackend, TtsBackend, AudioFrame, and VoiceSessionPipeline.",
+  "maturity": {
+    "stage": 0,
+    "provenance": "s0_deterministic",
+    "fallback_ref": "depot://library/voice-io",
+    "effect_row": [
+      "read_only"
+    ],
+    "usage_count": 0,
+    "reason": "Protocol-based local-first S0 voice pipeline contracts with zero cloud coupling"
+  },
+  "effect_row": [
+    "read_only"
+  ],
+  "expr": {
+    "op": "pipe",
+    "label": "voice_io_pipeline",
+    "steps": [
+      {
+        "op": "fence",
+        "mode": "airlock",
+        "label": "airlock_voice_io_input",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ]
+      },
+      {
+        "op": "fanout",
+        "label": "contracts_and_session",
+        "branches": [
+          {
+            "op": "ref",
+            "ref": "voice_io:contracts",
+            "label": "verify_contracts",
+            "stage": "S0",
+            "effect_row": [
+              "read_only"
+            ]
+          },
+          {
+            "op": "ref",
+            "ref": "voice_io:pipeline",
+            "label": "session_pipeline",
+            "stage": "S0",
+            "effect_row": [
+              "read_only"
+            ]
+          }
+        ]
+      },
+      {
+        "op": "store",
+        "label": "receipt_store",
+        "key": "voice_io:last_state",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ]
+      }
+    ]
+  },
   "abilities": [
     "s0_local"
   ],

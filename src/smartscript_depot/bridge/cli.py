@@ -66,6 +66,32 @@ def _build_parser() -> argparse.ArgumentParser:
     do_p.add_argument("--stage-status", action="store_true", help="Show current capability stage status.")
     do_p.add_argument("--json", action="store_true", help="Emit JSON output.")
 
+    sub.add_parser("mcp", help="Run Model Context Protocol (MCP) server over stdio.")
+
+    viz_p = sub.add_parser("viz", help="Visualize a SmartScript pack as ASCII, Mermaid, or HTML.")
+    viz_p.add_argument("pack_uri", help="Pack URI (depot://...) or filesystem path.")
+    viz_p.add_argument(
+        "--format",
+        choices=("ascii", "mermaid", "html"),
+        default="ascii",
+        help="Output visualization format (default: ascii).",
+    )
+    viz_p.add_argument("--out", default=None, help="Optional output file path (UTF-8).")
+
+    distill_p = sub.add_parser(
+        "distill",
+        help="Distill TraceEventV1 JSONL traces into a smartscript.v2.1 manifest.",
+    )
+    distill_p.add_argument("traces", help="Path to TraceEventV1 JSONL file.")
+    distill_p.add_argument("--pack-id", default=None, help="Target pack ID for the distilled manifest.")
+    distill_p.add_argument(
+        "--min-occurrences",
+        type=int,
+        default=3,
+        help="Minimum motif occurrence count (default: 3).",
+    )
+    distill_p.add_argument("--out", default=None, help="Optional output file path (UTF-8).")
+
     return parser
 
 
@@ -198,6 +224,88 @@ def main(argv: list[str] | None = None) -> int:
             read_only_leaf=bool(args.read_only_leaf),
         )
         _emit(receipt, as_json=args.json)
+        return 0
+
+    if args.command == "mcp":
+        from smartscript_depot.bridge.mcp_server import run_stdio_server
+
+        return run_stdio_server()
+
+    if args.command == "viz":
+        from smartscript_depot.frontier.visualize import (
+            render_ascii_tree,
+            render_html_report,
+            render_mermaid,
+        )
+
+        manifest = registry.load_manifest(args.pack_uri)
+        manifest_data = _serialize_manifest(manifest)
+        if args.format == "mermaid":
+            rendered = render_mermaid(manifest_data)
+        elif args.format == "html":
+            rendered = render_html_report(manifest_data)
+        else:
+            rendered = render_ascii_tree(manifest_data)
+
+        if args.out:
+            out_path = Path(args.out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(rendered, encoding="utf-8")
+        else:
+            print(rendered)
+        return 0
+
+    if args.command == "distill":
+        from smartscript_depot.frontier.distill import (
+            TraceEventV1,
+            compile_motif_to_manifest,
+            mine_repeated_motifs,
+        )
+
+        traces_path = Path(args.traces)
+        if not traces_path.is_file():
+            print(f"Trace file not found: {traces_path}", file=sys.stderr)
+            return 2
+
+        events: list[TraceEventV1] = []
+        try:
+            for line_no, raw_line in enumerate(
+                traces_path.read_text(encoding="utf-8").splitlines(),
+                start=1,
+            ):
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                row = json.loads(stripped)
+                if not isinstance(row, dict):
+                    print(f"Invalid trace row on line {line_no}: expected JSON object", file=sys.stderr)
+                    return 2
+                events.append(TraceEventV1.from_dict(row))
+        except (json.JSONDecodeError, KeyError, ValueError, TypeError) as exc:
+            print(f"Invalid trace input: {exc}", file=sys.stderr)
+            return 2
+
+        motifs = mine_repeated_motifs(events, min_occurrences=args.min_occurrences)
+        if not motifs:
+            print("No repeated motifs met the distillation thresholds.", file=sys.stderr)
+            return 1
+
+        top_motif = motifs[0]
+        pack_id = args.pack_id or f"depot://distilled/{top_motif.motif_id}"
+        result = compile_motif_to_manifest(top_motif, pack_id=pack_id)
+        if result.action == "SECURITY_DISTILL_DENIED":
+            reasons = "; ".join(result.security_reasons)
+            print(f"Distillation denied by security gate: {reasons}", file=sys.stderr)
+            return 2
+
+        payload = result.manifest if result.manifest is not None else result.to_dict()
+        rendered = json.dumps(payload, indent=2, ensure_ascii=False)
+        if args.out:
+            out_path = Path(args.out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(rendered, encoding="utf-8")
+        else:
+            print(rendered)
         return 0
 
     parser.print_help()

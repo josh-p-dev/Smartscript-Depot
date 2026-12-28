@@ -7,6 +7,17 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from smartscript_depot.core.algebra import (
+    AlgebraicResult,
+    Comb,
+    ExecContext,
+    FanOut,
+    Fence,
+    MaturityMeta,
+    Pipe,
+    Store,
+)
+
 try:
     from smartscript_depot.core.base import SmartScript
 except ImportError:
@@ -155,4 +166,90 @@ class TasteProfilerSmartScript(SmartScript):
             era_distribution=_normalize_distribution(era_counts),
             discovery_ratio=discovery_ratio,
             skip_rate=skip_rate,
+        )
+
+    @property
+    def maturity(self) -> MaturityMeta:
+        """Graduation stage, provenance, fallback pin, and effect metadata."""
+        return MaturityMeta(
+            stage=0,
+            provenance="s0_deterministic",
+            fallback_ref=self.pack_uri,
+            reason=(
+                "effect_row=read_only; deterministic StreamingEventV1 normalization "
+                "and temporal taste aggregation"
+            ),
+        )
+
+    def to_comb(self) -> Comb[Any, Any]:
+        """Compile taste profiling into a runnable Fence >> Normalize >> (Profile | Summary) >> Store combinator."""
+        meta = self.maturity
+
+        def _normalize_fn(inp: Any, _ctx: ExecContext) -> AlgebraicResult[tuple[StreamingEventV1, ...]]:
+            raw_items: Sequence[Any]
+            if isinstance(inp, dict) and isinstance(inp.get("events"), Sequence):
+                raw_items = inp["events"]
+            elif isinstance(inp, Sequence) and not isinstance(inp, (str, bytes)):
+                raw_items = inp
+            else:
+                raw_items = ()
+
+            events: list[StreamingEventV1] = []
+            for idx, item in enumerate(raw_items):
+                if isinstance(item, StreamingEventV1):
+                    events.append(item)
+                elif isinstance(item, dict):
+                    events.append(normalize_spotify_export_entry(item, index=idx))
+            return AlgebraicResult(
+                value=tuple(events),
+                ok=True,
+                provenance=meta.provenance,
+                verdict="ALIGNED",
+                evidence_refs=("taste_profiler:normalize",),
+                meta=meta,
+            )
+
+        def _profile_fn(
+            events: tuple[StreamingEventV1, ...],
+            _ctx: ExecContext,
+        ) -> AlgebraicResult[TasteProfile]:
+            return AlgebraicResult(
+                value=self.build_profile(events),
+                ok=True,
+                provenance=meta.provenance,
+                verdict="ALIGNED",
+                evidence_refs=("taste_profiler:build_profile",),
+                meta=meta,
+            )
+
+        def _summary_fn(
+            events: tuple[StreamingEventV1, ...],
+            _ctx: ExecContext,
+        ) -> AlgebraicResult[dict[str, int]]:
+            unique_artists = len({e.artist_name for e in events if e.artist_name})
+            total_ms = sum(e.ms_played for e in events)
+            return AlgebraicResult(
+                value={
+                    "event_count": len(events),
+                    "total_ms_played": total_ms,
+                    "unique_artists": unique_artists,
+                },
+                ok=True,
+                provenance=meta.provenance,
+                verdict="ALIGNED",
+                evidence_refs=("taste_profiler:summary",),
+                meta=meta,
+            )
+
+        fence_comb = Fence("airlock", label="streaming_events", meta=meta)
+        normalize_comb = Comb(_normalize_fn, op="taste_profiler:normalize", meta=meta)
+        profile_comb = Comb(_profile_fn, op="taste_profiler:build_profile", meta=meta)
+        summary_comb = Comb(_summary_fn, op="taste_profiler:summary", meta=meta)
+        store_comb = Store("receipt", key="taste_profiler:last_profile", meta=meta)
+
+        analysis = FanOut(profile_comb, summary_comb, meta=meta)
+        return Pipe(
+            Pipe(fence_comb, normalize_comb, meta=meta),
+            Pipe(analysis, store_comb, meta=meta),
+            meta=meta,
         )
