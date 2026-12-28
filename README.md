@@ -12,6 +12,30 @@ SmartScript Depot separates **deterministic truth** (System 0), **fast calibrate
 
 ---
 
+## Core Mantra
+
+```text
+Friction is a gift.
+Hone autonomic reflex.
+Improve through the work.
+
+Channel the water.
+Up hill is the only way.
+Physics, not wishes.
+
+Signal-to-noisemaxx.
+Snoop does not roll his own joints.
+There's a guy for that.
+
+Go deep, go wide. Do.
+Reduce, Reuse, Recycle.
+Take the wheel and drive.
+```
+
+![Now it's time to rebuild](docs/assets/now_its_time_to_rebuild_meme.jpg)
+
+---
+
 ## Architecture at a Glance
 
 | Layer | Role | Characteristic | Examples |
