@@ -31,8 +31,8 @@ from smartscript_depot.constitution.kernel import (  # noqa: E402
     check_airlock,
     detect_prompt_injection,
 )
-from smartscript_depot.core.dag import DagManifest, DagNode  # noqa: E402
-from smartscript_depot.core.executor import DagExecutor  # noqa: E402
+from smartscript_depot.core.algebra import AlgebraicResult, Comb, ExecContext, Fence  # noqa: E402
+from smartscript_depot.meta.do_router import DoRouter  # noqa: E402
 
 SCHEMA_VERSION = "ssdepot_bench_receipt.v1"
 S0_TARGET_P95_MS = 5.0
@@ -128,33 +128,37 @@ def _build_airlock_payloads() -> list[str]:
 
 
 def _bench_s0_fast_path(iterations: int) -> dict[str, Any]:
-    """Benchmark S0 deterministic fast-path execution through DagExecutor."""
-    executor = DagExecutor()
-    manifest = DagManifest(
-        schema_version="smartscript.v2",
-        id="bench/s0-fast-path",
-        name="s0-fast-path",
-        version="0.2.0",
-        steps=[
-            DagNode(
-                id="s0_extract",
-                kind="det",
-                params={"action": "bench_noop", "mode": "fast"},
-                depends_on=[],
-            )
-        ],
+    """Benchmark direct S0 fast-path execution via DoRouter and algebraic Comb."""
+    router = DoRouter()
+    router.register_cell("bench/s0-leaf", lambda seq=0: {"ok": True, "seq": seq}, read_only=True)
+    pipeline = Fence(variant="airlock") >> Comb(
+        lambda inp, _ctx: AlgebraicResult(value=inp),
+        op="s0_leaf",
     )
-    context = {"input": "benchmark", "iteration_mode": "s0"}
+    ctx = ExecContext(inputs={"iteration_mode": "s0"})
+    base_context = {"seq": 0}
 
-    # One untimed warmup execution.
-    executor.execute(manifest, context=context)
+    # One untimed warmup for each path.
+    router.dispatch("bench/s0-leaf", context=base_context, read_only_leaf=True)
+    pipeline("benchmark s0 payload", ctx)
 
+    do_samples_ms: list[float] = []
+    comb_samples_ms: list[float] = []
     samples_ms: list[float] = []
     for i in range(iterations):
-        start = time.perf_counter()
-        executor.execute(manifest, context={**context, "seq": i})
-        samples_ms.append((time.perf_counter() - start) * 1000.0)
+        t0 = time.perf_counter()
+        router.dispatch("bench/s0-leaf", context={"seq": i}, read_only_leaf=True)
+        t1 = time.perf_counter()
+        pipeline(f"benchmark s0 payload {i}", ctx)
+        t2 = time.perf_counter()
+        do_ms = (t1 - t0) * 1000.0
+        comb_ms = (t2 - t1) * 1000.0
+        do_samples_ms.append(do_ms)
+        comb_samples_ms.append(comb_ms)
+        samples_ms.append(do_ms + comb_ms)
 
+    do_samples_ms.sort()
+    comb_samples_ms.sort()
     samples_ms.sort()
     p50 = _percentile(samples_ms, 50.0)
     p95 = _percentile(samples_ms, 95.0)
@@ -167,6 +171,8 @@ def _bench_s0_fast_path(iterations: int) -> dict[str, Any]:
         "p95_ms": _round_ms(p95),
         "p99_ms": _round_ms(p99),
         "mean_ms": _round_ms(mean),
+        "do_s0_p95_ms": _round_ms(_percentile(do_samples_ms, 95.0)),
+        "comb_s0_p95_ms": _round_ms(_percentile(comb_samples_ms, 95.0)),
         "target_p95_ms": S0_TARGET_P95_MS,
         "within_target": p95 <= S0_TARGET_P95_MS,
     }
