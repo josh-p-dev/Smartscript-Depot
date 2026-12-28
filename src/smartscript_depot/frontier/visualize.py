@@ -94,7 +94,7 @@ def _load_obj(source: Any) -> dict[str, Any]:
         path = Path(source)
         data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
-            raise ValueError(f"Expected JSON object in manifest file: {path.name}")
+            raise TypeError(f"Expected JSON object in manifest file: {path.name}")
         return data
     if isinstance(source, Mapping):
         return dict(source)
@@ -147,7 +147,7 @@ def _normalize_effects(value: Any) -> tuple[str, ...]:
     if isinstance(value, (set, frozenset)):
         return tuple(sorted(str(x).strip() for x in value if str(x).strip()))
     if isinstance(value, Mapping):
-        return tuple(sorted(str(k).strip() for k in value.keys() if str(k).strip()))
+        return tuple(sorted(str(k).strip() for k in value if str(k).strip()))
     if isinstance(value, Iterable):
         items: list[str] = []
         for x in value:
@@ -235,9 +235,7 @@ def _is_expr_dict(data: Mapping[str, Any]) -> bool:
     for key in ("type", "kind"):
         if key in data and _normalize_combinator(data[key]):
             return True
-    if any(k in data for k in ("children", "branches", "left", "right", "candidates", "operands")):
-        return True
-    return False
+    return any(k in data for k in ("children", "branches", "left", "right", "candidates", "operands"))
 
 
 def _combinator_display(combinator: str) -> str:
@@ -1036,13 +1034,13 @@ def render_html_report(manifests: Any, receipts: Any = None) -> str:
             # Build crisp ASCII tree directly from parsed _VizGraph without re-parsing
             ascii_lines = [g.name + (f" v{g.version}" if g.version else "")]
             if g.root is not None:
-                def _walk(node: _VizNode, prefix: str, is_last: bool) -> None:
+                def _walk(node: _VizNode, prefix: str, is_last: bool, lines: list[str] = ascii_lines) -> None:
                     conn = "└── " if is_last else "├── "
-                    ascii_lines.append(f"{prefix}{conn}{_format_node_badges(node)}")
+                    lines.append(f"{prefix}{conn}{_format_node_badges(node)}")
                     np = prefix + ("    " if is_last else "│   ")
                     for i, ch in enumerate(node.children):
-                        _walk(ch, np, i == len(node.children) - 1)
-                _walk(g.root, "", True)
+                        _walk(ch, np, i == len(node.children) - 1, lines)
+                _walk(g.root, "", True, ascii_lines)
             ascii_tree = "\n".join(ascii_lines)
 
         manifest_payloads.append(_graph_to_payload(g, ascii_tree))

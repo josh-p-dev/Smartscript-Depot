@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from collections import Counter
-from dataclasses import dataclass
 import importlib.util
 import json
 import os
@@ -12,16 +10,16 @@ import subprocess
 import sys
 import threading
 import types
+from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import smartscript_depot.frontier as frontier_pkg
 from smartscript_depot.frontier import render_ascii_tree, render_html_report, render_mermaid
-from smartscript_depot.frontier.visualize import (
-    render_ascii_tree as viz_render_ascii_tree,
-    render_html_report as viz_render_html_report,
-    render_mermaid as viz_render_mermaid,
-)
+from smartscript_depot.frontier.visualize import render_ascii_tree as viz_render_ascii_tree
+from smartscript_depot.frontier.visualize import render_html_report as viz_render_html_report
+from smartscript_depot.frontier.visualize import render_mermaid as viz_render_mermaid
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BENCH_SCRIPT = REPO_ROOT / "benchmarks" / "run_v020_bench.py"

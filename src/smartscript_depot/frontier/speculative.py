@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 try:
-    from smartscript_depot.core import algebra as _core_algebra  # noqa: F401
+    from smartscript_depot.core import algebra as _core_algebra
 
     HAS_CORE_ALGEBRA: bool = True
 except ImportError:
@@ -154,7 +154,7 @@ def _evaluate_judge(judge: JudgeFn | None, outcome: ArmOutcome) -> bool:
         return _default_judge(outcome)
     try:
         return bool(judge(outcome))
-    except Exception:
+    except Exception:  # noqa: BLE001
         return False
 
 
@@ -272,7 +272,7 @@ def _execute_arm(
     t0 = time.perf_counter()
     try:
         raw = _invoke_arm(arm, payload, ctx, cancel_event)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return ArmOutcome(
             arm_id=arm_id,
@@ -402,7 +402,7 @@ def _normalize_arms(arms: Mapping[str, ArmFn] | Sequence[ArmFn]) -> list[tuple[s
     elif isinstance(arms, Sequence) and not isinstance(arms, (str, bytes)):
         items = [(f"arm_{idx}", fn) for idx, fn in enumerate(arms)]
     else:
-        raise ValueError("arms must be a non-empty mapping or sequence of callables")
+        raise TypeError("arms must be a non-empty mapping or sequence of callables")
     if not items:
         raise ValueError("arms must not be empty")
     return items

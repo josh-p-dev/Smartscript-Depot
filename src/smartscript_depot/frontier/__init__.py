@@ -9,11 +9,9 @@ __all__ = [
 ]
 
 try:
-    from .speculative import (
-        Race as Race,
-        Speculate as Speculate,
-        TournamentReceiptV1 as TournamentReceiptV1,
-    )
+    from .speculative import Race as Race
+    from .speculative import Speculate as Speculate
+    from .speculative import TournamentReceiptV1 as TournamentReceiptV1
 except ImportError:
     pass
 else:
@@ -26,12 +24,10 @@ else:
     )
 
 try:
-    from .distill import (
-        DistilledMotif as DistilledMotif,
-        TraceEventV1 as TraceEventV1,
-        compile_motif_to_manifest as compile_motif_to_manifest,
-        mine_repeated_motifs as mine_repeated_motifs,
-    )
+    from .distill import DistilledMotif as DistilledMotif
+    from .distill import TraceEventV1 as TraceEventV1
+    from .distill import compile_motif_to_manifest as compile_motif_to_manifest
+    from .distill import mine_repeated_motifs as mine_repeated_motifs
 except ImportError:
     pass
 else:

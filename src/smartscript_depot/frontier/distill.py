@@ -384,7 +384,7 @@ def mine_repeated_motifs(
             continue
         upper = min(max_ngram, total)
         for n in range(min_ngram, upper + 1):
-            for start in range(0, total - n + 1):
+            for start in range(total - n + 1):
                 end = start + n
                 op_seq = tuple(ev.step_op for ev in session_events[start:end])
                 candidates.setdefault(op_seq, []).append((session_id, start, end))
@@ -693,10 +693,10 @@ def compile_motif_to_manifest(
 
 
 __all__ = [
+    "SCHEMA_VERSION",
     "DistillCompileResult",
     "DistilledMaturityMeta",
     "DistilledMotif",
-    "SCHEMA_VERSION",
     "TraceEventV1",
     "compile_motif_to_manifest",
     "mine_repeated_motifs",

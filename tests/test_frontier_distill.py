@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -33,7 +33,7 @@ def _make_event(
     ok: bool = True,
     minute: int = 0,
 ) -> TraceEventV1:
-    ts = datetime(2026, 12, 1, 12, minute, 0, tzinfo=timezone.utc).isoformat()
+    ts = datetime(2026, 12, 1, 12, minute, 0, tzinfo=UTC).isoformat()
     return TraceEventV1(
         session_id=session_id,
         step_op=step_op,
@@ -406,8 +406,8 @@ class TestExpiryMetadataAndPackManifest:
         assert meta["provenance"] == "s0_deterministic"
         assert meta["gc_policy"] == "expire_if_unpromoted"
 
-        created = datetime.fromisoformat(meta["created_utc"].replace("Z", "+00:00"))
-        expiry = datetime.fromisoformat(meta["expiry_utc"].replace("Z", "+00:00"))
+        created = datetime.fromisoformat(meta["created_utc"])
+        expiry = datetime.fromisoformat(meta["expiry_utc"])
         assert expiry - created == timedelta(days=7)
 
     def test_pack_manifest_json_is_valid_smartscript_v21(self) -> None:
