@@ -1,0 +1,27 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "bases/mixin-curious-s2",
+  "name": "mixin-curious-s2",
+  "version": "0.1.0",
+  "ability": "curious-s2-escalation",
+  "extends": null,
+  "uses": [],
+  "mixins": [
+    "CuriousS2Mixin"
+  ],
+  "params": {
+    "curious_s2": {
+      "curiosity_enabled": true,
+      "confidence_threshold": 0.65,
+      "escalation_stages": [
+        "curious_s2",
+        "s2b"
+      ]
+    }
+  },
+  "steps": [],
+  "metadata": {
+    "role": "mixin",
+    "description": "Curiosity-driven S2 escalation toolset metadata for uncertain S1 gate outcomes."
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "bases/mixin-airgap",
+  "name": "mixin-airgap",
+  "version": "0.1.0",
+  "ability": "airgap-redaction",
+  "extends": null,
+  "uses": [],
+  "mixins": [
+    "AirgapSafeMixin"
+  ],
+  "params": {
+    "airgap": {
+      "redact_secrets": true,
+      "redact_home_paths": true,
+      "allow_network": false
+    }
+  },
+  "steps": [],
+  "metadata": {
+    "role": "mixin",
+    "description": "Standalone airgap safety and secret/local-path redaction rules metadata."
+  }
+}

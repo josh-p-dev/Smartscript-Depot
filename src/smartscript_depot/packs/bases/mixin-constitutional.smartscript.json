@@ -1,0 +1,31 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "bases/mixin-constitutional",
+  "name": "mixin-constitutional",
+  "version": "0.1.0",
+  "ability": "constitutional-alignment-gate",
+  "extends": "depot://bases/3gear-core",
+  "uses": [],
+  "mixins": [
+    "ConstitutionalMixin"
+  ],
+  "params": {
+    "constitutional": {
+      "emit_verdict_schema": "ConstitutionalVerdictV1",
+      "enforce_g8_action": true
+    }
+  },
+  "steps": [
+    {
+      "id": "s1",
+      "kind": "jev_s1",
+      "params": {
+        "gate": "constitutional_verdict_v1"
+      }
+    }
+  ],
+  "metadata": {
+    "role": "mixin",
+    "description": "Adds ConstitutionalVerdictV1 alignment checking metadata to the 3-gear pipeline."
+  }
+}
