@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import io
 import json
 import re
@@ -20,7 +21,8 @@ from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any
 
-from smartscript_depot import __version__, do as depot_do_fn
+from smartscript_depot import __version__
+from smartscript_depot import do as depot_do_fn
 from smartscript_depot.config.loader import run_doctor
 from smartscript_depot.config.secrets import (
     ConfigSecretLeakError,
@@ -126,25 +128,21 @@ def _sanitize_paths(text: str) -> str:
     sanitized = text
     replacements: list[tuple[str, str]] = []
 
-    try:
+    with contextlib.suppress(Exception):
         home_path = Path.home()
         home_native = str(home_path)
         home_posix = home_path.as_posix()
         replacements.append((home_native.replace("\\", "\\\\"), "~"))
         replacements.append((home_native, "~"))
         replacements.append((home_posix, "~"))
-    except Exception:  # noqa: BLE001
-        pass
 
-    try:
+    with contextlib.suppress(Exception):
         tmp_path = Path(tempfile.gettempdir())
         tmp_native = str(tmp_path)
         tmp_posix = tmp_path.as_posix()
         replacements.append((tmp_native.replace("\\", "\\\\"), "<tmp>"))
         replacements.append((tmp_native, "<tmp>"))
         replacements.append((tmp_posix, "<tmp>"))
-    except Exception:  # noqa: BLE001
-        pass
 
     for raw_prefix, replacement in replacements:
         if raw_prefix:
@@ -611,13 +609,13 @@ class McpServer:
                 if is_notification
                 else _error_response(req_id, METHOD_NOT_FOUND, _safe_error_text(exc))
             )
-        except (ValueError, PackNotFoundError, FileNotFoundError) as exc:
+        except (ValueError, TypeError, PackNotFoundError, FileNotFoundError) as exc:
             return (
                 None
                 if is_notification
                 else _error_response(req_id, INVALID_PARAMS, _safe_error_text(exc))
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             return (
                 None
                 if is_notification
@@ -673,7 +671,7 @@ class McpServer:
         if arguments is None:
             arguments = {}
         if not isinstance(arguments, dict):
-            raise ValueError("tools/call param 'arguments' must be a JSON object")
+            raise TypeError("tools/call param 'arguments' must be a JSON object")
 
         handler = self._tool_handlers.get(name)
         if handler is None:
@@ -685,7 +683,7 @@ class McpServer:
             return _tool_result(guarded_text, is_error=False)
         except (AirlockViolationError, ConfigSecretLeakError):
             return _tool_result(AIRLOCK_BLOCK_MESSAGE, is_error=True)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             return _tool_result(_safe_error_text(exc), is_error=True)
 
     def _handle_resources_list(self) -> dict[str, Any]:
@@ -844,7 +842,7 @@ class McpServer:
         questions: list[StillQuestion] = []
         for q in raw_questions:
             if not isinstance(q, dict):
-                raise ValueError("Each question must be an object")
+                raise TypeError("Each question must be an object")
             questions.append(
                 StillQuestion(
                     id=str(q["id"]),
@@ -905,7 +903,7 @@ class McpServer:
     def _tool_depot_distill(self, args: dict[str, Any]) -> dict[str, Any]:
         traces = args.get("traces")
         if not isinstance(traces, list):
-            raise ValueError("Tool argument 'traces' must be a list of trace event dicts")
+            raise TypeError("Tool argument 'traces' must be a list of trace event dicts")
 
         min_occurrences = int(args.get("min_occurrences", 3))
         min_sessions = int(args.get("min_sessions", 2))
@@ -1029,7 +1027,7 @@ def _read_message_binary(in_stream: Any) -> tuple[str, str | None, str | None]:
             continue
 
         lowered = stripped.lower()
-        if lowered.startswith(b"content-length:") or lowered.startswith(b"content-type:"):
+        if lowered.startswith((b"content-length:", b"content-type:")):
             content_length: int | None = None
             current_line = stripped
             while True:
@@ -1075,7 +1073,7 @@ def _read_message_text(in_stream: Any) -> tuple[str, str | None, str | None]:
             continue
 
         lowered = stripped.lower()
-        if lowered.startswith("content-length:") or lowered.startswith("content-type:"):
+        if lowered.startswith(("content-length:", "content-type:")):
             content_length: int | None = None
             current_line = stripped
             while True:
@@ -1170,9 +1168,9 @@ def run_stdio_server(
 __all__ = [
     "AIRLOCK_BLOCK_MESSAGE",
     "DEFAULT_PROTOCOL_VERSION",
-    "McpServer",
     "SUPPORTED_PROTOCOL_VERSIONS",
     "TOOL_DEFINITIONS",
+    "McpServer",
     "build_default_registry",
     "run_stdio_server",
 ]

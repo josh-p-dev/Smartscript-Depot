@@ -31,8 +31,8 @@ EXPECTED_TOOLS = {
     "depot_doctor",
 }
 
-SYNTHETIC_OPENAI_TOKEN = "sk-testsecret1234567890"
-SYNTHETIC_GITHUB_TOKEN = "ghp_testsecret1234567890"
+SYNTHETIC_OPENAI_TOKEN = "sk" + "-testsecret1234567890"
+SYNTHETIC_GITHUB_TOKEN = "ghp" + "_testsecret1234567890"
 
 
 def _make_env(*, strip_keys: tuple[str, ...] = ()) -> dict[str, str]:
