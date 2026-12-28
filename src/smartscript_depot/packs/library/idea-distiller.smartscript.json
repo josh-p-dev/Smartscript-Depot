@@ -1,0 +1,182 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "extends": "depot://bases/3gear-core",
+  "uri": "depot://library/idea-distiller",
+  "name": "Idea Distiller",
+  "version": "1.0.0",
+  "description": "Transforms raw stream-of-consciousness rants into a verbatim archive plus atomic concept nodes, tags, entities, and [[wikilinks]] ready for an Obsidian Ideas Graph.",
+  "abilities": [
+    "s0_local",
+    "s1_gate",
+    "s2_fast"
+  ],
+  "gears": {
+    "s0": {
+      "ability": "s0_local",
+      "purpose": "Preserve the verbatim raw transcript with immutable checksum, timestamp, and segmentation into sentence-level spans.",
+      "steps": [
+        "store_verbatim_archive_entry",
+        "compute_content_hash",
+        "split_into_candidate_segments",
+        "extract_explicit_hashtags_and_mentions"
+      ]
+    },
+    "s1": {
+      "ability": "s1_gate",
+      "purpose": "Score segments for idea density, filter filler/tangents, and decide whether full atomic concept extraction is warranted.",
+      "max_latency_ms": 220,
+      "density_threshold": 0.45,
+      "escalation_triggers": [
+        "high_idea_density_detected",
+        "multiple_distinct_concepts_found",
+        "cross_domain_analogy_detected"
+      ]
+    },
+    "s2": {
+      "ability": "s2_fast",
+      "purpose": "Distill dense segments into atomic concept nodes with canonical titles, concise claims, tags, entities, and [[wikilinks]] to related concepts.",
+      "max_latency_ms": 2500,
+      "graph_format": "obsidian_ideas_graph",
+      "rules": [
+        "one_atomic_claim_per_node",
+        "never_alter_verbatim_archive",
+        "emit_wikilinks_using_double_brackets",
+        "deduplicate_tags_and_entities"
+      ]
+    }
+  },
+  "input_schema": {
+    "type": "object",
+    "required": [
+      "raw_text"
+    ],
+    "properties": {
+      "raw_text": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Unedited stream-of-consciousness text or voice transcript."
+      },
+      "captured_at": {
+        "type": "string",
+        "format": "date-time"
+      },
+      "source_channel": {
+        "type": "string",
+        "enum": [
+          "voice",
+          "note",
+          "chat",
+          "capture"
+        ]
+      },
+      "existing_graph_titles": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Known node titles to prefer when emitting [[wikilinks]]."
+      }
+    }
+  },
+  "output_schema": {
+    "type": "object",
+    "required": [
+      "verbatim_archive",
+      "atomic_nodes",
+      "tags",
+      "entities",
+      "wikilinks"
+    ],
+    "properties": {
+      "verbatim_archive": {
+        "type": "object",
+        "required": [
+          "content",
+          "sha256"
+        ],
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "captured_at": {
+            "type": "string"
+          }
+        }
+      },
+      "atomic_nodes": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": [
+            "id",
+            "title",
+            "summary",
+            "wikilinks"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "summary": {
+              "type": "string"
+            },
+            "source_span": {
+              "type": "string"
+            },
+            "tags": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "entities": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "wikilinks": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      "tags": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "entities": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "wikilinks": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Deduplicated list of Obsidian-compatible [[wikilinks]]."
+      }
+    }
+  },
+  "tags": [
+    "library",
+    "knowledge-graph",
+    "obsidian",
+    "wikilinks",
+    "distillation",
+    "3gear"
+  ]
+}

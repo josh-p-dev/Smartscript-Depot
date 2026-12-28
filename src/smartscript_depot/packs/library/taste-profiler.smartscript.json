@@ -1,0 +1,188 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "extends": "depot://bases/3gear-core",
+  "uri": "depot://library/taste-profiler",
+  "name": "Taste Profiler",
+  "version": "1.0.0",
+  "description": "Ingests canonical StreamingEventV1 records (with Spotify export adapter) into an evolving temporal taste and context profile capturing mood, activity, era, and discovery ratio.",
+  "abilities": [
+    "s0_local",
+    "s1_gate",
+    "s2_fast"
+  ],
+  "gears": {
+    "s0": {
+      "ability": "s0_local",
+      "purpose": "Normalize provider-specific exports (including Spotify streaming history JSON) into canonical StreamingEventV1 records and compute deterministic rolling aggregates.",
+      "adapters": [
+        {
+          "name": "spotify_export_v1",
+          "event_schema": "StreamingEventV1",
+          "field_mapping": {
+            "ts": "occurred_at",
+            "ms_played": "duration_ms",
+            "master_metadata_track_name": "track_title",
+            "master_metadata_album_artist_name": "artist_name",
+            "master_metadata_album_album_name": "album_title",
+            "reason_start": "start_reason",
+            "reason_end": "end_reason",
+            "skipped": "was_skipped"
+          }
+        }
+      ],
+      "steps": [
+        "normalize_to_streaming_event_v1",
+        "filter_ultra_short_skips",
+        "bucket_by_time_of_day_and_weekday",
+        "compute_discovery_ratio"
+      ]
+    },
+    "s1": {
+      "ability": "s1_gate",
+      "purpose": "Classify lightweight temporal shift signals and decide whether the rolling taste profile requires an updated semantic synthesis.",
+      "max_latency_ms": 200,
+      "shift_threshold": 0.25,
+      "escalation_triggers": [
+        "mood_distribution_shift",
+        "discovery_ratio_spike",
+        "new_era_cluster_detected"
+      ]
+    },
+    "s2": {
+      "ability": "s2_fast",
+      "purpose": "Synthesize human-readable mood, activity, era affinity, and discovery-ratio summaries for the evolving temporal taste profile.",
+      "max_latency_ms": 2000,
+      "output_dimensions": [
+        "mood",
+        "activity",
+        "era",
+        "discovery_ratio"
+      ]
+    }
+  },
+  "input_schema": {
+    "type": "object",
+    "required": [
+      "events"
+    ],
+    "properties": {
+      "adapter": {
+        "type": "string",
+        "enum": [
+          "canonical_v1",
+          "spotify_export_v1"
+        ],
+        "default": "canonical_v1"
+      },
+      "events": {
+        "type": "array",
+        "minItems": 1,
+        "items": {
+          "type": "object",
+          "required": [
+            "occurred_at",
+            "duration_ms"
+          ],
+          "properties": {
+            "occurred_at": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "duration_ms": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "track_title": {
+              "type": "string"
+            },
+            "artist_name": {
+              "type": "string"
+            },
+            "album_title": {
+              "type": "string"
+            },
+            "release_year": {
+              "type": "integer"
+            },
+            "was_skipped": {
+              "type": "boolean"
+            },
+            "is_first_listen": {
+              "type": "boolean"
+            }
+          }
+        }
+      },
+      "prior_profile": {
+        "type": "object",
+        "description": "Optional previous temporal taste profile snapshot for incremental updates."
+      }
+    }
+  },
+  "output_schema": {
+    "type": "object",
+    "required": [
+      "profile_version",
+      "mood_distribution",
+      "activity_contexts",
+      "era_affinity",
+      "discovery_ratio"
+    ],
+    "properties": {
+      "profile_version": {
+        "type": "string"
+      },
+      "mood_distribution": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      },
+      "activity_contexts": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "context": {
+              "type": "string"
+            },
+            "window": {
+              "type": "string"
+            },
+            "weight": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          }
+        }
+      },
+      "era_affinity": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      },
+      "discovery_ratio": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1
+      },
+      "shift_detected": {
+        "type": "boolean"
+      }
+    }
+  },
+  "tags": [
+    "library",
+    "taste-profile",
+    "streaming-event-v1",
+    "spotify-adapter",
+    "temporal",
+    "3gear"
+  ]
+}
