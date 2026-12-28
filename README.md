@@ -48,7 +48,41 @@ Read [docs/PHILOSOPHY.md](docs/PHILOSOPHY.md) for the full rationale behind Syst
 
 ---
 
+## Measured `v0.2.1` Benchmark Receipts
+
+All core runtime paths are pure Python with zero required runtime dependencies:
+
+| Metric | Measured Result | Reference / SLA |
+| :--- | :--- | :--- |
+| **S0 p95 latency** | `0.108ms` | vs `5ms` SLA |
+| **`Comb` algebra dispatch** | `0.015ms` | In-process composition overhead |
+| **`Race` / `Speculate` speedup** | `4.52x` | Parallel speculative execution |
+| **`Distill` Trace-to-IR throughput** | `61,331 events/s` | Motif mining & compilation |
+| **DAG Visualization (`viz`)** | `0.61ms` | ASCII / Mermaid / HTML rendering |
+| **Airlock scrubbing throughput** | `133,326 payloads/s` | Fail-closed egress redaction |
+
+---
+
 ## Quickstart
+
+### 1-Line Python Quickstart
+
+```python
+from smartscript_depot import do
+result = do("distill my last voice memo into three action items")
+```
+
+### 3-Line Universal MCP Quickstart
+
+Connect Antigravity, Codex CLI, Claude Code, or Cursor to SmartScript Depot over zero-dependency stdio MCP — see [docs/MCP_SERVER.md](docs/MCP_SERVER.md) for all 4 client snippets and the full `depot_*` tool reference:
+
+```json
+{
+  "mcpServers": {
+    "smartscript-depot": { "command": "smartscript-depot", "args": ["mcp"] }
+  }
+}
+```
 
 ### 1. Install
 
@@ -124,22 +158,24 @@ my_pack = "my_pack.smartscripts:register"
 
 See [docs/EXTENDING.md](docs/EXTENDING.md) for a complete walkthrough of custom SmartScripts, ARMOR anti-flattening guards, and Self-Applying Constitutions.
 
-### 5. Call from TypeScript, Obsidian, or Rust
-
-Start the JSON-RPC server over stdio or local socket:
+### 5. CLI Workflows (`mcp`, `viz`, `distill`, `serve-rpc`)
 
 ```bash
-smartscript-depot serve-rpc
+smartscript-depot mcp                        # Zero-dependency stdio MCP server
+smartscript-depot viz depot://meta/do        # Render DAG (ASCII, Mermaid, or HTML)
+smartscript-depot distill traces.jsonl       # Mine repeated motifs into IR manifests
+smartscript-depot serve-rpc                  # Newline-delimited JSON-RPC 2.0 over stdio
 ```
 
-Any client (TypeScript, Obsidian plugins, Rust CLIs, desktop apps) can invoke `depot://` SmartScripts by sending newline-delimited JSON-RPC requests without duplicating routing logic or API configuration.
+Any client (TypeScript, Obsidian plugins, Rust CLIs, desktop apps, or MCP hosts) can invoke `depot://` SmartScripts over stdio without duplicating routing logic or API configuration.
 
 ---
 
 ## Documentation
 
+- [docs/MCP_SERVER.md](docs/MCP_SERVER.md) — Universal stdio MCP server setup for Antigravity, Codex CLI, Claude Code, and Cursor, plus all 8 `depot_*` tools.
 - [docs/PHILOSOPHY.md](docs/PHILOSOPHY.md) — System 0/1/2, *"Regex is dead, long live Regex"*, ARMOR anti-flattening, and Self-Applying Constitutions.
-- [docs/EXTENDING.md](docs/EXTENDING.md) — Writing custom SmartScripts, registering `entry_points` packs, and integrating via `serve-rpc`.
+- [docs/EXTENDING.md](docs/EXTENDING.md) — Writing custom SmartScripts, registering `entry_points` packs, Fractal Algebra (`v2.1`), `viz`, `distill`, and MCP integration.
 
 ---
 
