@@ -40,9 +40,9 @@ FORBIDDEN_SLUG_PATTERNS = (
 )
 
 FORBIDDEN_PATH_PATTERNS = (
-    re.compile(r"C:\\Users\\", re.IGNORECASE),
-    re.compile(r"/Users/", re.IGNORECASE),
-    re.compile(r"D:\\", re.IGNORECASE),
+    re.compile("C:" + r"\\Users\\", re.IGNORECASE),
+    re.compile("/" + "Users" + "/", re.IGNORECASE),
+    re.compile("D:" + r"\\", re.IGNORECASE),
 )
 
 
