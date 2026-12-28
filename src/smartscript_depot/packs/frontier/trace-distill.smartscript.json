@@ -1,0 +1,152 @@
+{
+  "schema_version": "smartscript.v2.1",
+  "id": "trace-distill",
+  "name": "Trace Distillation Compiler",
+  "description": "Mines repeated successful execution motifs from TraceEventV1 logs, deduplicates against existing packs, and compiles approved workflows into declarative smartscript.v2.1 IR manifests.",
+  "version": "1.0.0",
+  "expr": {
+    "op": "pipe",
+    "children": [
+      {
+        "op": "fence",
+        "guard": "airlock"
+      },
+      {
+        "op": "pipe",
+        "children": [
+          {
+            "op": "call",
+            "step_op": "mine_motifs",
+            "args_template": {
+              "events": "$param_events",
+              "min_occurrences": "$param_min_occurrences",
+              "min_sessions": "$param_min_sessions"
+            },
+            "effect_row": [
+              "read:trace_events"
+            ]
+          },
+          {
+            "op": "call",
+            "step_op": "dedup_check",
+            "args_template": {
+              "motifs": "$param_motifs",
+              "existing_descriptions": "$param_existing_descriptions",
+              "similarity_threshold": "$param_similarity_threshold"
+            },
+            "effect_row": [
+              "read:pack_registry"
+            ]
+          },
+          {
+            "op": "call",
+            "step_op": "compile_ir",
+            "args_template": {
+              "motif": "$param_motif",
+              "pack_id": "$param_pack_id"
+            },
+            "effect_row": [
+              "security:airlock",
+              "emit:smartscript_ir"
+            ]
+          }
+        ]
+      },
+      {
+        "op": "store",
+        "target": "receipt"
+      }
+    ]
+  },
+  "effect_row": [
+    "emit:smartscript_ir",
+    "read:pack_registry",
+    "read:trace_events",
+    "security:airlock",
+    "store:receipt"
+  ],
+  "io_schema": {
+    "input": {
+      "type": "object",
+      "required": [
+        "events",
+        "pack_id"
+      ],
+      "properties": {
+        "events": {
+          "type": "array",
+          "description": "Sequence of TraceEventV1 execution records."
+        },
+        "pack_id": {
+          "type": "string",
+          "description": "Target pack identifier for the compiled manifest."
+        },
+        "existing_descriptions": {
+          "type": "object",
+          "description": "Optional mapping of existing pack IDs to descriptions for semantic deduplication."
+        },
+        "min_occurrences": {
+          "type": "integer",
+          "default": 3,
+          "description": "Minimum total motif occurrences required across traces."
+        },
+        "min_sessions": {
+          "type": "integer",
+          "default": 2,
+          "description": "Minimum distinct sessions required for a motif."
+        },
+        "similarity_threshold": {
+          "type": "number",
+          "default": 0.88,
+          "description": "Cosine similarity threshold for PARAMETERIZE_EXISTING deduplication."
+        }
+      }
+    },
+    "output": {
+      "type": "object",
+      "required": [
+        "action",
+        "security_reasons",
+        "sha256_digest"
+      ],
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "EMIT_NEW",
+            "PARAMETERIZE_EXISTING",
+            "SECURITY_DISTILL_DENIED"
+          ]
+        },
+        "manifest": {
+          "type": "object"
+        },
+        "matched_pack": {
+          "type": "string"
+        },
+        "similarity": {
+          "type": "number"
+        },
+        "parameter_patch": {
+          "type": "object"
+        },
+        "security_reasons": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "sha256_digest": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  "maturity_meta": {
+    "stage": 0,
+    "provenance": "s0_deterministic",
+    "created_utc": "2026-12-28T00:00:00Z",
+    "expiry_utc": "2027-01-04T00:00:00Z",
+    "gc_policy": "expire_if_unpromoted"
+  }
+}
