@@ -1,0 +1,133 @@
+{
+  "schema_version": "smartscript.v2.1",
+  "uri": "depot://meta/cone-context",
+  "id": "meta/cone-context",
+  "name": "cone-context",
+  "version": "0.2.0",
+  "ability": "decision-scoped-context-slicing",
+  "extends": null,
+  "uses": [],
+  "mixins": [],
+  "maturity": {
+    "stage": "experimental",
+    "provenance": "builtin",
+    "fallback_ref": "depot://bases/3gear-core",
+    "usage_count": 0,
+    "expiry": null,
+    "reason": "Initial v2.1 meta pack modeling decision-scoped context slicing with airlock fencing and partial binding."
+  },
+  "params": {
+    "decision_scope": "active",
+    "fence_mode": "airlock",
+    "max_tokens": 4096,
+    "include_ancestors": true,
+    "strict_scope": true
+  },
+  "expr": {
+    "op": "Pipe",
+    "effects": [
+      "read_only"
+    ],
+    "steps": [
+      {
+        "op": "Ref",
+        "ref": "depot://context/descend",
+        "effects": [
+          "read_only"
+        ]
+      },
+      {
+        "op": "Fence",
+        "mode": "airlock",
+        "effects": [
+          "read_only"
+        ]
+      },
+      {
+        "op": "Filter",
+        "predicate": "in_decision_cone",
+        "effects": [
+          "read_only"
+        ]
+      },
+      {
+        "op": "Partial",
+        "ref": "depot://meta/cone-context#bind",
+        "params": {
+          "max_tokens": 4096,
+          "include_ancestors": true,
+          "strict_scope": true
+        },
+        "effects": [
+          "read_only"
+        ]
+      }
+    ]
+  },
+  "steps": [
+    {
+      "id": "descend_context",
+      "kind": "det",
+      "ref": "depot://context/descend",
+      "params": {
+        "action": "descend",
+        "include_ancestors": true
+      },
+      "depends_on": [],
+      "on_error": "fail"
+    },
+    {
+      "id": "airlock_fence",
+      "kind": "det",
+      "ref": "",
+      "params": {
+        "action": "fence",
+        "mode": "airlock"
+      },
+      "depends_on": [
+        "descend_context"
+      ],
+      "on_error": "fail"
+    },
+    {
+      "id": "filter_cone",
+      "kind": "det",
+      "ref": "",
+      "params": {
+        "action": "filter",
+        "predicate": "in_decision_cone",
+        "strict_scope": true
+      },
+      "depends_on": [
+        "airlock_fence"
+      ],
+      "on_error": "fail"
+    },
+    {
+      "id": "bind_partial",
+      "kind": "det",
+      "ref": "",
+      "params": {
+        "action": "partial_bind",
+        "max_tokens": 4096,
+        "include_ancestors": true,
+        "strict_scope": true
+      },
+      "depends_on": [
+        "filter_cone"
+      ],
+      "on_error": "fail"
+    }
+  ],
+  "metadata": {
+    "role": "meta",
+    "description": "Decision-scoped context slicing composing depot://context/descend >> Fence(airlock) with cone filtering and partial parameter binding.",
+    "tags": [
+      "meta",
+      "context",
+      "airlock",
+      "cone-slicing",
+      "v2.1"
+    ]
+  }
+}
