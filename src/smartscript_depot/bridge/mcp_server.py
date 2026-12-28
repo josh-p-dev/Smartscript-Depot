@@ -615,7 +615,7 @@ class McpServer:
                 if is_notification
                 else _error_response(req_id, INVALID_PARAMS, _safe_error_text(exc))
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return (
                 None
                 if is_notification
@@ -683,7 +683,7 @@ class McpServer:
             return _tool_result(guarded_text, is_error=False)
         except (AirlockViolationError, ConfigSecretLeakError):
             return _tool_result(AIRLOCK_BLOCK_MESSAGE, is_error=True)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return _tool_result(_safe_error_text(exc), is_error=True)
 
     def _handle_resources_list(self) -> dict[str, Any]:
