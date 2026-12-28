@@ -1,10 +1,82 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "schema_version": "smartscript.v2.1",
+  "id": "library/taste-profiler",
   "extends": "depot://bases/3gear-core",
   "uri": "depot://library/taste-profiler",
   "name": "Taste Profiler",
   "version": "1.0.0",
   "description": "Ingests canonical StreamingEventV1 records (with Spotify export adapter) into an evolving temporal taste and context profile capturing mood, activity, era, and discovery ratio.",
+  "maturity": {
+    "stage": 0,
+    "provenance": "s0_deterministic",
+    "fallback_ref": "depot://library/taste-profiler",
+    "effect_row": [
+      "read_only"
+    ],
+    "usage_count": 0,
+    "reason": "Deterministic StreamingEventV1 normalization and temporal taste aggregation"
+  },
+  "effect_row": [
+    "read_only"
+  ],
+  "expr": {
+    "op": "pipe",
+    "label": "taste_profiler_pipeline",
+    "steps": [
+      {
+        "op": "fence",
+        "mode": "airlock",
+        "label": "airlock_streaming_events",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ],
+        "body": {
+          "op": "ref",
+          "ref": "taste_profiler:normalize",
+          "label": "normalize_streaming_event_v1",
+          "stage": "S0",
+          "effect_row": [
+            "read_only"
+          ]
+        }
+      },
+      {
+        "op": "fanout",
+        "label": "profile_and_summary",
+        "branches": [
+          {
+            "op": "ref",
+            "ref": "taste_profiler:build_profile",
+            "label": "build_profile",
+            "stage": "S0",
+            "effect_row": [
+              "read_only"
+            ]
+          },
+          {
+            "op": "ref",
+            "ref": "taste_profiler:summary",
+            "label": "summary_stats",
+            "stage": "S0",
+            "effect_row": [
+              "read_only"
+            ]
+          }
+        ]
+      },
+      {
+        "op": "store",
+        "label": "receipt_store",
+        "key": "taste_profiler:last_profile",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ]
+      }
+    ]
+  },
   "abilities": [
     "s0_local",
     "s1_gate",

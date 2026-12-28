@@ -7,6 +7,18 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
+from typing import Any
+
+from smartscript_depot.core.algebra import (
+    AlgebraicResult,
+    Comb,
+    ExecContext,
+    FanOut,
+    Fence,
+    MaturityMeta,
+    Pipe,
+    Store,
+)
 
 try:
     from smartscript_depot.core.base import SmartScript
@@ -149,3 +161,87 @@ class BargeInTurnSmartScript(SmartScript):
     def create_state_machine(self) -> TurnStateMachine:
         """Create a fresh TurnStateMachine instance."""
         return TurnStateMachine()
+
+    @property
+    def maturity(self) -> MaturityMeta:
+        """Graduation stage, provenance, fallback pin, and effect metadata."""
+        return MaturityMeta(
+            stage=0,
+            provenance="s0_deterministic",
+            fallback_ref=self.pack_uri,
+            reason=(
+                "effect_row=read_only; deterministic spoken response formatting "
+                "and non-cancelling barge-in state machine"
+            ),
+        )
+
+    def to_comb(self) -> Comb[Any, Any]:
+        """Compile barge-in handling into a runnable Fence >> (Format | Turn) >> Store combinator."""
+        meta = self.maturity
+
+        def _format_fn(inp: Any, _ctx: ExecContext) -> AlgebraicResult[str]:
+            if isinstance(inp, dict):
+                text = str(inp.get("text") or inp.get("response_text") or "")
+                max_sentences = int(inp.get("max_sentences", 2))
+                max_chars = int(inp.get("max_chars", 280))
+            else:
+                text = str(inp)
+                max_sentences = 2
+                max_chars = 280
+            spoken = self.format_spoken_response(
+                text,
+                max_sentences=max_sentences,
+                max_chars=max_chars,
+            )
+            return AlgebraicResult(
+                value=spoken,
+                ok=True,
+                provenance=meta.provenance,
+                verdict="ALIGNED",
+                evidence_refs=("barge_in_turn:format_spoken",),
+                meta=meta,
+            )
+
+        def _turn_fn(inp: Any, _ctx: ExecContext) -> AlgebraicResult[BargeInEvent]:
+            machine = self.create_state_machine()
+            text = ""
+            job: BackgroundJob | None = None
+            interrupt_fn: Callable[[], None] | None = None
+            if isinstance(inp, dict):
+                text = str(inp.get("text") or inp.get("response_text") or "")
+                raw_job = inp.get("job")
+                if isinstance(raw_job, BackgroundJob):
+                    job = raw_job
+                elif isinstance(raw_job, dict) and raw_job.get("job_id"):
+                    job = BackgroundJob(
+                        job_id=str(raw_job["job_id"]),
+                        label=str(raw_job.get("label") or raw_job["job_id"]),
+                    )
+                raw_interrupt = inp.get("interrupt_fn")
+                if callable(raw_interrupt):
+                    interrupt_fn = raw_interrupt
+            else:
+                text = str(inp)
+
+            machine.begin_speaking(text, job=job)
+            event = machine.barge_in(interrupt_fn=interrupt_fn)
+            return AlgebraicResult(
+                value=event,
+                ok=True,
+                provenance=meta.provenance,
+                verdict="ALIGNED",
+                evidence_refs=("barge_in_turn:state_machine",),
+                meta=meta,
+            )
+
+        fence_comb = Fence("airlock", label="barge_in_input", meta=meta)
+        format_comb = Comb(_format_fn, op="barge_in_turn:format_spoken", meta=meta)
+        turn_comb = Comb(_turn_fn, op="barge_in_turn:state_machine", meta=meta)
+        store_comb = Store("receipt", key="barge_in_turn:last_event", meta=meta)
+
+        branch = FanOut(format_comb, turn_comb, meta=meta)
+        return Pipe(
+            fence_comb,
+            Pipe(branch, store_comb, meta=meta),
+            meta=meta,
+        )

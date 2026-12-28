@@ -1,10 +1,83 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "schema_version": "smartscript.v2.1",
+  "id": "library/intent-router",
   "extends": "depot://bases/3gear-core",
   "uri": "depot://library/intent-router",
   "name": "Intent Router",
   "version": "1.0.0",
   "description": "S0 input normalization plus calibrated S1 (<180ms) intent classification across pluggable app skills with S2 escalation on ambiguity.",
+  "maturity": {
+    "stage": 0,
+    "provenance": "s0_deterministic",
+    "fallback_ref": "depot://library/intent-router",
+    "effect_row": [
+      "read_only"
+    ],
+    "usage_count": 0,
+    "reason": "Deterministic S0 normalization and keyword scoring with optional S1/S2 escalation hooks"
+  },
+  "effect_row": [
+    "read_only"
+  ],
+  "expr": {
+    "op": "pipe",
+    "label": "intent_router_pipeline",
+    "steps": [
+      {
+        "op": "fence",
+        "mode": "airlock",
+        "label": "airlock_intent_request",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ],
+        "body": {
+          "op": "ref",
+          "ref": "intent_router:normalize_s0",
+          "label": "normalize_s0",
+          "stage": "S0",
+          "effect_row": [
+            "read_only"
+          ]
+        }
+      },
+      {
+        "op": "fanout",
+        "label": "score_and_route",
+        "branches": [
+          {
+            "op": "ref",
+            "ref": "intent_router:score_local",
+            "label": "score_local",
+            "stage": "S0",
+            "effect_row": [
+              "read_only"
+            ]
+          },
+          {
+            "op": "ref",
+            "ref": "intent_router:route",
+            "label": "route_s1_s2",
+            "stage": "S1",
+            "fallback_ref": "depot://library/intent-router",
+            "effect_row": [
+              "read_only"
+            ]
+          }
+        ]
+      },
+      {
+        "op": "store",
+        "label": "receipt_store",
+        "key": "intent_router:last_result",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ]
+      }
+    ]
+  },
   "abilities": [
     "s0_local",
     "s1_gate",
