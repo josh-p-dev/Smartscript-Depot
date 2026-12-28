@@ -4,6 +4,30 @@ SmartScript Depot is built around three principles: keeping deterministic truth 
 
 ---
 
+## Core Mantra
+
+```text
+Friction is a gift.
+Hone autonomic reflex.
+Improve through the work.
+
+Channel the water.
+Up hill is the only way.
+Physics, not wishes.
+
+Signal-to-noisemaxx.
+Snoop does not roll his own joints.
+There's a guy for that.
+
+Go deep, go wide. Do.
+Reduce, Reuse, Recycle.
+Take the wheel and drive.
+```
+
+![Now it's time to rebuild](assets/now_its_time_to_rebuild_meme.jpg)
+
+---
+
 ## 1. "Regex is dead, long live Regex"
 
 Modern AI workflows swing between two failure modes:
@@ -24,7 +48,7 @@ For tasks that genuinely require synthesis, taste, architecture, or creative dis
 
 ---
 
-## 2. "From each model according to its ability, to each task according to its need"
+## 2. "From each model according to its ability, to each task according to its need."
 
 Hardcoding model identifiers inside application code couples every script to yesterday's pricing and provider landscape. Instead, SmartScript Depot centralizes routing in a single DRY source of truth:
 
@@ -32,7 +56,28 @@ Hardcoding model identifiers inside application code couples every script to yes
 ~/.smartscript-depot/config.toml
 ```
 
-Every application reads its overrides from `[apps.<name>]` in that single file while referring only to **semantic ability tiers** (`s0_local`, `s1_gate`, `s2_fast`, `s2_deep`). Changing a provider, adjusting a latency budget, or upgrading a tier updates every app simultaneously—zero duplicated `.env` files, zero drift across repos.
+In v0.2.0, configuration is organized cleanly into composable sections:
+
+- **`[providers.http.*]`** — HTTP API backends (such as hosted `jev-1.16.0` or OpenRouter `:floor` endpoints).
+- **`[providers.process.*]`** — local subprocess backends (such as local STT, TTS, or wake-word binaries).
+- **`[abilities.*]`** — semantic ability bindings mapping task needs to providers:
+  - `s0_exact` — deterministic local invariants, parsers, regex, and validators.
+  - `s1_gate` — calibrated fast System-1 decision gating (`<180ms` hosted `jev-1.16.0`).
+  - `s1_vision_still` — fast still-image vision gating and perception.
+  - `s2_fast` — responsive System-2 synthesis and everyday reasoning.
+  - `s2_video` — native video understanding and temporal reasoning.
+  - `s2_curious` — uncapped deep-context exploration and architectural synthesis.
+  - `local_stt` — local speech-to-text.
+  - `local_tts` — local text-to-speech.
+  - `local_wake` — local wake-word detection.
+- **`[context]`** — shared context budget, descent policy, and provenance rules (used by `depot://context/descend`).
+- **`[apps.<name>]`** — open per-app overrides for any host application without hardcoding app names in the core engine.
+
+### Modality-True Multimodal Routing
+
+Every modality is routed to a model built for that modality. Never force `jev-1.16.0` to be a video model — route still vision to `s1_vision_still` and video to `s2_video`.
+
+Every application reads its overrides from `[apps.<name>]` in that single file while referring only to semantic `[abilities.*]` names. Changing a provider, adjusting a latency budget, or upgrading an ability updates every app simultaneously—zero duplicated `.env` files, zero drift across repos.
 
 ---
 
