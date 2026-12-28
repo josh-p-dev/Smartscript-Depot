@@ -469,7 +469,7 @@ def test_invoke_s1_returns_calibrated_receipt_with_key(
     sent = transport.calls[0]["payload"]
     assert sent["model"] == "jev-1.16.0"
     assert sent["state"] == {"prompt": "Rate complexity"}
-    assert sent["questions"] == {"q0": {"type": "score", "instruction": "Rate complexity"}}
+    assert sent["questions"] == {"q0": {"type": "score", "instructions": "Rate complexity"}}
 
 
 def test_invoke_s1_systemone_live_wire_format_and_base_url_normalization(
@@ -513,7 +513,11 @@ def test_invoke_s1_systemone_live_wire_format_and_base_url_normalization(
     assert sent["model"] == "jev-1.16.0"
     assert sent["state"] == {"prompt": "Pick priority", "context": "production incident"}
     assert sent["questions"] == {
-        "q0": {"type": "choice", "criteria": {"low": "low", "high": "high"}}
+        "q0": {
+            "type": "choice",
+            "instructions": "Pick priority",
+            "criteria": {"low": "low", "high": "high"},
+        }
     }
 
 

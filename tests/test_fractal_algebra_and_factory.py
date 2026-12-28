@@ -1012,7 +1012,10 @@ enabled = true
         url, payload, headers = captured[0]
         assert url == "https://api.typesafe.ai/v1/systemone"
         assert headers.get("TypeSafe-Danger-Zone-Images") == "true"
-        assert payload["state"]["images"] == ["data:image/png;base64,AAAA"]
+        assert payload["state"]["images"] == ["<img_0>"]
+        assert payload["assets"] == {
+            "<img_0>": {"type": "image", "format": "png", "data_base64": "AAAA"}
+        }
 
 
 # ---------------------------------------------------------------------------

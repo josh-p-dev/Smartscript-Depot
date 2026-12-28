@@ -435,14 +435,13 @@ def test_live_core_algebra_compatibility_when_present() -> None:
 
     assert pipe_cls is not None or fanout_cls is not None or recurse_cls is not None
     if pipe_cls is not None and callable(pipe_cls):
-        inc = lambda x: x + 1  # noqa: E731
-        dbl = lambda x: x * 2  # noqa: E731
-        sub = lambda x: x - 3  # noqa: E731
-        try:
-            left = pipe_cls(pipe_cls(inc, dbl), sub)
-            right = pipe_cls(inc, pipe_cls(dbl, sub))
-        except TypeError:
-            left = pipe_cls([inc, dbl, sub])
-            right = pipe_cls([inc, dbl, sub])
-        if callable(left) and callable(right):
-            assert left(5) == right(5)
+        inc = algebra.Comb(lambda x, _ctx: algebra.AlgebraicResult(value=x + 1), op="inc")
+        dbl = algebra.Comb(lambda x, _ctx: algebra.AlgebraicResult(value=x * 2), op="dbl")
+        sub = algebra.Comb(lambda x, _ctx: algebra.AlgebraicResult(value=x - 3), op="sub")
+        left = pipe_cls(pipe_cls(inc, dbl), sub)
+        right = pipe_cls(inc, pipe_cls(dbl, sub))
+        ctx = algebra.ExecContext()
+        left_res = left(5, ctx)
+        right_res = right(5, ctx)
+        assert left_res.value == right_res.value == 9
+        assert left_res.ok and right_res.ok

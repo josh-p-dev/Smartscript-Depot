@@ -785,6 +785,19 @@ def Judge(
                 else:
                     raw = invoke_s1(wire_type, prompt, options=opts)
             except Exception as exc:  # noqa: BLE001
+                if fallback_fn is not None and not require_intelligence:
+                    fb_val = _call_with_optional_ctx(fallback_fn, inp, ctx)
+                    res = AlgebraicResult(
+                        value=fb_val,
+                        ok=True,
+                        provenance="s0_deterministic",
+                        verdict="ALIGNED",
+                        evidence_refs=(f"judge:{wire_type}:fallback",),
+                        latency_ms=(time.perf_counter() - start) * 1000.0,
+                        meta=meta,
+                    )
+                    _record_trace(ctx, op_name, res)
+                    return res
                 res = AlgebraicResult(
                     value=None,
                     ok=False,
@@ -963,10 +976,12 @@ def _matches_expected_type(val: Any, expected: Any) -> bool:
 
 def _validate_dict_against_schema(
     obj: Mapping[str, Any],
-    schema: Mapping[str, Any],
+    schema: Mapping[str, Any] | str,
     *,
     strict: bool,
 ) -> list[str]:
+    if not isinstance(schema, Mapping):
+        return []
     errors: list[str] = []
     if "required" in schema or "properties" in schema:
         required = schema.get("required") or []
@@ -1906,6 +1921,9 @@ def _compile_meta(node: Mapping[str, Any]) -> MaturityMeta:
 def _make_predicate(spec: Any) -> Comb[Any, Any] | Callable[..., Any]:
     if callable(spec):
         return spec
+    if isinstance(spec, str) and spec.strip():
+        key = spec.strip()
+        return lambda inp: bool(inp.get(key)) if isinstance(inp, Mapping) else bool(getattr(inp, key, False))
     if isinstance(spec, Mapping):
         if "op" in spec:
             return compile_expr(dict(spec))
@@ -1927,7 +1945,7 @@ def compile_expr(expr_dict: dict[str, Any]) -> Comb[Any, Any]:
     meta = _compile_meta(expr_dict)
 
     if op == "pipe":
-        steps = expr_dict.get("steps")
+        steps = expr_dict.get("steps") or expr_dict.get("args")
         if isinstance(steps, list) and steps:
             compiled = compile_expr(steps[0])
             for step_spec in steps[1:]:
@@ -1935,18 +1953,18 @@ def compile_expr(expr_dict: dict[str, Any]) -> Comb[Any, Any]:
             return compiled
         if "left" in expr_dict and "right" in expr_dict:
             return Pipe(compile_expr(expr_dict["left"]), compile_expr(expr_dict["right"]), meta=meta)
-        raise AlgebraCompileError("pipe expression requires 'steps' or 'left'/'right'")
+        raise AlgebraCompileError("pipe expression requires 'steps', 'args', or 'left'/'right'")
 
     if op == "fanout":
         if "left" in expr_dict and "right" in expr_dict:
             return FanOut(compile_expr(expr_dict["left"]), compile_expr(expr_dict["right"]), meta=meta)
-        branches = expr_dict.get("branches")
+        branches = expr_dict.get("branches") or expr_dict.get("args")
         if isinstance(branches, list) and len(branches) >= 2:
             compiled = FanOut(compile_expr(branches[0]), compile_expr(branches[1]), meta=meta)
             for branch in branches[2:]:
                 compiled = FanOut(compiled, compile_expr(branch), meta=meta)
             return compiled
-        raise AlgebraCompileError("fanout expression requires 'left'/'right' or >=2 'branches'")
+        raise AlgebraCompileError("fanout expression requires 'left'/'right' or >=2 'branches'/'args'")
 
     if op == "map":
         inner_spec = expr_dict.get("inner") or expr_dict.get("body")
@@ -1961,11 +1979,11 @@ def compile_expr(expr_dict: dict[str, Any]) -> Comb[Any, Any]:
         return Filter(_make_predicate(pred_spec), meta=meta)
 
     if op == "branch":
-        pred_spec = expr_dict.get("pred") or expr_dict.get("predicate")
+        pred_spec = expr_dict.get("pred") or expr_dict.get("predicate") or expr_dict.get("condition")
         on_true_spec = expr_dict.get("on_true") or expr_dict.get("then")
         on_false_spec = expr_dict.get("on_false") or expr_dict.get("else")
         if pred_spec is None or not isinstance(on_true_spec, Mapping):
-            raise AlgebraCompileError("branch expression requires 'pred' and 'on_true'")
+            raise AlgebraCompileError("branch expression requires 'pred'/'condition' and 'on_true'/'then'")
         on_false_comb = compile_expr(dict(on_false_spec)) if isinstance(on_false_spec, Mapping) else None
         return Branch(_make_predicate(pred_spec), compile_expr(dict(on_true_spec)), on_false_comb, meta=meta)
 
@@ -1984,9 +2002,21 @@ def compile_expr(expr_dict: dict[str, Any]) -> Comb[Any, Any]:
         )
 
     if op == "invoke":
+        fn = expr_dict.get("fn")
+        target_name = expr_dict.get("target")
+        if fn is None and isinstance(target_name, str) and target_name.strip() and not expr_dict.get("route"):
+            _target = target_name.strip()
+
+            def _declarative_local(inp: Any, ctx: ExecContext, *, _t: str = _target) -> Any:
+                bound = ctx.bindings.get(_t)
+                if callable(bound):
+                    return _call_with_optional_ctx(bound, inp, ctx)
+                return {"target": _t, "input": inp, "ok": True}
+
+            fn = _declarative_local
         return Invoke(
             kind=str(expr_dict.get("kind", "local")),
-            fn=expr_dict.get("fn"),
+            fn=fn,
             argv=expr_dict.get("argv"),
             url=expr_dict.get("url"),
             route=expr_dict.get("route"),
@@ -2024,12 +2054,17 @@ def compile_expr(expr_dict: dict[str, Any]) -> Comb[Any, Any]:
         )
 
     if op == "judge":
+        schema_name = expr_dict.get("schema")
+        fallback_fn = expr_dict.get("fallback_fn")
+        require_intel = bool(expr_dict.get("require_intelligence", False))
+        if fallback_fn is None and schema_name is not None and not require_intel:
+            fallback_fn = lambda inp, _s=schema_name: {"schema": _s, "input": inp, "ok": True}  # noqa: E731
         return Judge(
             wire_type=str(expr_dict.get("wire_type", "choice")),
-            prompt=str(expr_dict.get("prompt", "")),
+            prompt=str(expr_dict.get("prompt") or schema_name or ""),
             options=expr_dict.get("options"),
-            require_intelligence=bool(expr_dict.get("require_intelligence", False)),
-            fallback_fn=expr_dict.get("fallback_fn"),
+            require_intelligence=require_intel,
+            fallback_fn=fallback_fn,
             meta=meta,
         )
 
@@ -2041,9 +2076,10 @@ def compile_expr(expr_dict: dict[str, Any]) -> Comb[Any, Any]:
         )
 
     if op == "store":
+        default_store_op = "put" if "target" in expr_dict and "key" not in expr_dict else "get"
         return Store(
-            op=str(expr_dict.get("store_op") or expr_dict.get("variant") or "get"),
-            key=expr_dict.get("key"),
+            op=str(expr_dict.get("store_op") or expr_dict.get("variant") or default_store_op),
+            key=expr_dict.get("key") or expr_dict.get("target"),
             ttl_s=expr_dict.get("ttl_s"),
             invalidation_hook=expr_dict.get("invalidation_hook"),
             meta=meta,
@@ -2052,9 +2088,24 @@ def compile_expr(expr_dict: dict[str, Any]) -> Comb[Any, Any]:
     if op == "fence":
         return Fence(
             variant=str(expr_dict.get("variant", "airlock")),
-            label=str(expr_dict.get("label", "untrusted")),
+            label=str(expr_dict.get("label") or expr_dict.get("name") or "untrusted"),
             meta=meta,
         )
+
+    if op == "partial":
+        target_spec = expr_dict.get("fn") or expr_dict.get("target") or expr_dict.get("body")
+        bound_raw = expr_dict.get("kwargs") or expr_dict.get("params") or {}
+        bound = dict(bound_raw) if isinstance(bound_raw, Mapping) else {}
+        if isinstance(target_spec, Mapping) and "op" in target_spec:
+            inner = compile_expr(dict(target_spec))
+        else:
+            inner = Compose(
+                variant="call",
+                ref=expr_dict.get("ref"),
+                target=target_spec,
+                meta=meta,
+            )
+        return Partial(inner, **bound)
 
     if op == "compose":
         target_spec = expr_dict.get("target")

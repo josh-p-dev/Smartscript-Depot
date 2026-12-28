@@ -126,8 +126,16 @@ class DagManifest:
             raw_mixins = [raw_mixins]
 
         raw_maturity = data.get("maturity")
-        if raw_maturity is not None and not isinstance(raw_maturity, dict):
-            raise DagValidationError("Manifest 'maturity' must be an object or null")
+        if isinstance(raw_maturity, str):
+            maturity: dict[str, Any] | None = (
+                {"stage": raw_maturity.strip()} if raw_maturity.strip() else None
+            )
+        elif isinstance(raw_maturity, dict):
+            maturity = copy.deepcopy(raw_maturity)
+        elif raw_maturity is None:
+            maturity = None
+        else:
+            raise DagValidationError("Manifest 'maturity' must be an object, string, or null")
         raw_expr = data.get("expr")
         if raw_expr is not None and not isinstance(raw_expr, dict):
             raise DagValidationError("Manifest 'expr' must be an object or null")
@@ -146,7 +154,7 @@ class DagManifest:
             params=copy.deepcopy(dict(data.get("params") or {})),
             steps=steps,
             metadata=copy.deepcopy(dict(data.get("metadata") or {})),
-            maturity=copy.deepcopy(raw_maturity) if raw_maturity is not None else None,
+            maturity=maturity,
             expr=copy.deepcopy(raw_expr) if raw_expr is not None else None,
         )
 

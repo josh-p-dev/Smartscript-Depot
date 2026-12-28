@@ -46,6 +46,10 @@ def _build_parser() -> argparse.ArgumentParser:
     inspect_p.add_argument("uri", help="Pack URI (depot://...) or filesystem path.")
     inspect_p.add_argument("--json", action="store_true", help="Emit JSON output.")
 
+    explain_p = sub.add_parser("explain", help="Explain a SmartScript pack tree and inferred effects.")
+    explain_p.add_argument("target", help="Pack URI (depot://...) or filesystem path.")
+    explain_p.add_argument("--json", action="store_true", help="Emit JSON output.")
+
     sub.add_parser("serve-rpc", help="Run newline-delimited JSON-RPC 2.0 server over stdio.")
 
     init_p = sub.add_parser("init", help="Initialize global SmartScript Depot configuration.")
@@ -111,6 +115,16 @@ def main(argv: list[str] | None = None) -> int:
         manifest = registry.load_manifest(args.uri)
         payload = _serialize_manifest(manifest)
         _emit(payload, as_json=bool(args.json))
+        return 0
+
+    if args.command == "explain":
+        from smartscript_depot.explain import explain_pack
+
+        rendered = explain_pack(args.target)
+        if args.json:
+            _emit({"target": args.target, "explanation": rendered}, as_json=True)
+        else:
+            print(rendered)
         return 0
 
     if args.command == "serve-rpc":
