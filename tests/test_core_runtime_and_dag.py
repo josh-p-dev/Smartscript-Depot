@@ -12,8 +12,8 @@ import pytest
 import smartscript_depot
 from smartscript_depot.core import (
     ALIGNMENT_VERDICTS,
-    AlignmentVerdict,
     AirgapSafeMixin,
+    AlignmentVerdict,
     ConstitutionalMixin,
     ConstitutionalVerdictV1,
     CuriousS2Mixin,

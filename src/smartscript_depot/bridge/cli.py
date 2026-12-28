@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 from typing import Any
 
 from smartscript_depot.bridge.jsonrpc import JsonRpcServer, _local_doctor, _serialize_manifest
@@ -14,7 +15,7 @@ from smartscript_depot.core.registry import PackRegistry
 
 def _emit(data: Any, *, as_json: bool) -> None:
     if as_json:
-        print(json.dumps(data, indent=2, ensure_ascii=False))
+        print(json.dumps(data, indent=2, ensure_ascii=False, default=str))
         return
     if isinstance(data, dict):
         for key, value in data.items():
@@ -113,7 +114,13 @@ def main(argv: list[str] | None = None) -> int:
             from smartscript_depot.config.loader import init_global_config  # type: ignore[import-not-found]
 
             result = init_global_config()
-            _emit(result, as_json=args.json)
+            if isinstance(result, Path):
+                if args.json:
+                    _emit({"ok": True, "path": str(result)}, as_json=True)
+                else:
+                    _emit(str(result), as_json=False)
+            else:
+                _emit(result, as_json=args.json)
         except ImportError:
             payload = {
                 "ok": True,

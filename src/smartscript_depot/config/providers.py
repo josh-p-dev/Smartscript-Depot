@@ -6,14 +6,15 @@ and honest unavailability reporting for Jev S1 calls.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import hashlib
 import json
 import os
-from pathlib import Path
-from typing import Any, Callable, Literal
 import urllib.error
 import urllib.request
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Literal
 
 from .secrets import resolve_secret
 
@@ -157,33 +158,69 @@ class JevS1Client:
                 "reason": f"Missing secret in env var {self.api_key_env}",
             }
 
+        q_spec: dict[str, Any] = {"type": primitive}
+        if primitive == "choice" and options:
+            q_spec["criteria"] = {opt: opt for opt in options}
+        else:
+            q_spec["instruction"] = prompt
+
         payload: dict[str, Any] = {
             "model": self.model,
-            "prompt": prompt,
+            "state": {
+                "prompt": prompt,
+                **({"context": context} if context is not None else {}),
+            },
+            "questions": {"q0": q_spec},
             **extra,
         }
-        if options is not None:
-            payload["options"] = options
-        if context is not None:
-            payload["context"] = context
 
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
         }
-        url = f"{self.base_url}/s1/{primitive}"
+        url = (
+            f"{self.base_url}/systemone"
+            if self.base_url.endswith("/v1")
+            else f"{self.base_url}/v1/systemone"
+        )
         response = self._transport(url, payload, headers, self.timeout_s)
+
+        q0 = (response.get("answers") or {}).get("q0") or {}
+        decision = (
+            q0.get("choice")
+            or q0.get("answer")
+            or q0.get("decision")
+            or response.get("decision")
+        )
+        probability = (
+            q0.get("confidence")
+            if "confidence" in q0
+            else (
+                q0.get("probability")
+                if "probability" in q0
+                else response.get("probability")
+            )
+        )
+        score = q0.get("score") if "score" in q0 else response.get("score")
+        jev_call_id = (
+            response.get("jev_call_id")
+            or response.get("id")
+            or f"jev-{uuid.uuid4().hex[:16]}"
+        )
 
         result: dict[str, Any] = {
             "status": "ok",
             "primitive": primitive,
             "model": self.model,
-            "jev_call_id": response.get("jev_call_id") or response.get("id"),
+            "jev_call_id": jev_call_id,
             "raw": response,
         }
-        for key in ("decision", "probability", "score"):
-            if key in response:
-                result[key] = response[key]
+        if decision is not None:
+            result["decision"] = decision
+        if probability is not None:
+            result["probability"] = probability
+        if score is not None:
+            result["score"] = score
         return result
 
 
