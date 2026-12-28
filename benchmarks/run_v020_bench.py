@@ -15,6 +15,7 @@ import importlib
 import json
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -216,47 +217,72 @@ def _bench_frontier_speculative() -> dict[str, Any]:
     except ImportError:
         return {"status": "skipped_module_not_present"}
 
-    race_fn = getattr(spec_mod, "Race", None)
-    if race_fn is None:
+    race_cls = getattr(spec_mod, "Race", None)
+    speculate_cls = getattr(spec_mod, "Speculate", None)
+    if race_cls is None:
         return {"status": "skipped_module_not_present"}
 
-    def slow_branch() -> str:
-        time.sleep(0.03)
-        return "slow"
+    def slow_branch(payload: Any, cancel_event: threading.Event) -> dict[str, Any]:
+        cancel_event.wait(0.05)
+        return {"ok": True, "value": "slow", "confidence": 0.99}
 
-    def fast_branch() -> str:
-        time.sleep(0.002)
-        return "fast"
+    def fast_branch(payload: Any, cancel_event: threading.Event) -> dict[str, Any]:
+        cancel_event.wait(0.002)
+        return {"ok": True, "value": "fast", "confidence": 0.95}
+
+    payload = {"query": "bench"}
 
     # Sequential baseline
     seq_start = time.perf_counter()
-    _ = slow_branch()
-    _ = fast_branch()
+    _ = slow_branch(payload, threading.Event())
+    _ = fast_branch(payload, threading.Event())
     sequential_ms = (time.perf_counter() - seq_start) * 1000.0
 
-    # Speculative execution
-    spec_start = time.perf_counter()
+    # Race benchmark
+    race_start = time.perf_counter()
     try:
-        runner = race_fn([slow_branch, fast_branch])
+        runner = race_cls([slow_branch, fast_branch])
         if callable(runner):
-            _ = runner()
+            _ = runner(payload)
         elif hasattr(runner, "run"):
-            _ = runner.run()
+            _ = runner.run(payload)
         elif hasattr(runner, "execute"):
-            _ = runner.execute()
+            _ = runner.execute(payload)
         else:
             return {"status": "skipped_incompatible_api"}
     except Exception as exc:  # noqa: BLE001
         return {"status": "error", "error": type(exc).__name__}
-    speculative_ms = (time.perf_counter() - spec_start) * 1000.0
+    race_ms = (time.perf_counter() - race_start) * 1000.0
 
-    speedup_x = (sequential_ms / speculative_ms) if speculative_ms > 0 else 0.0
-    return {
+    # Speculate benchmark (optional)
+    speculate_ms: float | None = None
+    if speculate_cls is not None:
+        spec_start = time.perf_counter()
+        try:
+            spec_runner = speculate_cls(fast_branch, slow_branch)
+            if callable(spec_runner):
+                _ = spec_runner(payload)
+            elif hasattr(spec_runner, "run"):
+                _ = spec_runner.run(payload)
+            else:
+                return {"status": "skipped_incompatible_api"}
+        except Exception as exc:  # noqa: BLE001
+            return {"status": "error", "error": type(exc).__name__}
+        speculate_ms = (time.perf_counter() - spec_start) * 1000.0
+
+    result: dict[str, Any] = {
         "status": "ok",
         "sequential_ms": _round_ms(sequential_ms),
-        "speculative_ms": _round_ms(speculative_ms),
-        "speedup_x": round(speedup_x, 3),
+        "speculative_ms": _round_ms(race_ms),
+        "race_ms": _round_ms(race_ms),
+        "speedup_x": round((sequential_ms / race_ms) if race_ms > 0 else 0.0, 3),
     }
+    if speculate_ms is not None:
+        result["speculate_ms"] = _round_ms(speculate_ms)
+        result["speculate_speedup_x"] = round(
+            (sequential_ms / speculate_ms) if speculate_ms > 0 else 0.0, 3
+        )
+    return result
 
 
 def _bench_frontier_distill() -> dict[str, Any]:
@@ -276,26 +302,39 @@ def _bench_frontier_distill() -> dict[str, Any]:
     for run_idx in range(20):
         for step_name in ("extract", "validate", "route"):
             if event_cls is not None:
-                try:
-                    events.append(
-                        event_cls(
-                            run_id=f"run-{run_idx}",
-                            step_id=step_name,
-                            kind="det",
-                        )
+                events.append(
+                    event_cls(
+                        session_id=f"session-{run_idx}",
+                        step_op=step_name,
+                        args_template={"stage": step_name},
+                        effect_row=("read",),
+                        latency_ms=1.5,
+                        cost_usd=0.0001,
+                        ok=True,
+                        timestamp_utc="2026-12-28T00:00:00Z",
                     )
-                    continue
-                except TypeError:
-                    pass
-            events.append({"run_id": f"run-{run_idx}", "step_id": step_name, "kind": "det"})
+                )
+            else:
+                events.append(
+                    {
+                        "session_id": f"session-{run_idx}",
+                        "step_op": step_name,
+                        "args_template": {"stage": step_name},
+                        "effect_row": ("read",),
+                        "latency_ms": 1.5,
+                        "cost_usd": 0.0001,
+                        "ok": True,
+                        "timestamp_utc": "2026-12-28T00:00:00Z",
+                    }
+                )
 
     start = time.perf_counter()
     try:
         motifs = mine_fn(events)
         compiled_count = 0
         if motifs:
-            for motif in motifs[:5]:
-                _ = compile_fn(motif)
+            for idx, motif in enumerate(motifs[:5]):
+                _ = compile_fn(motif, pack_id=f"bench/distilled-{idx}")
                 compiled_count += 1
     except Exception as exc:  # noqa: BLE001
         return {"status": "error", "error": type(exc).__name__}

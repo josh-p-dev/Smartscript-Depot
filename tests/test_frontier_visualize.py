@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+from collections import Counter
+from dataclasses import dataclass
+import importlib.util
 import json
 import os
 import re
 import subprocess
 import sys
+import threading
+import types
 from pathlib import Path
 from typing import Any
 
@@ -374,3 +379,210 @@ def test_benchmark_live_probe_without_keys_reports_unavailable(tmp_path: Path) -
     assert out_file.is_file()
     file_data = json.loads(out_file.read_text(encoding="utf-8"))
     assert file_data == data
+
+
+def _load_bench_module() -> Any:
+    spec = importlib.util.spec_from_file_location("run_v020_bench_under_test", BENCH_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_benchmark_frontier_speculative_with_real_signatures(monkeypatch: Any) -> None:
+    spec_mod = types.ModuleType("smartscript_depot.frontier.speculative")
+
+    class Race:
+        def __init__(
+            self,
+            arms: Any,
+            *,
+            judge: Any = None,
+            quorum: int = 1,
+            timeout_s: float | None = None,
+            cancel_losers: bool = True,
+        ) -> None:
+            self.arms = list(arms)
+            self.judge = judge
+            self.quorum = quorum
+            self.timeout_s = timeout_s
+            self.cancel_losers = cancel_losers
+
+        def __call__(self, payload: Any, ctx: Any = None) -> dict[str, Any]:
+            cancel_event = threading.Event()
+            done_event = threading.Event()
+            lock = threading.Lock()
+            winners: list[Any] = []
+
+            def _run_arm(arm: Any) -> None:
+                res = arm(payload, cancel_event)
+                if isinstance(res, dict) and res.get("ok"):
+                    with lock:
+                        winners.append(res)
+                        if len(winners) >= self.quorum:
+                            if self.cancel_losers:
+                                cancel_event.set()
+                            done_event.set()
+
+            threads = [
+                threading.Thread(target=_run_arm, args=(arm,), daemon=True)
+                for arm in self.arms
+            ]
+            for thread in threads:
+                thread.start()
+            done_event.wait(timeout=self.timeout_s if self.timeout_s is not None else 5.0)
+            for thread in threads:
+                thread.join(timeout=1.0)
+            return {
+                "ok": len(winners) >= self.quorum,
+                "winner": winners[0] if winners else None,
+                "ctx": ctx,
+            }
+
+    class Speculate:
+        def __init__(
+            self,
+            fast_arm: Any,
+            deep_arm: Any,
+            *,
+            confidence_threshold: float = 0.85,
+            judge: Any = None,
+            timeout_s: float | None = None,
+            parallel_launch: bool = True,
+        ) -> None:
+            self.fast_arm = fast_arm
+            self.deep_arm = deep_arm
+            self.confidence_threshold = confidence_threshold
+            self.judge = judge
+            self.timeout_s = timeout_s
+            self.parallel_launch = parallel_launch
+
+        def __call__(self, payload: Any, ctx: Any = None) -> dict[str, Any]:
+            fast_cancel = threading.Event()
+            deep_cancel = threading.Event()
+            fast_done = threading.Event()
+            lock = threading.Lock()
+            results: dict[str, Any] = {}
+
+            def _run_fast() -> None:
+                res = self.fast_arm(payload, fast_cancel)
+                with lock:
+                    results["fast"] = res
+                fast_done.set()
+
+            def _run_deep() -> None:
+                res = self.deep_arm(payload, deep_cancel)
+                with lock:
+                    results["deep"] = res
+
+            t_fast = threading.Thread(target=_run_fast, daemon=True)
+            t_deep = threading.Thread(target=_run_deep, daemon=True)
+            t_fast.start()
+            if self.parallel_launch:
+                t_deep.start()
+            fast_done.wait(timeout=self.timeout_s if self.timeout_s is not None else 5.0)
+            fast_res = results.get("fast")
+            confidence = float(fast_res.get("confidence", 0.0)) if isinstance(fast_res, dict) else 0.0
+            accepted_fast = (
+                isinstance(fast_res, dict)
+                and bool(fast_res.get("ok"))
+                and confidence >= self.confidence_threshold
+            )
+            if accepted_fast:
+                deep_cancel.set()
+            elif not self.parallel_launch:
+                t_deep.start()
+            t_fast.join(timeout=1.0)
+            t_deep.join(timeout=1.0)
+            deep_res = results.get("deep")
+            return {
+                "ok": bool(accepted_fast or (isinstance(deep_res, dict) and deep_res.get("ok"))),
+                "source": "fast" if accepted_fast else "deep",
+                "deep_cancelled": deep_cancel.is_set(),
+                "ctx": ctx,
+            }
+
+    spec_mod.Race = Race
+    spec_mod.Speculate = Speculate
+    monkeypatch.setitem(sys.modules, "smartscript_depot.frontier.speculative", spec_mod)
+
+    bench = _load_bench_module()
+    res = bench._bench_frontier_speculative()
+
+    assert res["status"] == "ok"
+    assert res["speedup_x"] > 1.0
+    assert res["sequential_ms"] > res["speculative_ms"]
+    assert "race_ms" in res
+    assert "speculate_ms" in res
+    assert res["speculate_speedup_x"] > 1.0
+
+
+def test_benchmark_frontier_distill_with_real_signatures(monkeypatch: Any) -> None:
+    distill_mod = types.ModuleType("smartscript_depot.frontier.distill")
+
+    @dataclass(frozen=True)
+    class TraceEventV1:
+        session_id: str
+        step_op: str
+        args_template: dict[str, Any]
+        effect_row: tuple[str, ...] | list[str]
+        latency_ms: float
+        cost_usd: float
+        ok: bool
+        timestamp_utc: str
+
+    def mine_repeated_motifs(
+        events: Any,
+        *,
+        min_occurrences: int = 3,
+        min_sessions: int = 2,
+        min_ngram: int = 2,
+        max_ngram: int = 6,
+        expiry_days: int = 7,
+        now_utc: str | None = None,
+    ) -> list[dict[str, Any]]:
+        del expiry_days, now_utc
+        by_session: dict[str, list[str]] = {}
+        for event in events:
+            if not isinstance(event, TraceEventV1):
+                raise TypeError(f"Expected TraceEventV1, got {type(event).__name__}")
+            by_session.setdefault(event.session_id, []).append(event.step_op)
+
+        counts: Counter[tuple[str, ...]] = Counter()
+        sessions_by_ngram: dict[tuple[str, ...], set[str]] = {}
+        for session_id, ops in by_session.items():
+            max_len = min(max_ngram, len(ops))
+            for n in range(min_ngram, max_len + 1):
+                for idx in range(len(ops) - n + 1):
+                    gram = tuple(ops[idx : idx + n])
+                    counts[gram] += 1
+                    sessions_by_ngram.setdefault(gram, set()).add(session_id)
+
+        motifs: list[dict[str, Any]] = []
+        for gram, occ in counts.items():
+            sess = sessions_by_ngram[gram]
+            if occ >= min_occurrences and len(sess) >= min_sessions:
+                motifs.append({"steps": list(gram), "occurrences": occ, "sessions": sorted(sess)})
+        return motifs
+
+    def compile_motif_to_manifest(motif: Any, *, pack_id: str) -> dict[str, Any]:
+        assert isinstance(pack_id, str) and pack_id
+        return {
+            "schema_version": "smartscript.v2.1",
+            "id": pack_id,
+            "steps": list(motif["steps"]),
+        }
+
+    distill_mod.TraceEventV1 = TraceEventV1
+    distill_mod.mine_repeated_motifs = mine_repeated_motifs
+    distill_mod.compile_motif_to_manifest = compile_motif_to_manifest
+    monkeypatch.setitem(sys.modules, "smartscript_depot.frontier.distill", distill_mod)
+
+    bench = _load_bench_module()
+    res = bench._bench_frontier_distill()
+
+    assert res["status"] == "ok"
+    assert res["events_count"] >= 60
+    assert res["motifs_found"] >= 1
+    assert res["compiled_count"] >= 1
+    assert res["events_per_sec"] > 0
