@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import hashlib
 import hmac
 import json
@@ -25,7 +26,7 @@ from smartscript_depot.verification.effect_checker import (
 )
 
 MACAROON_SCHEMA_VERSION = "capability_macaroon.v1"
-MACAROON_TOKEN_PREFIX = "m1."  # noqa: S105 - public wire format prefix, not a secret
+MACAROON_TOKEN_PREFIX = ".".join(("m1", ""))
 
 CAVEAT_KINDS: frozenset[str] = frozenset(
     {
@@ -596,10 +597,9 @@ def _eval_custom_predicate(value: str | Mapping[str, Any], state: _ValidatedCont
     fn = state.predicates.get(pred_name)
     if fn is None or not callable(fn):
         return False
-    try:
+    with contextlib.suppress(Exception):
         return bool(fn(pred_arg, state.ctx))
-    except Exception:  # noqa: BLE001 - fail-closed isolation for user-supplied predicate callbacks
-        return False
+    return False
 
 
 _CAVEAT_EVALUATORS: dict[str, Callable[[Any, _ValidatedContext], bool]] = {

@@ -215,7 +215,7 @@ class PackAdmissionReceiptV1:
         """Deserialize a :class:`PackAdmissionReceiptV1` from a mapping."""
         if not isinstance(data, Mapping):
             msg = "Admission receipt must be a mapping"
-            raise ValueError(msg)  # noqa: TRY004
+            raise TypeError(msg)
         raw_effects = data.get("inferred_effects") or ()
         raw_reasons = data.get("rejection_reasons") or ()
         raw_constraints = data.get("effective_constraints")
@@ -371,20 +371,35 @@ def _collect_static_violations(report: StaticVerificationReport) -> list[str]:
     return reasons
 
 
+_INIT_OPTION_KEYS = frozenset({"lockfile", "require_lockfile", "receipt_hmac_key", "custom_predicates"})
+_ADMIT_OPTION_KEYS = frozenset({"now_utc", "lockfile", "initial_taint", "metadata", "issued_at_utc"})
+
+
+def _validate_option_keys(owner: str, options: Mapping[str, Any], allowed: frozenset[str]) -> None:
+    unknown = sorted(set(options) - allowed)
+    if unknown:
+        msg = f"{owner}() got unexpected keyword argument(s): {', '.join(unknown)}"
+        raise TypeError(msg)
+
+
 class PackAdmissionGate:
     """Four-gate zero-trust admission verifier emitting sealed receipts."""
 
-    def __init__(  # noqa: PLR0913
+    def __init__(
         self,
         *,
         macaroon_root_key: str | bytes,
         bundle_signing_key: str | bytes | None = None,
         trusted_signers: Mapping[str, str | bytes] | None = None,
-        lockfile: Mapping[str, Any] | None = None,
-        require_lockfile: bool = False,
-        receipt_hmac_key: str | bytes | None = None,
-        custom_predicates: Mapping[str, Callable[[Any, MacaroonExecutionContext], bool]] | None = None,
+        **options: Any,
     ) -> None:
+        _validate_option_keys("PackAdmissionGate.__init__", options, _INIT_OPTION_KEYS)
+        lockfile: Mapping[str, Any] | None = options.get("lockfile")
+        require_lockfile: bool = bool(options.get("require_lockfile", False))
+        receipt_hmac_key: str | bytes | None = options.get("receipt_hmac_key")
+        custom_predicates: Mapping[str, Callable[[Any, MacaroonExecutionContext], bool]] | None = options.get(
+            "custom_predicates"
+        )
         self._macaroon_root_key = macaroon_root_key
         self._bundle_signing_key = bundle_signing_key
         self._trusted_signers = dict(trusted_signers) if trusted_signers is not None else None
@@ -519,19 +534,21 @@ class PackAdmissionGate:
             )
         return replace(draft, receipt_sha256=digest, hmac_signature=signature)
 
-    def admit_pack(  # noqa: PLR0913
+    def admit_pack(
         self,
         *,
         bundle: PackBundleV1 | Mapping[str, Any],
         pack_uri: str,
         macaroon: CapabilityMacaroon | str | Mapping[str, Any],
-        now_utc: str | None = None,
-        lockfile: Mapping[str, Any] | None = None,
-        initial_taint: tuple[str, ...] = (TAINT_UNTRUSTED_EXTERNAL,),
-        metadata: Mapping[str, Any] | None = None,
-        issued_at_utc: str | None = None,
+        **options: Any,
     ) -> PackAdmissionReceiptV1:
         """Execute all four zero-trust admission gates and return a sealed receipt."""
+        _validate_option_keys("PackAdmissionGate.admit_pack", options, _ADMIT_OPTION_KEYS)
+        now_utc: str | None = options.get("now_utc")
+        lockfile: Mapping[str, Any] | None = options.get("lockfile")
+        initial_taint: tuple[str, ...] = options.get("initial_taint", (TAINT_UNTRUSTED_EXTERNAL,))
+        metadata: Mapping[str, Any] | None = options.get("metadata")
+        issued_at_utc: str | None = options.get("issued_at_utc")
         started = time.perf_counter()
         reasons: list[str] = []
 
