@@ -1,0 +1,333 @@
+{
+  "schema_version": "smartscript.v2.1",
+  "id": "frontier/pack-admission",
+  "uri": "depot://frontier/pack-admission",
+  "name": "Zero-Trust Pack Admission Gate",
+  "version": "1.0.0",
+  "description": "Deterministic S0 zero-trust admission pipeline verifying capability macaroon caveats, content-addressed bundle signatures and lockfile pins, compile-time CaMeL/Fides static safety, airlock secret/path hygiene, and sealing a canonical pack_admission_receipt.v1 receipt.",
+  "effect_row": [
+    "read_only"
+  ],
+  "maturity": {
+    "stage": 0,
+    "provenance": "s0_deterministic"
+  },
+  "maturity_meta": {
+    "stage": 0,
+    "provenance": "s0_deterministic",
+    "tier": "frontier",
+    "determinism": "pack_admission_receipt.v1"
+  },
+  "expr": {
+    "op": "pipe",
+    "children": [
+      {
+        "op": "fence",
+        "variant": "airlock",
+        "guard": "airlock"
+      },
+      {
+        "op": "fanout",
+        "children": [
+          {
+            "op": "invoke",
+            "kind": "local",
+            "target": "macaroon_verify",
+            "effect_row": [
+              "read_only"
+            ]
+          },
+          {
+            "op": "invoke",
+            "kind": "local",
+            "target": "bundle_lockfile_verify",
+            "effect_row": [
+              "read_only"
+            ]
+          },
+          {
+            "op": "invoke",
+            "kind": "local",
+            "target": "static_verify",
+            "effect_row": [
+              "read_only"
+            ]
+          },
+          {
+            "op": "invoke",
+            "kind": "local",
+            "target": "airlock_hygiene_scan",
+            "effect_row": [
+              "read_only"
+            ]
+          }
+        ]
+      },
+      {
+        "op": "invoke",
+        "kind": "local",
+        "target": "seal_admission_receipt",
+        "effect_row": [
+          "read_only"
+        ]
+      },
+      {
+        "op": "store",
+        "store_op": "receipt",
+        "target": "pack_admission_receipt.v1",
+        "effect_row": [
+          "read_only"
+        ]
+      }
+    ]
+  },
+  "steps": [
+    {
+      "id": "airlock_fence",
+      "kind": "det",
+      "depends_on": [],
+      "params": {
+        "op": "fence",
+        "variant": "airlock",
+        "guard": "airlock",
+        "effect_row": [
+          "read_only"
+        ]
+      }
+    },
+    {
+      "id": "macaroon_verify",
+      "kind": "det",
+      "depends_on": [
+        "airlock_fence"
+      ],
+      "params": {
+        "op": "invoke",
+        "kind": "local",
+        "target": "macaroon_verify",
+        "effect_row": [
+          "read_only"
+        ]
+      }
+    },
+    {
+      "id": "bundle_lockfile_verify",
+      "kind": "det",
+      "depends_on": [
+        "airlock_fence"
+      ],
+      "params": {
+        "op": "invoke",
+        "kind": "local",
+        "target": "bundle_lockfile_verify",
+        "effect_row": [
+          "read_only"
+        ]
+      }
+    },
+    {
+      "id": "static_verify",
+      "kind": "det",
+      "depends_on": [
+        "airlock_fence"
+      ],
+      "params": {
+        "op": "invoke",
+        "kind": "local",
+        "target": "static_verify",
+        "effect_row": [
+          "read_only"
+        ]
+      }
+    },
+    {
+      "id": "airlock_hygiene_scan",
+      "kind": "det",
+      "depends_on": [
+        "airlock_fence"
+      ],
+      "params": {
+        "op": "invoke",
+        "kind": "local",
+        "target": "airlock_hygiene_scan",
+        "effect_row": [
+          "read_only"
+        ]
+      }
+    },
+    {
+      "id": "seal_admission_receipt",
+      "kind": "det",
+      "depends_on": [
+        "macaroon_verify",
+        "bundle_lockfile_verify",
+        "static_verify",
+        "airlock_hygiene_scan"
+      ],
+      "params": {
+        "op": "invoke",
+        "kind": "local",
+        "target": "seal_admission_receipt",
+        "effect_row": [
+          "read_only"
+        ]
+      }
+    },
+    {
+      "id": "emit_receipt",
+      "kind": "det",
+      "depends_on": [
+        "seal_admission_receipt"
+      ],
+      "params": {
+        "op": "store",
+        "store_op": "receipt",
+        "target": "pack_admission_receipt.v1",
+        "effect_row": [
+          "read_only"
+        ]
+      }
+    }
+  ],
+  "io_schema": {
+    "input": {
+      "type": "object",
+      "required": [
+        "bundle",
+        "pack_uri",
+        "macaroon"
+      ],
+      "properties": {
+        "bundle": {
+          "type": "object",
+          "description": "Content-addressed signed pack_bundle.v1 dictionary containing the candidate pack manifest."
+        },
+        "pack_uri": {
+          "type": "string",
+          "description": "Target pack URI within the bundle to verify and admit."
+        },
+        "macaroon": {
+          "type": [
+            "string",
+            "object"
+          ],
+          "description": "Serialized capability macaroon token (m1.*) or capability_macaroon.v1 mapping."
+        },
+        "lockfile": {
+          "type": "object",
+          "description": "Optional smartscript_lock.v1 lockfile dictionary for supply-chain pin verification."
+        },
+        "now_utc": {
+          "type": "string",
+          "description": "Optional ISO-8601 UTC timestamp for deterministic expiry caveat evaluation."
+        }
+      }
+    },
+    "output": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "verdict",
+        "admitted",
+        "pack_uri",
+        "pack_id",
+        "manifest_sha256",
+        "bundle_sha256",
+        "macaroon_identifier",
+        "signer_id",
+        "macaroon_ok",
+        "bundle_ok",
+        "lockfile_ok",
+        "static_verify_ok",
+        "airlock_ok",
+        "inferred_effects",
+        "effective_constraints",
+        "rejection_reasons",
+        "static_certificate_sha256",
+        "elapsed_ms",
+        "issued_at_utc",
+        "receipt_sha256"
+      ],
+      "properties": {
+        "schema_version": {
+          "type": "string",
+          "const": "pack_admission_receipt.v1"
+        },
+        "verdict": {
+          "type": "string",
+          "enum": [
+            "ADMITTED",
+            "DENIED"
+          ]
+        },
+        "admitted": {
+          "type": "boolean"
+        },
+        "pack_uri": {
+          "type": "string"
+        },
+        "pack_id": {
+          "type": "string"
+        },
+        "manifest_sha256": {
+          "type": "string"
+        },
+        "bundle_sha256": {
+          "type": "string"
+        },
+        "macaroon_identifier": {
+          "type": "string"
+        },
+        "signer_id": {
+          "type": "string"
+        },
+        "macaroon_ok": {
+          "type": "boolean"
+        },
+        "bundle_ok": {
+          "type": "boolean"
+        },
+        "lockfile_ok": {
+          "type": "boolean"
+        },
+        "static_verify_ok": {
+          "type": "boolean"
+        },
+        "airlock_ok": {
+          "type": "boolean"
+        },
+        "inferred_effects": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "effective_constraints": {
+          "type": "object"
+        },
+        "rejection_reasons": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "static_certificate_sha256": {
+          "type": "string"
+        },
+        "elapsed_ms": {
+          "type": "number"
+        },
+        "issued_at_utc": {
+          "type": "string"
+        },
+        "receipt_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "hmac_signature": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}
