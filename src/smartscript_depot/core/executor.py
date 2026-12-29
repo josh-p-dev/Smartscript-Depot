@@ -29,7 +29,7 @@ def _try_create_default_router() -> Any:
         return None
     try:
         return CapabilityRouter()
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
 
 
@@ -188,7 +188,7 @@ class DagExecutor:
                 options = raw_options if isinstance(raw_options, dict) else None
                 out = active_router.invoke_s1(primitive, prompt, options=options)
                 return out, True, None
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001
             return None, False, str(err)
         return None, False, "Router does not implement gate_s1 or invoke_s1"
 
@@ -249,7 +249,7 @@ class DagExecutor:
                     messages = [{"role": "user", "content": prompt}]
                 need = str(step.params.get("need") or "reasoning")
                 return active_router.invoke_s2(messages, need=need), None
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001
             return None, str(err)
         return None, "Router does not implement reason_s2 or invoke_s2"
 

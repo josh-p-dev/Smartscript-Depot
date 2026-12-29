@@ -569,7 +569,7 @@ class CapabilityRouter:
         options = params.get("options")
         try:
             raw = self.invoke_s1(primitive, prompt, options=options)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return {
                 "ok": False,
                 "verdict": "INTELLIGENCE_UNAVAILABLE",
@@ -640,7 +640,7 @@ class CapabilityRouter:
         need = params.get("need") or params.get("ability") or "s2_fast"
         try:
             raw = self.invoke_s2(messages, need=need)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return {
                 "ok": False,
                 "verdict": "INTELLIGENCE_UNAVAILABLE",
@@ -715,7 +715,7 @@ class CapabilityRouter:
                 resp = LocalOpenAICompatClient(base_url=url).chat(
                     model, messages, **call_extra
                 )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return {
                 "ok": False,
                 "status": "intelligence_unavailable",
@@ -747,7 +747,7 @@ class CapabilityRouter:
         need = context.get("need") or "s2_fast"
         try:
             raw = self.invoke_s2(messages, need=need)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return {
                 "ok": False,
                 "verdict": "INTELLIGENCE_UNAVAILABLE",
