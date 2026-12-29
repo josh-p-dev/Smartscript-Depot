@@ -12,8 +12,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from smartscript_depot.core.verdicts import ALIGNMENT_VERDICTS as ALIGNMENT_VERDICTS
-from smartscript_depot.core.verdicts import canonical_json_bytes, sign_hmac, verify_hmac
+from smartscript_depot.core.verdicts import (
+    ALIGNMENT_VERDICTS,  # noqa: F401
+    canonical_json_bytes,
+    sign_hmac,
+    verify_hmac,
+)
 
 DEFAULT_PIN_FILENAME = "active_constitution.pin.json"
 STACK_ENV_VAR = "SMARTSCRIPT_CONSTITUTION_STACK"
@@ -66,7 +70,7 @@ class ReceiptVerificationError(ConstitutionError):
     CODE = "RECEIPT_VERIFICATION_FAILED"
 def _raise(exc_cls: type[ConstitutionError], msg: str) -> None:
     raise exc_cls(msg)
-def compute_cache_key(  # noqa: PLR0913
+def compute_cache_key(
     artifact_sha: str, context_bundle_sha: str, constitution_dag_sha: str,
     prompt_sha: str, model_id: str, schema_ver: str,
 ) -> str:
@@ -200,7 +204,7 @@ def scan_artifact_findings(content: str, *, file_label: str = "<inline>") -> lis
         ln = (content.count("\n", 0, m.start()) + 1) if m else 1
         _add(f"prompt_injection:{hit}", ln, lines[ln - 1] if ln <= len(lines) else "")
     return findings
-def evaluate_candidate_amendment(  # noqa: PLR0913
+def evaluate_candidate_amendment(
     auditor_sha: str, candidate_sha: str, baseline_killed: Sequence[str], candidate_killed: Sequence[str],
     *, kernel: ConstitutionKernel | None = None, secret_key: str | None = None,
 ) -> dict[str, Any]:

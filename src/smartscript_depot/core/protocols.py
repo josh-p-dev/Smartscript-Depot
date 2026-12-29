@@ -30,7 +30,7 @@ class RouterProtocol(Protocol):
         **extra: Any,
     ) -> dict[str, Any]: ...
 
-    def invoke_http(  # noqa: PLR0913
+    def invoke_http(
         self,
         *,
         url: str | None = None,

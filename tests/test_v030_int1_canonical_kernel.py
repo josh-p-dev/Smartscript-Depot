@@ -74,7 +74,6 @@ from smartscript_depot.frontier.speculative import (
 )
 from smartscript_depot.optimizer.egraph import EGraph
 
-
 # ---------------------------------------------------------------------------
 # Helpers / Stubs
 # ---------------------------------------------------------------------------
@@ -154,7 +153,9 @@ class TestS1RouterProtocolAndExecutor:
         monkeypatch.setenv("OPENROUTER_API_KEY", "test-" + "openrouter-" + "key")
         monkeypatch.setenv("JEV_API_KEY", "test-" + "jev-" + "key")
         router = CapabilityRouter(
-            jev_client=_StubJevClient({"status": "ok", "ok": True, "verdict": "ALIGNED", "decision": "yes", "score": 0.2}),
+            jev_client=_StubJevClient(
+                {"status": "ok", "ok": True, "verdict": "ALIGNED", "decision": "yes", "score": 0.2}
+            ),
             openrouter_client=_StubOpenRouterClient({"status": "ok", "ok": True, "content": "s2 ok"}),
             local_openai_client=_StubOpenRouterClient({"status": "ok", "ok": True, "content": "s2 ok"}),
         )
