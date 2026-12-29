@@ -17,7 +17,7 @@ _SRC_DIR = _REPO_ROOT / "src"
 if _SRC_DIR.is_dir() and str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
-from smartscript_depot.studio.server import StudioServer  # noqa: E402
+from smartscript_depot.studio.server import StudioServer
 
 
 def _percentile(sorted_values: list[float], pct: float) -> float:

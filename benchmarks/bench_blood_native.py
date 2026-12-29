@@ -30,9 +30,9 @@ _SRC_DIR = _REPO_ROOT / "src"
 if _SRC_DIR.is_dir() and str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
-from smartscript_depot.native.capability import probe_native_capabilities  # noqa: E402
-from smartscript_depot.native.compiler import eval_s0_python  # noqa: E402
-from smartscript_depot.native.persistent_worker import PersistentS0Worker  # noqa: E402
+from smartscript_depot.native.capability import probe_native_capabilities
+from smartscript_depot.native.compiler import eval_s0_python
+from smartscript_depot.native.persistent_worker import PersistentS0Worker
 
 SCHEMA_VERSION = "ssdepot_blood_native_bench.v1"
 

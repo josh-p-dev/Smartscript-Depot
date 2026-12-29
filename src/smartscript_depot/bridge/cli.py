@@ -9,6 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from smartscript_depot import __version__
 from smartscript_depot.bridge.jsonrpc import JsonRpcServer, _local_doctor, _serialize_manifest
 from smartscript_depot.core.executor import DagExecutor
 from smartscript_depot.core.registry import PackRegistry
@@ -128,6 +129,7 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="smartscript-depot",
         description="Composable 3-gear SmartScript runtime, DAG composer, and agentic engine.",
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     run_p = sub.add_parser("run", help="Execute a SmartScript pack URI or file path.")

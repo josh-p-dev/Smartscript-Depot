@@ -26,13 +26,13 @@ _SRC_DIR = _REPO_ROOT / "src"
 if _SRC_DIR.is_dir() and str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
-from smartscript_depot.constitution.kernel import (  # noqa: E402
+from smartscript_depot.constitution.kernel import (
     AirlockViolationError,
     check_airlock,
     detect_prompt_injection,
 )
-from smartscript_depot.core.algebra import AlgebraicResult, Comb, ExecContext, Fence  # noqa: E402
-from smartscript_depot.meta.do_router import DoRouter  # noqa: E402
+from smartscript_depot.core.algebra import AlgebraicResult, Comb, ExecContext, Fence
+from smartscript_depot.meta.do_router import DoRouter
 
 SCHEMA_VERSION = "ssdepot_bench_receipt.v1"
 S0_TARGET_P95_MS = 5.0

@@ -28,14 +28,14 @@ _SRC_DIR = _REPO_ROOT / "src"
 if _SRC_DIR.is_dir() and str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
-from smartscript_depot.federation.admission import PackAdmissionGate  # noqa: E402
-from smartscript_depot.federation.bundles import (  # noqa: E402
+from smartscript_depot.federation.admission import PackAdmissionGate
+from smartscript_depot.federation.bundles import (
     LockfileManager,
     build_pack_bundle,
     sign_bundle,
     verify_bundle,
 )
-from smartscript_depot.federation.macaroons import (  # noqa: E402
+from smartscript_depot.federation.macaroons import (
     CapabilityMacaroon,
     MacaroonExecutionContext,
     mint_macaroon,

@@ -32,10 +32,10 @@ if _SRC_DIR.is_dir():
     if _src_str not in sys.path:
         sys.path.insert(0, _src_str)
 
-from smartscript_depot.core.algebra import ExecContext, compile_expr  # noqa: E402
-from smartscript_depot.optimizer.cost_model import CostModel, CostProfile  # noqa: E402
-from smartscript_depot.optimizer.egraph import EGraph  # noqa: E402
-from smartscript_depot.optimizer.rewrites import default_rewrite_rules  # noqa: E402
+from smartscript_depot.core.algebra import ExecContext, compile_expr
+from smartscript_depot.optimizer.cost_model import CostModel, CostProfile
+from smartscript_depot.optimizer.egraph import EGraph
+from smartscript_depot.optimizer.rewrites import default_rewrite_rules
 
 # ---------------------------------------------------------------------------
 # Benchmark Workloads (smartscript.v2.1 expression dicts)
