@@ -2,7 +2,7 @@
 
 Supports dual stdio transport framing (newline-delimited JSON-RPC 2.0 and
 LSP/MCP ``Content-Length`` headers), fail-closed secret/path airlock scrubbing,
-8 universal SmartScript tools, and ``depot://`` pack resources.
+13 universal SmartScript tools, and ``depot://`` pack resources.
 
 Zero third-party MCP SDK or external runtime dependencies.
 """
@@ -14,7 +14,6 @@ import binascii
 import contextlib
 import io
 import json
-import re
 import sys
 import tempfile
 from dataclasses import asdict, is_dataclass
@@ -29,8 +28,8 @@ from smartscript_depot.config.secrets import (
     validate_no_secret_leaks,
 )
 from smartscript_depot.constitution.kernel import (
+    AirlockScrubber,
     AirlockViolationError,
-    check_airlock,
 )
 from smartscript_depot.context.contracts import (
     ContextBudget,
@@ -71,17 +70,19 @@ INVALID_PARAMS = -32602
 INTERNAL_ERROR = -32603
 
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
-SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = ("2024-11-05", "2025-03-26")
+SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = (
+    "2024-11-05",
+    "2025-03-26",
+    "2025-11-25",
+    "2026-07-28",
+)
 
 AIRLOCK_BLOCK_MESSAGE = (
     "AIRLOCK_VIOLATION: output blocked by fail-closed secret airlock"
 )
 
-_WIN_USER_PREFIX_RE = re.compile(
-    r"[A-Za-z]:\\{1,2}Users\\{1,2}[^\\/'\"\s,;)}]+",
-    re.IGNORECASE,
-)
-_POSIX_USER_PREFIX_RE = re.compile(r"/(?:home|Users)/[^/\\'\")\s,;]+")
+_AIRLOCK_SCRUBBER = AirlockScrubber()
+_DEFAULT_CONTEXT_FIELDS: tuple[str, ...] = ("title", "summary", "tags")
 
 _PACKS_DIR = Path(__file__).resolve().parent.parent / "packs"
 
@@ -123,6 +124,13 @@ def _json_safe(value: Any) -> Any:
     return value
 
 
+def _has_non_path_airlock_violation(value: Any) -> bool:
+    return any(
+        not marker.startswith("path:")
+        for marker in _AIRLOCK_SCRUBBER.find_violations(value)
+    )
+
+
 def _sanitize_paths(text: str) -> str:
     """Replace local home and temp directory prefixes with neutral markers."""
     sanitized = text
@@ -148,9 +156,7 @@ def _sanitize_paths(text: str) -> str:
         if raw_prefix:
             sanitized = sanitized.replace(raw_prefix, replacement)
 
-    sanitized = _WIN_USER_PREFIX_RE.sub("~", sanitized)
-    sanitized = _POSIX_USER_PREFIX_RE.sub("~", sanitized)
-    return sanitized
+    return _AIRLOCK_SCRUBBER.scrub_text(sanitized)
 
 
 def _sanitize_value(value: Any) -> Any:
@@ -166,15 +172,19 @@ def _sanitize_value(value: Any) -> Any:
 def _guard_output(payload: Any) -> str:
     """Validate payload against secret-leak and airlock guards, returning JSON text.
 
-    Sanitizes benign home/temp path prefixes before running ``check_airlock``.
-    Raises ``AirlockViolationError`` (with a sanitized message) on any violation.
+    Blocks secrets fail-closed before neutralizing benign home/temp paths via
+    ``AirlockScrubber`` and asserting cleanliness with ``AirlockScrubber.assert_clean``.
     """
     safe_payload = _json_safe(payload)
+    block_msg = "output blocked by fail-closed secret airlock"
 
     try:
         validate_no_secret_leaks(safe_payload)
     except ConfigSecretLeakError as exc:
-        raise AirlockViolationError("output blocked by fail-closed secret airlock") from exc
+        raise AirlockViolationError(block_msg) from exc
+
+    if _has_non_path_airlock_violation(safe_payload):
+        raise AirlockViolationError(block_msg)
 
     sanitized_payload = _sanitize_value(safe_payload)
     serialized = json.dumps(sanitized_payload, ensure_ascii=False, sort_keys=True)
@@ -182,12 +192,12 @@ def _guard_output(payload: Any) -> str:
     try:
         validate_no_secret_leaks(serialized)
     except ConfigSecretLeakError as exc:
-        raise AirlockViolationError("output blocked by fail-closed secret airlock") from exc
+        raise AirlockViolationError(block_msg) from exc
 
     try:
-        check_airlock(serialized)
+        _AIRLOCK_SCRUBBER.assert_clean(serialized)
     except AirlockViolationError as exc:
-        raise AirlockViolationError("output blocked by fail-closed secret airlock") from exc
+        raise AirlockViolationError(block_msg) from exc
 
     return serialized
 
@@ -197,10 +207,16 @@ def _safe_error_text(exc: Exception) -> str:
     if isinstance(exc, (AirlockViolationError, ConfigSecretLeakError)):
         return AIRLOCK_BLOCK_MESSAGE
     raw = f"{type(exc).__name__}: {exc}"
+    try:
+        validate_no_secret_leaks(raw)
+    except ConfigSecretLeakError:
+        return AIRLOCK_BLOCK_MESSAGE
+    if _has_non_path_airlock_violation(raw):
+        return AIRLOCK_BLOCK_MESSAGE
     sanitized = _sanitize_paths(raw)
     try:
         validate_no_secret_leaks(sanitized)
-        check_airlock(sanitized)
+        _AIRLOCK_SCRUBBER.assert_clean(sanitized)
     except (AirlockViolationError, ConfigSecretLeakError):
         return AIRLOCK_BLOCK_MESSAGE
     return sanitized
@@ -256,8 +272,11 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                     "type": "string",
                     "description": "SmartScript pack URI (e.g. depot://bases/3gear-core).",
                 },
+                "target": {
+                    "type": "string",
+                    "description": "Alias for uri.",
+                },
             },
-            "required": ["uri"],
         },
     },
     {
@@ -281,10 +300,14 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                     "type": "string",
                     "description": "Decision or question guiding bounded context descent.",
                 },
+                "query": {
+                    "type": "string",
+                    "description": "Alias for decision.",
+                },
                 "fields": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Requested signal field names.",
+                    "description": "Requested signal field names (defaults to ['title', 'summary', 'tags']).",
                 },
                 "mode": {
                     "type": "string",
@@ -340,7 +363,6 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                     "default": 2000,
                 },
             },
-            "required": ["decision", "fields"],
         },
     },
     {
@@ -356,6 +378,10 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                 "image_base64": {
                     "type": "string",
                     "description": "Base64-encoded PNG or JPEG image bytes (280..1568 px per side).",
+                },
+                "image_path": {
+                    "type": "string",
+                    "description": "Alias for image_base64: path to a local PNG or JPEG image file.",
                 },
                 "questions": {
                     "type": "array",
@@ -374,6 +400,9 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                         "required": ["id", "primitive", "instruction"],
                     },
                 },
+                "question": {
+                    "description": "Alias for a single question (string instruction or question object).",
+                },
                 "mime_type": {
                     "type": "string",
                     "enum": ["image/png", "image/jpeg"],
@@ -383,7 +412,6 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                 "model": {"type": "string", "default": "jev-1.16.0"},
                 "api_key_env": {"type": "string", "default": "JEV_API_KEY"},
             },
-            "required": ["image_base64", "questions"],
         },
     },
     {
@@ -400,9 +428,17 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                     "type": "string",
                     "description": "Video URL or local media reference.",
                 },
+                "video_path": {
+                    "type": "string",
+                    "description": "Alias for media_ref.",
+                },
                 "prompt": {
                     "type": "string",
                     "description": "Evaluation prompt for the video judge.",
+                },
+                "question": {
+                    "type": "string",
+                    "description": "Alias for prompt.",
                 },
                 "backend_kind": {
                     "type": "string",
@@ -432,7 +468,6 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                 },
                 "offline": {"type": "boolean", "default": False},
             },
-            "required": ["media_ref", "prompt"],
         },
     },
     {
@@ -454,6 +489,10 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                     "type": "integer",
                     "default": 3,
                 },
+                "min_support": {
+                    "type": "integer",
+                    "description": "Alias for min_occurrences.",
+                },
                 "min_sessions": {
                     "type": "integer",
                     "default": 2,
@@ -465,6 +504,10 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                 "max_ngram": {
                     "type": "integer",
                     "default": 6,
+                },
+                "expiry_days": {
+                    "type": "integer",
+                    "description": "Optional expiry horizon in days recorded on the response.",
                 },
                 "pack_id": {
                     "type": "string",
@@ -482,7 +525,7 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "name": "depot_visualize",
         "description": (
             "Render a SmartScript pack URI or inline manifest dict as an ASCII tree, "
-            "Mermaid flowchart, or self-contained HTML dashboard."
+            "Mermaid flowchart, HTML dashboard, or formatted JSON."
         ),
         "inputSchema": {
             "type": "object",
@@ -491,13 +534,17 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                     "type": "string",
                     "description": "SmartScript pack URI (depot://...).",
                 },
+                "target": {
+                    "type": "string",
+                    "description": "Alias for uri.",
+                },
                 "manifest": {
                     "type": "object",
                     "description": "Inline SmartScript manifest dictionary.",
                 },
                 "format": {
                     "type": "string",
-                    "enum": ["ascii", "mermaid", "html"],
+                    "enum": ["ascii", "mermaid", "html", "json"],
                     "default": "ascii",
                 },
                 "receipts": {
@@ -522,7 +569,217 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                     "default": False,
                     "description": "Probe configured HTTP endpoints for reachability.",
                 },
+                "verbose": {
+                    "type": "boolean",
+                    "description": "Alias for live.",
+                },
             },
+        },
+    },
+    {
+        "name": "depot_verify",
+        "description": (
+            "Run static effect-row, taint, and bounds verification over a SmartScript "
+            "pack URI or inline manifest and return a signed StaticVerificationReport."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "uri": {
+                    "type": "string",
+                    "description": "SmartScript pack URI (depot://...).",
+                },
+                "target": {
+                    "type": "string",
+                    "description": "Alias for uri.",
+                },
+                "manifest": {
+                    "type": "object",
+                    "description": "Inline SmartScript manifest dictionary.",
+                },
+                "allowed_effects": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional allowlist of permitted effect tags.",
+                },
+                "max_cost_usd": {
+                    "type": "number",
+                    "description": "Optional maximum allowed cost bound in USD.",
+                },
+                "max_depth": {
+                    "type": "integer",
+                    "default": 32,
+                    "description": "Maximum expression nesting depth.",
+                },
+            },
+        },
+    },
+    {
+        "name": "depot_optimize",
+        "description": (
+            "Optimize a SmartScript expression or manifest via E-Graph equality "
+            "saturation with semantic equivalence verification and fail-closed rollback."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "uri": {
+                    "type": "string",
+                    "description": "SmartScript pack URI (depot://...).",
+                },
+                "target": {
+                    "type": "string",
+                    "description": "Alias for uri.",
+                },
+                "manifest": {
+                    "type": "object",
+                    "description": "Inline SmartScript manifest dictionary.",
+                },
+                "expr": {
+                    "type": "object",
+                    "description": "Inline SmartScript expression dictionary.",
+                },
+                "profile": {
+                    "type": "string",
+                    "default": "balanced",
+                    "description": "Cost optimization profile (e.g. balanced, latency, cost).",
+                },
+                "test_inputs": {
+                    "type": "array",
+                    "description": "Optional test inputs for differential equivalence checking.",
+                },
+            },
+        },
+    },
+    {
+        "name": "depot_replay",
+        "description": (
+            "Fork and counterfactually replay a recorded Merkle ledger run from a "
+            "chosen step index, reusing verified prefix nodes."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "run_id": {
+                    "type": "string",
+                    "description": "Recorded run identifier in the Merkle ledger.",
+                },
+                "ledger_path": {
+                    "type": "string",
+                    "description": "Path to the SQLite Merkle ledger file.",
+                },
+                "ledger": {
+                    "type": "string",
+                    "description": "Alias for ledger_path.",
+                },
+                "fork_step_index": {
+                    "type": "integer",
+                    "default": 0,
+                    "description": "Zero-based step index at which to fork the run.",
+                },
+                "fork_step": {
+                    "type": "integer",
+                    "description": "Alias for fork_step_index.",
+                },
+                "override_input": {
+                    "description": "Optional counterfactual input injected at fork_step_index.",
+                },
+                "override": {
+                    "description": "Alias for override_input.",
+                },
+            },
+            "required": ["run_id"],
+        },
+    },
+    {
+        "name": "depot_graph_cone",
+        "description": (
+            "Retrieve a bounded, scope-filtered Personalized PageRank knowledge cone "
+            "from an Obsidian Markdown vault."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "vault_dir": {
+                    "type": "string",
+                    "description": "Path to the Obsidian Markdown vault directory.",
+                },
+                "root": {
+                    "type": "string",
+                    "description": "Alias for vault_dir.",
+                },
+                "query": {
+                    "type": "string",
+                    "default": "",
+                    "description": "Query string guiding lexical scoring and seed selection.",
+                },
+                "seed_notes": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional explicit seed note identifiers.",
+                },
+                "allowed_scopes": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional scope allowlist for pre-exposure filtering.",
+                },
+                "max_hops": {
+                    "type": "integer",
+                    "default": 3,
+                    "description": "Maximum graph traversal hops from seed notes.",
+                },
+                "budget_chars": {
+                    "type": "integer",
+                    "default": 8000,
+                    "description": "Maximum total excerpt character budget.",
+                },
+            },
+        },
+    },
+    {
+        "name": "depot_blame",
+        "description": (
+            "Diagnose a recorded Merkle ledger run with causal interventions, "
+            "Shapley blame attribution, and delta debugging."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "run_id": {
+                    "type": "string",
+                    "description": "Recorded run identifier in the Merkle ledger.",
+                },
+                "ledger_path": {
+                    "type": "string",
+                    "description": "Path to the SQLite Merkle ledger file.",
+                },
+                "ledger": {
+                    "type": "string",
+                    "description": "Alias for ledger_path.",
+                },
+                "method": {
+                    "type": "string",
+                    "enum": ["auto", "exact", "mc"],
+                    "default": "auto",
+                    "description": "Shapley attribution method.",
+                },
+                "minimize": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Whether to include delta-debugging minimization.",
+                },
+                "exact_threshold": {
+                    "type": "integer",
+                    "default": 10,
+                    "description": "Node-count threshold for exact Shapley enumeration.",
+                },
+                "n_samples": {
+                    "type": "integer",
+                    "default": 512,
+                    "description": "Monte Carlo sample count when exact enumeration is exceeded.",
+                },
+            },
+            "required": ["run_id"],
         },
     },
 )
@@ -531,18 +788,124 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
 def _require_str_arg(args: dict[str, Any], key: str) -> str:
     value = args.get(key)
     if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"Tool argument '{key}' must be a non-empty string")
+        msg = f"Tool argument '{key}' must be a non-empty string"
+        raise ValueError(msg)
     return value
+
+
+def _require_first_str_arg(args: dict[str, Any], keys: tuple[str, ...]) -> str:
+    for key in keys:
+        value = args.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    joined = "' or '".join(keys)
+    msg = f"Tool argument '{joined}' must be a non-empty string"
+    raise ValueError(msg)
 
 
 def _require_str_list(value: Any, name: str, *, default: list[str] | None = None) -> list[str]:
     if value is None:
         if default is not None:
             return list(default)
-        raise ValueError(f"Tool argument '{name}' must be a list of strings")
+        msg = f"Tool argument '{name}' must be a list of strings"
+        raise ValueError(msg)
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
-        raise ValueError(f"Tool argument '{name}' must be a list of strings")
+        msg = f"Tool argument '{name}' must be a list of strings"
+        raise ValueError(msg)
     return [item for item in value if item.strip()]
+
+
+def _normalize_still_questions(args: dict[str, Any]) -> list[StillQuestion]:
+    raw_questions = args.get("questions")
+    if raw_questions is None and "question" in args:
+        single = args["question"]
+        if isinstance(single, str) and single.strip():
+            raw_questions = [
+                {"id": "q1", "primitive": "noul", "instruction": single.strip()}
+            ]
+        elif isinstance(single, dict):
+            raw_questions = [single]
+        else:
+            msg = "Tool argument 'question' must be a string or object"
+            raise TypeError(msg)
+
+    if not isinstance(raw_questions, list) or not raw_questions:
+        msg = "Tool argument 'questions' must be a non-empty list"
+        raise ValueError(msg)
+
+    questions: list[StillQuestion] = []
+    for idx, q in enumerate(raw_questions, start=1):
+        if isinstance(q, str) and q.strip():
+            questions.append(
+                StillQuestion(id=f"q{idx}", primitive="noul", instruction=q.strip())
+            )
+            continue
+        if not isinstance(q, dict):
+            msg = "Each question must be an object"
+            raise TypeError(msg)
+        questions.append(
+            StillQuestion(
+                id=str(q.get("id", f"q{idx}")),
+                primitive=str(q.get("primitive", "noul")),  # type: ignore[arg-type]
+                instruction=str(q["instruction"]),
+                options=q.get("options"),
+                rubric=q.get("rubric"),
+            )
+        )
+    return questions
+
+
+def _make_replay_step_fn(recorded_input: Any, recorded_output: Any) -> Any:
+    def _step_fn(step_input: Any) -> Any:
+        if step_input == recorded_input:
+            return recorded_output
+        return step_input
+
+    return _step_fn
+
+
+def _is_recorded_node_failed(node: Any, recorded_output: Any) -> bool:
+    failure_verdicts = {"VIOLATION", "ERROR", "TIMEOUT", "REJECTED", "FAILED"}
+    if isinstance(recorded_output, dict):
+        if recorded_output.get("ok") is False or recorded_output.get("failed") is True:
+            return True
+        if str(recorded_output.get("verdict", "")).upper() in failure_verdicts:
+            return True
+        if recorded_output.get("error"):
+            return True
+    meta = getattr(node, "metadata", None)
+    if isinstance(meta, dict):
+        if meta.get("ok") is False or meta.get("failed") is True:
+            return True
+        if str(meta.get("verdict", "")).upper() in failure_verdicts:
+            return True
+    return False
+
+
+def _make_causal_step_fn(
+    node_id: str,
+    *,
+    recorded_failed: bool,
+    recorded_output: Any,
+    cost_usd: float,
+    latency_ms: float,
+) -> Any:
+    from smartscript_depot.causal import StepOutcome
+
+    def _fn(parent_outputs: dict[str, Any], _context: dict[str, Any]) -> Any:
+        parent_failed = any(not out.ok for out in parent_outputs.values())
+        failed = recorded_failed or parent_failed
+        return StepOutcome(
+            node_id=node_id,
+            ok=not failed,
+            value=recorded_output,
+            cost_usd=cost_usd,
+            latency_ms=latency_ms,
+            verdict="ERROR" if failed else "ALIGNED",
+            error="recorded failure" if recorded_failed else ("upstream failure" if parent_failed else None),
+        )
+
+    return _fn
 
 
 class McpServer:
@@ -561,7 +924,39 @@ class McpServer:
             "depot_distill": self._tool_depot_distill,
             "depot_visualize": self._tool_depot_visualize,
             "depot_doctor": self._tool_depot_doctor,
+            "depot_verify": self._tool_depot_verify,
+            "depot_optimize": self._tool_depot_optimize,
+            "depot_replay": self._tool_depot_replay,
+            "depot_graph_cone": self._tool_depot_graph_cone,
+            "depot_blame": self._tool_depot_blame,
         }
+
+    def _dispatch_to_response(
+        self,
+        req_id: Any,
+        method: str,
+        params: dict[str, Any],
+        *,
+        is_notification: bool,
+    ) -> dict[str, Any] | None:
+        response: dict[str, Any] | None = None
+        try:
+            result = self._dispatch(method, params)
+            if not is_notification:
+                response = _result_response(req_id, result)
+        except AirlockViolationError:
+            if not is_notification:
+                response = _error_response(req_id, INTERNAL_ERROR, AIRLOCK_BLOCK_MESSAGE)
+        except KeyError as exc:
+            if not is_notification:
+                response = _error_response(req_id, METHOD_NOT_FOUND, _safe_error_text(exc))
+        except (ValueError, TypeError, PackNotFoundError, FileNotFoundError) as exc:
+            if not is_notification:
+                response = _error_response(req_id, INVALID_PARAMS, _safe_error_text(exc))
+        except Exception as exc:  # noqa: BLE001
+            if not is_notification:
+                response = _error_response(req_id, INTERNAL_ERROR, _safe_error_text(exc))
+        return response
 
     def handle_request(self, request: Any) -> dict[str, Any] | None:
         """Handle a single decoded JSON-RPC 2.0 message.
@@ -574,57 +969,25 @@ class McpServer:
             return _error_response(req_id, INVALID_REQUEST, "Invalid JSON-RPC 2.0 request")
 
         method = request.get("method")
-        if not isinstance(method, str) or not method:
-            if "id" not in request:
-                return None
-            return _error_response(request.get("id"), INVALID_REQUEST, "Missing method")
-
         is_notification = ("id" not in request) or (method == "notifications/initialized")
         req_id = request.get("id")
 
-        params = request.get("params")
-        if params is None:
-            params = {}
+        if not isinstance(method, str) or not method:
+            return None if is_notification else _error_response(req_id, INVALID_REQUEST, "Missing method")
+
+        params = {} if request.get("params") is None else request.get("params")
         if not isinstance(params, dict):
-            return (
-                None
-                if is_notification
-                else _error_response(req_id, INVALID_PARAMS, "params must be a JSON object")
-            )
+            return None if is_notification else _error_response(req_id, INVALID_PARAMS, "params must be a JSON object")
 
         if method == "notifications/initialized":
             return None
 
-        try:
-            result = self._dispatch(method, params)
-        except AirlockViolationError:
-            return (
-                None
-                if is_notification
-                else _error_response(req_id, INTERNAL_ERROR, AIRLOCK_BLOCK_MESSAGE)
-            )
-        except KeyError as exc:
-            return (
-                None
-                if is_notification
-                else _error_response(req_id, METHOD_NOT_FOUND, _safe_error_text(exc))
-            )
-        except (ValueError, TypeError, PackNotFoundError, FileNotFoundError) as exc:
-            return (
-                None
-                if is_notification
-                else _error_response(req_id, INVALID_PARAMS, _safe_error_text(exc))
-            )
-        except Exception as exc:  # noqa: BLE001
-            return (
-                None
-                if is_notification
-                else _error_response(req_id, INTERNAL_ERROR, _safe_error_text(exc))
-            )
-
-        if is_notification:
-            return None
-        return _result_response(req_id, result)
+        return self._dispatch_to_response(
+            req_id,
+            method,
+            params,
+            is_notification=is_notification,
+        )
 
     def _dispatch(self, method: str, params: dict[str, Any]) -> Any:
         if method == "initialize":
@@ -661,17 +1024,20 @@ class McpServer:
         if method == "resources/read":
             return self._handle_resources_read(params)
 
-        raise KeyError(f"Method not found: {method}")
+        msg = f"Method not found: {method}"
+        raise KeyError(msg)
 
     def _handle_tools_call(self, params: dict[str, Any]) -> dict[str, Any]:
         name = params.get("name")
         if not isinstance(name, str) or not name:
-            raise ValueError("tools/call requires non-empty string param 'name'")
+            msg = "tools/call requires non-empty string param 'name'"
+            raise ValueError(msg)
         arguments = params.get("arguments")
         if arguments is None:
             arguments = {}
         if not isinstance(arguments, dict):
-            raise TypeError("tools/call param 'arguments' must be a JSON object")
+            msg = "tools/call param 'arguments' must be a JSON object"
+            raise TypeError(msg)
 
         handler = self._tool_handlers.get(name)
         if handler is None:
@@ -705,13 +1071,15 @@ class McpServer:
     def _handle_resources_read(self, params: dict[str, Any]) -> dict[str, Any]:
         uri = params.get("uri")
         if not isinstance(uri, str) or not uri.strip():
-            raise ValueError("resources/read requires non-empty string param 'uri'")
+            msg = "resources/read requires non-empty string param 'uri'"
+            raise ValueError(msg)
         path = self.registry.resolve_uri(uri)
         raw_text = path.read_text(encoding="utf-8")
         try:
             parsed = json.loads(raw_text)
         except json.JSONDecodeError as exc:
-            raise ValueError(f"Invalid JSON in pack resource '{uri}': {exc}") from exc
+            msg = f"Invalid JSON in pack resource '{uri}': {exc}"
+            raise ValueError(msg) from exc
 
         guarded_text = _guard_output(parsed)
         return {
@@ -730,24 +1098,51 @@ class McpServer:
         intent = _require_str_arg(args, "intent")
         context = args.get("context")
         if context is not None and not isinstance(context, dict):
-            raise ValueError("Tool argument 'context' must be an object")
+            msg = "Tool argument 'context' must be an object"
+            raise ValueError(msg)
         read_only_leaf = bool(args.get("read_only_leaf", False))
         return depot_do_fn(intent, context=context, read_only_leaf=read_only_leaf)
 
+    def _resolve_manifest_arg(
+        self,
+        args: dict[str, Any],
+        *,
+        tool_name: str,
+    ) -> dict[str, Any]:
+        uri = args.get("uri") or args.get("target")
+        manifest = args.get("manifest")
+        if isinstance(uri, str) and uri.strip():
+            path = self.registry.resolve_uri(uri.strip())
+            parsed = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(parsed, dict):
+                msg = f"Pack '{uri.strip()}' did not resolve to a JSON object"
+                raise TypeError(msg)
+            return parsed
+        if isinstance(manifest, dict):
+            return manifest
+        msg = f"{tool_name} requires 'uri', 'target', or 'manifest'"
+        raise ValueError(msg)
+
     def _tool_depot_explain(self, args: dict[str, Any]) -> dict[str, Any]:
-        uri = _require_str_arg(args, "uri")
+        uri = _require_first_str_arg(args, ("uri", "target"))
         tree = explain_pack(uri, registry=self.registry)
         return {"uri": uri, "explanation": tree}
 
     def _tool_depot_context_descend(self, args: dict[str, Any]) -> dict[str, Any]:
-        decision = _require_str_arg(args, "decision")
-        fields = _require_str_list(args.get("fields"), "fields")
+        decision = _require_first_str_arg(args, ("decision", "query"))
+        fields = _require_str_list(
+            args.get("fields"),
+            "fields",
+            default=list(_DEFAULT_CONTEXT_FIELDS),
+        )
         if not fields:
-            raise ValueError("Tool argument 'fields' must contain at least one field")
+            msg = "Tool argument 'fields' must contain at least one field"
+            raise ValueError(msg)
 
         mode = str(args.get("mode", "local_only")).strip()
         if mode not in ("local_only", "cloud_ok", "forbidden"):
-            raise ValueError("mode must be one of 'local_only', 'cloud_ok', 'forbidden'")
+            msg = "mode must be one of 'local_only', 'cloud_ok', 'forbidden'"
+            raise ValueError(msg)
 
         allowed_scopes_list = _require_str_list(
             args.get("allowed_scopes"),
@@ -829,29 +1224,21 @@ class McpServer:
         }
 
     def _tool_depot_still_gate(self, args: dict[str, Any]) -> dict[str, Any]:
-        image_b64 = _require_str_arg(args, "image_base64")
-        try:
-            image_bytes = base64.b64decode(image_b64, validate=True)
-        except (binascii.Error, ValueError) as exc:
-            raise ValueError(f"Invalid base64 image payload: {exc}") from exc
+        image_b64 = args.get("image_base64")
+        image_path = args.get("image_path")
+        if isinstance(image_b64, str) and image_b64.strip():
+            try:
+                image_bytes = base64.b64decode(image_b64, validate=True)
+            except (binascii.Error, ValueError) as exc:
+                msg = f"Invalid base64 image payload: {exc}"
+                raise ValueError(msg) from exc
+        elif isinstance(image_path, str) and image_path.strip():
+            image_bytes = Path(image_path.strip()).read_bytes()
+        else:
+            msg = "Tool argument 'image_base64' or 'image_path' must be a non-empty string"
+            raise ValueError(msg)
 
-        raw_questions = args.get("questions")
-        if not isinstance(raw_questions, list) or not raw_questions:
-            raise ValueError("Tool argument 'questions' must be a non-empty list")
-
-        questions: list[StillQuestion] = []
-        for q in raw_questions:
-            if not isinstance(q, dict):
-                raise TypeError("Each question must be an object")
-            questions.append(
-                StillQuestion(
-                    id=str(q["id"]),
-                    primitive=str(q["primitive"]),  # type: ignore[arg-type]
-                    instruction=str(q["instruction"]),
-                    options=q.get("options"),
-                    rubric=q.get("rubric"),
-                )
-            )
+        questions = _normalize_still_questions(args)
 
         try:
             result = evaluate_still_gate(
@@ -869,8 +1256,8 @@ class McpServer:
         return _json_safe(result)
 
     def _tool_depot_video_judge(self, args: dict[str, Any]) -> dict[str, Any]:
-        media_ref = _require_str_arg(args, "media_ref")
-        prompt = _require_str_arg(args, "prompt")
+        media_ref = _require_first_str_arg(args, ("media_ref", "video_path"))
+        prompt = _require_first_str_arg(args, ("prompt", "question"))
         backend_kind = str(args.get("backend_kind", "http"))
         backend_name = str(args.get("backend_name", "openrouter_video"))
         model = str(args.get("model", "google/gemini-2.5-flash"))
@@ -903,14 +1290,19 @@ class McpServer:
     def _tool_depot_distill(self, args: dict[str, Any]) -> dict[str, Any]:
         traces = args.get("traces")
         if not isinstance(traces, list):
-            raise TypeError("Tool argument 'traces' must be a list of trace event dicts")
+            msg = "Tool argument 'traces' must be a list of trace event dicts"
+            raise TypeError(msg)
 
-        min_occurrences = int(args.get("min_occurrences", 3))
+        raw_min_occ = args.get("min_occurrences")
+        if raw_min_occ is None:
+            raw_min_occ = args.get("min_support", 3)
+        min_occurrences = int(raw_min_occ)
         min_sessions = int(args.get("min_sessions", 2))
         min_ngram = int(args.get("min_ngram", 2))
         max_ngram = int(args.get("max_ngram", 6))
         pack_id = str(args.get("pack_id", "distilled/motif"))
         name = args.get("name")
+        expiry_days = args.get("expiry_days")
 
         motifs = mine_repeated_motifs(
             traces,
@@ -935,35 +1327,267 @@ class McpServer:
         }
         if isinstance(name, str) and name.strip():
             response["name"] = name.strip()
+        if expiry_days is not None:
+            response["expiry_days"] = int(expiry_days)
         return response
 
     def _tool_depot_visualize(self, args: dict[str, Any]) -> dict[str, Any]:
-        uri = args.get("uri")
-        manifest = args.get("manifest")
         fmt = str(args.get("format", "ascii")).strip().lower()
-        if fmt not in ("ascii", "mermaid", "html"):
-            raise ValueError("format must be one of 'ascii', 'mermaid', 'html'")
+        if fmt not in ("ascii", "mermaid", "html", "json"):
+            msg = "format must be one of 'ascii', 'mermaid', 'html', 'json'"
+            raise ValueError(msg)
 
-        if isinstance(uri, str) and uri.strip():
-            path = self.registry.resolve_uri(uri.strip())
-            source: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
-        elif isinstance(manifest, dict):
-            source = manifest
-        else:
-            raise ValueError("depot_visualize requires either 'uri' or 'manifest'")
+        source = self._resolve_manifest_arg(args, tool_name="depot_visualize")
 
         if fmt == "ascii":
             rendered = render_ascii_tree(source)
         elif fmt == "mermaid":
             rendered = render_mermaid(source)
+        elif fmt == "json":
+            rendered = json.dumps(source, ensure_ascii=False, indent=2, sort_keys=True)
         else:
             rendered = render_html_report(source, receipts=args.get("receipts"))
 
         return {"format": fmt, "output": rendered}
 
     def _tool_depot_doctor(self, args: dict[str, Any]) -> dict[str, Any]:
-        live = bool(args.get("live", False))
+        live = bool(args.get("live", args.get("verbose", False)))
         return run_doctor(live=live)
+
+    def _tool_depot_verify(self, args: dict[str, Any]) -> dict[str, Any]:
+        from smartscript_depot.verification import (
+            VerificationPolicy,
+            verify_manifest_static,
+        )
+
+        source = self._resolve_manifest_arg(args, tool_name="depot_verify")
+        raw_effects = args.get("allowed_effects")
+        allowed_effects = (
+            tuple(_require_str_list(raw_effects, "allowed_effects"))
+            if raw_effects is not None
+            else None
+        )
+        raw_cost = args.get("max_cost_usd")
+        max_cost_usd = float(raw_cost) if raw_cost is not None else None
+        max_depth = int(args.get("max_depth", 32))
+
+        policy = VerificationPolicy(
+            allowed_effects=allowed_effects,
+            max_cost_usd=max_cost_usd,
+            max_depth=max_depth,
+        )
+        report = verify_manifest_static(source, policy=policy)
+        return report.to_dict()
+
+    def _tool_depot_optimize(self, args: dict[str, Any]) -> dict[str, Any]:
+        from smartscript_depot.optimizer import optimize_expr
+
+        raw_expr = args.get("expr")
+        if isinstance(raw_expr, dict):
+            expr = raw_expr
+        else:
+            source = self._resolve_manifest_arg(args, tool_name="depot_optimize")
+            candidate = source.get("expr", source)
+            if not isinstance(candidate, dict):
+                msg = "Resolved manifest 'expr' must be a JSON object"
+                raise TypeError(msg)
+            expr = candidate
+
+        profile = str(args.get("profile", "balanced")).strip() or "balanced"
+        raw_inputs = args.get("test_inputs")
+        if raw_inputs is not None and not isinstance(raw_inputs, list):
+            msg = "Tool argument 'test_inputs' must be a list"
+            raise TypeError(msg)
+
+        receipt = optimize_expr(
+            expr,
+            profile=profile,  # type: ignore[arg-type]
+            test_inputs=raw_inputs or (),
+        )
+        return receipt.to_dict()
+
+    def _tool_depot_replay(self, args: dict[str, Any]) -> dict[str, Any]:
+        from smartscript_depot.ledger import (
+            MerkleLedgerStore,
+            ReplayStepSpec,
+            TimeTravelReplayEngine,
+        )
+
+        run_id = _require_str_arg(args, "run_id")
+        ledger_path = _require_first_str_arg(args, ("ledger_path", "ledger"))
+        raw_fork = args.get("fork_step_index")
+        if raw_fork is None:
+            raw_fork = args.get("fork_step", 0)
+        fork_step_index = int(raw_fork)
+
+        has_override = "override_input" in args or "override" in args
+        override_val = args["override_input"] if "override_input" in args else args.get("override")
+
+        store = MerkleLedgerStore(Path(ledger_path))
+        try:
+            loaded = store.get_run(run_id, verify=True)
+            if loaded is None:
+                msg = f"Run not found: {run_id}"
+                raise ValueError(msg)
+            _record, original_dag, orig_inputs, orig_outputs = loaded
+            hash_to_step = {node.node_hash: node.step_id for node in original_dag.nodes}
+
+            steps: list[ReplayStepSpec] = []
+            for node in original_dag.nodes:
+                deps = tuple(
+                    hash_to_step[ph]
+                    for ph in node.parent_hashes
+                    if ph in hash_to_step
+                )
+                steps.append(
+                    ReplayStepSpec(
+                        step_id=node.step_id,
+                        fn=_make_replay_step_fn(
+                            orig_inputs.get(node.step_index),
+                            orig_outputs.get(node.step_index),
+                        ),
+                        op_id=node.step_id,
+                        effect_row=node.effect_row,
+                        idempotent=node.idempotent,
+                        depends_on=deps,
+                        cost_usd=float(node.cost_usd),
+                        provenance=node.provenance,
+                    )
+                )
+
+            engine = TimeTravelReplayEngine(store)
+            if has_override:
+                _cf_run, diff_receipt = engine.fork_and_replay(
+                    run_id,
+                    fork_step_index,
+                    steps,
+                    counterfactual_input=override_val,
+                )
+            else:
+                _cf_run, diff_receipt = engine.fork_and_replay(
+                    run_id,
+                    fork_step_index,
+                    steps,
+                )
+            return diff_receipt.to_dict()
+        finally:
+            store.close()
+
+    def _tool_depot_graph_cone(self, args: dict[str, Any]) -> dict[str, Any]:
+        from smartscript_depot.context.knowledge_graph import (
+            ScopeGrant,
+            VaultKnowledgeGraph,
+        )
+
+        vault_dir = _require_first_str_arg(args, ("vault_dir", "root"))
+        query = str(args.get("query") or "")
+        raw_seeds = args.get("seed_notes")
+        seed_notes = (
+            _require_str_list(raw_seeds, "seed_notes")
+            if raw_seeds is not None
+            else None
+        )
+        raw_scopes = args.get("allowed_scopes")
+        scope_grant = (
+            ScopeGrant(allowed_scopes=frozenset(_require_str_list(raw_scopes, "allowed_scopes")))
+            if raw_scopes is not None
+            else None
+        )
+        max_hops = int(args.get("max_hops", 3))
+        budget_chars = int(args.get("budget_chars", 8000))
+
+        graph = VaultKnowledgeGraph(Path(vault_dir), scope_grant=scope_grant)
+        receipt = graph.cone_retrieve(
+            query,
+            seed_notes=seed_notes,
+            max_hops=max_hops,
+            budget_chars=budget_chars,
+        )
+        return receipt.to_dict()
+
+    def _tool_depot_blame(self, args: dict[str, Any]) -> dict[str, Any]:
+        from smartscript_depot.causal import (
+            CausalDag,
+            CausalStepNode,
+            StepOutcome,
+            diagnose_dag_failure,
+        )
+        from smartscript_depot.ledger import MerkleLedgerStore
+
+        run_id = _require_str_arg(args, "run_id")
+        ledger_path = _require_first_str_arg(args, ("ledger_path", "ledger"))
+        method = str(args.get("method", "auto")).strip().lower()
+        if method not in ("auto", "exact", "mc"):
+            msg = "method must be one of 'auto', 'exact', 'mc'"
+            raise ValueError(msg)
+        minimize = bool(args.get("minimize", True))
+        exact_threshold = int(args.get("exact_threshold", 10))
+        n_samples = int(args.get("n_samples", 512))
+
+        store = MerkleLedgerStore(Path(ledger_path))
+        try:
+            loaded = store.get_run(run_id, verify=True)
+            if loaded is None:
+                msg = f"Run not found: {run_id}"
+                raise ValueError(msg)
+            _record, original_dag, _orig_inputs, orig_outputs = loaded
+        finally:
+            store.close()
+
+        hash_to_step = {node.node_hash: node.step_id for node in original_dag.nodes}
+        causal_nodes: list[CausalStepNode] = []
+        for node in original_dag.nodes:
+            deps = tuple(
+                hash_to_step[ph]
+                for ph in node.parent_hashes
+                if ph in hash_to_step
+            )
+            recorded_out = orig_outputs.get(node.step_index)
+            recorded_failed = _is_recorded_node_failed(node, recorded_out)
+            cost_usd = float(node.cost_usd)
+            latency_ms = float(node.latency_ms)
+            causal_nodes.append(
+                CausalStepNode(
+                    id=node.step_id,
+                    fn=_make_causal_step_fn(
+                        node.step_id,
+                        recorded_failed=recorded_failed,
+                        recorded_output=recorded_out,
+                        cost_usd=cost_usd,
+                        latency_ms=latency_ms,
+                    ),
+                    depends_on=deps,
+                    healthy_baseline=StepOutcome(
+                        node_id=node.step_id,
+                        ok=True,
+                        value=recorded_out,
+                        cost_usd=cost_usd,
+                        latency_ms=latency_ms,
+                        verdict="ALIGNED",
+                    ),
+                )
+            )
+
+        dag = CausalDag(dag_id=run_id, steps=causal_nodes)
+        if method == "exact":
+            effective_threshold = max(len(causal_nodes), exact_threshold)
+        elif method == "mc":
+            effective_threshold = 0
+        else:
+            effective_threshold = exact_threshold
+
+        receipt = diagnose_dag_failure(
+            dag,
+            exact_threshold=effective_threshold,
+            n_samples=n_samples,
+            run_id=run_id,
+        )
+        result = receipt.to_dict()
+        if not minimize:
+            result["minimal_failing_subset"] = []
+            result["minimal_closure_subset"] = []
+            result["reduction_ratio"] = 0.0
+        return result
 
 
 # --- Dual-Framing Stdio Transport Helpers ---
@@ -974,16 +1598,8 @@ def _is_binary_stream(stream: Any) -> bool:
 
 
 def _resolve_stdio_streams(stdin: Any, stdout: Any) -> tuple[Any, Any, bool]:
-    if stdin is None:
-        in_stream = getattr(sys.stdin, "buffer", sys.stdin)
-    else:
-        in_stream = stdin
-
-    if stdout is None:
-        out_stream = getattr(sys.stdout, "buffer", sys.stdout)
-    else:
-        out_stream = stdout
-
+    in_stream = getattr(sys.stdin, "buffer", sys.stdin) if stdin is None else stdin
+    out_stream = getattr(sys.stdout, "buffer", sys.stdout) if stdout is None else stdout
     is_binary = _is_binary_stream(in_stream)
     return in_stream, out_stream, is_binary
 
@@ -1012,6 +1628,38 @@ def _read_exact_utf8_chars(stream: Any, byte_length: int) -> str | None:
     return "".join(collected)
 
 
+def _read_content_length_binary(
+    in_stream: Any,
+    first_line: bytes,
+) -> tuple[str, str | None, str | None]:
+    content_length: int | None = None
+    current_line = first_line
+    while True:
+        if current_line.lower().startswith(b"content-length:"):
+            val_bytes = current_line.split(b":", 1)[1].strip()
+            try:
+                content_length = int(val_bytes)
+            except ValueError:
+                return "content-length", None, "Invalid Content-Length header"
+        next_line = in_stream.readline()
+        if not next_line:
+            return "eof", None, None
+        next_stripped = next_line.strip()
+        if not next_stripped:
+            break
+        current_line = next_stripped
+
+    if content_length is None or content_length < 0:
+        return "content-length", None, "Missing or negative Content-Length header"
+    body_bytes = _read_exact_bytes(in_stream, content_length)
+    if body_bytes is None:
+        return "eof", None, None
+    try:
+        return "content-length", body_bytes.decode("utf-8"), None
+    except UnicodeDecodeError:
+        return "content-length", None, "Invalid UTF-8 in framed payload"
+
+
 def _read_message_binary(in_stream: Any) -> tuple[str, str | None, str | None]:
     """Read one framed message from a binary stream.
 
@@ -1025,41 +1673,41 @@ def _read_message_binary(in_stream: Any) -> tuple[str, str | None, str | None]:
         stripped = raw_line.strip()
         if not stripped:
             continue
-
-        lowered = stripped.lower()
-        if lowered.startswith((b"content-length:", b"content-type:")):
-            content_length: int | None = None
-            current_line = stripped
-            while True:
-                curr_lower = current_line.lower()
-                if curr_lower.startswith(b"content-length:"):
-                    val_bytes = current_line.split(b":", 1)[1].strip()
-                    try:
-                        content_length = int(val_bytes)
-                    except ValueError:
-                        return "content-length", None, "Invalid Content-Length header"
-                next_line = in_stream.readline()
-                if not next_line:
-                    return "eof", None, None
-                next_stripped = next_line.strip()
-                if not next_stripped:
-                    break
-                current_line = next_stripped
-
-            if content_length is None or content_length < 0:
-                return "content-length", None, "Missing or negative Content-Length header"
-            body_bytes = _read_exact_bytes(in_stream, content_length)
-            if body_bytes is None:
-                return "eof", None, None
-            try:
-                return "content-length", body_bytes.decode("utf-8"), None
-            except UnicodeDecodeError:
-                return "content-length", None, "Invalid UTF-8 in framed payload"
-
+        if stripped.lower().startswith((b"content-length:", b"content-type:")):
+            return _read_content_length_binary(in_stream, stripped)
         try:
             return "newline", stripped.decode("utf-8"), None
         except UnicodeDecodeError:
             return "newline", None, "Invalid UTF-8 in JSON-RPC line"
+
+
+def _read_content_length_text(
+    in_stream: Any,
+    first_line: str,
+) -> tuple[str, str | None, str | None]:
+    content_length: int | None = None
+    current_line = first_line
+    while True:
+        if current_line.lower().startswith("content-length:"):
+            val_str = current_line.split(":", 1)[1].strip()
+            try:
+                content_length = int(val_str)
+            except ValueError:
+                return "content-length", None, "Invalid Content-Length header"
+        next_line = in_stream.readline()
+        if not next_line:
+            return "eof", None, None
+        next_stripped = next_line.strip()
+        if not next_stripped:
+            break
+        current_line = next_stripped
+
+    if content_length is None or content_length < 0:
+        return "content-length", None, "Missing or negative Content-Length header"
+    body_text = _read_exact_utf8_chars(in_stream, content_length)
+    if body_text is None:
+        return "eof", None, None
+    return "content-length", body_text, None
 
 
 def _read_message_text(in_stream: Any) -> tuple[str, str | None, str | None]:
@@ -1071,34 +1719,8 @@ def _read_message_text(in_stream: Any) -> tuple[str, str | None, str | None]:
         stripped = raw_line.strip()
         if not stripped:
             continue
-
-        lowered = stripped.lower()
-        if lowered.startswith(("content-length:", "content-type:")):
-            content_length: int | None = None
-            current_line = stripped
-            while True:
-                curr_lower = current_line.lower()
-                if curr_lower.startswith("content-length:"):
-                    val_str = current_line.split(":", 1)[1].strip()
-                    try:
-                        content_length = int(val_str)
-                    except ValueError:
-                        return "content-length", None, "Invalid Content-Length header"
-                next_line = in_stream.readline()
-                if not next_line:
-                    return "eof", None, None
-                next_stripped = next_line.strip()
-                if not next_stripped:
-                    break
-                current_line = next_stripped
-
-            if content_length is None or content_length < 0:
-                return "content-length", None, "Missing or negative Content-Length header"
-            body_text = _read_exact_utf8_chars(in_stream, content_length)
-            if body_text is None:
-                return "eof", None, None
-            return "content-length", body_text, None
-
+        if stripped.lower().startswith(("content-length:", "content-type:")):
+            return _read_content_length_text(in_stream, stripped)
         return "newline", stripped, None
 
 
@@ -1113,11 +1735,10 @@ def _write_message(out_stream: Any, response: dict[str, Any], framing: str) -> N
             out_stream.write(header + body_bytes)
         else:
             out_stream.write(f"Content-Length: {len(body_bytes)}\r\n\r\n{serialized}")
+    elif is_out_binary:
+        out_stream.write((serialized + "\n").encode("utf-8"))
     else:
-        if is_out_binary:
-            out_stream.write((serialized + "\n").encode("utf-8"))
-        else:
-            out_stream.write(serialized + "\n")
+        out_stream.write(serialized + "\n")
 
     out_stream.flush()
 
