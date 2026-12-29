@@ -247,10 +247,8 @@ def render_mcp_docs() -> str:
         (
             "SmartScript Depot ships a **zero-dependency universal stdio MCP server** so any "
             "MCP-capable client—**Antigravity**, **Codex CLI**, **Claude Code**, or **Cursor**—"
-            "can invoke deterministic SmartScripts, fractal compositions, permissioned context "
-            "descent, modality-true multimodal gates, static verification, E-Graph optimization, "
-            "Merkle replay, causal blame attribution, trace distillation, and DAG visualization "
-            "over standard input/output."
+            "can invoke deterministic SmartScripts, fractal compositions, modality-true multimodal "
+            "gates, static verification, explanation, and diagnostics over standard input/output."
         ),
         "",
         "Start it directly from the CLI or as a Python module:",
@@ -356,7 +354,7 @@ def render_mcp_docs() -> str:
         ),
         (
             "- **`resources/read`** accepts a `uri` parameter (e.g., `depot://meta/do`, "
-            "`depot://context/descend`, `depot://library/idea-distiller`) and returns the "
+            "`depot://bases/3gear-core`, `depot://library/idea-distiller`) and returns the "
             "resolved manifest JSON after `AirlockScrubber` / `check_airlock()` verification."
         ),
         "",
@@ -391,10 +389,8 @@ def render_mcp_docs() -> str:
             "crossing stdio."
         ),
         (
-            "3. **Offline-First S0 Execution:** Inspection, explanation, verification, E-Graph "
-            "optimization, Merkle replay, causal blame attribution, visualization, distillation, "
-            "local context descent, knowledge-cone retrieval, and doctor diagnostics require no "
-            "network access and perform zero LLM calls."
+            "3. **Offline-First S0 Execution:** Inspection, explanation, static verification, "
+            "and doctor diagnostics require no network access and perform zero LLM calls."
         ),
         (
             "4. **Modality-True Routing:** `depot_still_gate` binds strictly to "
@@ -410,8 +406,8 @@ def render_mcp_docs() -> str:
             "Fractal Algebra combinators, `v2.1` packs, and Obsidian context stores."
         ),
         (
-            "- [Architecture v0.3.0](ARCHITECTURE_V030.md) — Deep dive into the v0.3.0 "
-            "verification, optimization, Merkle ledger, and knowledge-cone subsystems."
+            "- [Architecture (`v0.4.0` lean core)](ARCHITECTURE_V030.md) — Lean core runtime, "
+            "static verifier, async streaming, and bridges."
         ),
         (
             "- [Philosophy](PHILOSOPHY.md) — Core design principles, Honesty Ladder, and "

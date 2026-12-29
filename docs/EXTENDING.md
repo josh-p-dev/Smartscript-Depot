@@ -72,7 +72,7 @@ class ActionExtractorSmartScript(SmartScript):
 
 script = ActionExtractorSmartScript()
 receipt = script.execute(
-    context={"text": "Note: review notes\nTODO: ship v0.3.0 docs\n- [ ] run pytest"}
+    context={"text": "Note: review notes\nTODO: ship v0.4.0 docs\n- [ ] run pytest"}
 )
 assert receipt.status == "ok"
 assert receipt.verdict.verdict == "ALIGNED"
@@ -95,7 +95,6 @@ SmartScripts compose algebraically using `Comb` primitives from `smartscript_dep
 - `Fence("airlock")` — fail-closed boundary against unsafe payloads before downstream work.
 - `Invoke("local", fn=...)` — deterministic local callable primitive.
 - `Store("put", key=...)` — stores structured values/receipts inside `ExecContext`.
-- `Race(...)` and `Speculate(...)` — frontier combinators for racing or speculative execution.
 - `compile_expr(expr)` — compiles declarative `smartscript.v2.1` expression dicts into runnable `Comb` pipelines.
 
 <!-- doctest:exec -->
@@ -105,8 +104,6 @@ from smartscript_depot import (
     ExecContext,
     Fence,
     Invoke,
-    Race,
-    Speculate,
     Store,
     compile_expr,
 )
@@ -134,32 +131,28 @@ always_fail = Invoke("local", fn=lambda _x: (_ for _ in ()).throw(RuntimeError("
 safe_fallback = always_fail.or_else(Invoke("local", fn=lambda x: f"recovered:{x}"))
 assert safe_fallback("item").value == "recovered:item"
 
-# Frontier combinators & declarative expr compilation
-assert Race is not None and Speculate is not None
+# Declarative expr compilation
 compiled = compile_expr({"op": "encode", "codec": "query_norm"})
 assert compiled("  Hello   WORLD  ").value == "hello world"
 ```
 
 ### Progressive-Disclosure `Depot` Facade
 
-Use `Depot` as a context manager to verify, optimize, and execute packs or `Comb` pipelines with an optional Merkle ledger (`ledger=":memory:"` for zero-temp-file runs):
+Use `Depot` as a context manager to statically verify and execute packs or `Comb` pipelines:
 
 <!-- doctest:exec -->
 ```python
 from smartscript_depot import Depot, Invoke
 
-with Depot(ledger=":memory:") as depot:
+with Depot() as depot:
     upper = Invoke("local", fn=lambda ctx: str(ctx.get("text", "")).upper())
     receipt = depot.run(upper, context={"text": "smartscript"})
     assert receipt.status == "ok"
     assert receipt.verify_signature() is True
 
-    # Static verification and e-graph optimization on declarative exprs
+    # Static verification on declarative exprs
     v_report = depot.verify({"op": "encode", "codec": "query_norm"})
     assert v_report.ok is True
-
-    opt_res = depot.optimize({"expr": {"op": "pipe", "steps": [{"op": "encode", "codec": "query_norm"}]}})
-    assert opt_res is not None
 ```
 
 ### Built-in Library SmartScripts
@@ -267,7 +260,7 @@ print([entry["uri"] for entry in packs if entry["namespace"] == "my_pack"])
 
 ## 4. Configuring Providers, Abilities, Context, and Per-App Overrides (v0.2.0)
 
-SmartScript Depot v0.2.0 keeps configuration DRY in `~/.smartscript-depot/config.toml` using open, declarative tables: `[providers.http.*]`, `[providers.process.*]`, `[abilities.*]`, `[context]`, and open `[apps.<name>]`.
+SmartScript Depot v0.4.0 keeps configuration DRY in `~/.smartscript-depot/config.toml` using open, declarative tables: `[providers.http.*]`, `[providers.process.*]`, `[abilities.*]`, and open `[apps.<name>]`.
 
 ```toml
 # HTTP API providers (hosted gates, OpenRouter :floor, multimodal models)
@@ -322,7 +315,7 @@ provider = "process.piper"
 [abilities.local_wake]
 provider = "process.wake"
 
-# Shared context policy (used by depot://context/descend)
+# Shared context policy
 [context]
 max_depth = 8
 preserve_provenance = true
@@ -348,32 +341,22 @@ Always match the ability to the input modality. **Never force `jev-1.16.0` to be
 
 SmartScript Depot expands **Fractal Algebra** — composable combinators over `SmartScript`s so small, single-purpose scripts combine algebraically into deeper workflows without losing ARMOR provenance, `MaturityMeta` lifecycle metadata, or Self-Applying Constitutions:
 
-- **Sequence & branching combinators (`Pipe >>`, `Race`, `Speculate`)** compose SmartScripts while propagating structured envelopes, tier receipts, and failure semantics.
+- **Sequence combinators (`Pipe >>`)** compose SmartScripts while propagating structured envelopes, tier receipts, and failure semantics.
 - **Parallel, barrier & fallback combinators (`FanOut |`, `.or_else()`, `Recurse`, `Fence`, `Store`)** fan out independent steps, enforce airlock/injection barriers, memoize receipts, or degrade gracefully across semantic `[abilities.*]` without duplicating orchestration glue.
-- **`.to_comb()` lowering:** Author library SmartScripts as clean Python classes and lower them into algebraic combinators via `.to_comb()` so they participate directly in DAG compilation, explanation, visualization, and replay receipts.
+- **`.to_comb()` lowering:** Author library SmartScripts as clean Python classes and lower them into algebraic combinators via `.to_comb()` so they participate directly in DAG compilation, explanation, and verification receipts.
 - **`MaturityMeta` & `smartscript.v2.1` packs:** Declarative `smartscript.v2.1` manifests carry both:
-  - `expr` — the canonical algebraic combinator expression tree (`Pipe`, `FanOut`, `Recurse`, `Fence`, `Store`, `Race`, `Speculate`), and
+  - `expr` — the canonical algebraic combinator expression tree (`Pipe`, `FanOut`, `Recurse`, `Fence`, `Store`), and
   - `maturity` — a `MaturityMeta` block tracking creation timestamp, expiry window, and lifecycle metadata for safe pack evolution.
 - **`depot://meta/do`** — the meta-execution SmartScript that accepts a structured plan or natural-language goal, selects and composes the right registered `depot://` SmartScripts, and preserves full execution receipts.
-- **`depot://context/descend`** — recursively descends through layered context under the `[context]` policy, pulling only the relevant structured artifacts into System 1/System 2 without flattening provenance or blowing the context budget.
-
-### Wiring Permissioned Local Context (Obsidian `IdeaDistiller` Pattern)
-
-Use `depot://context/descend` alongside `IdeaDistillerSmartScript` to keep personal knowledge graphs local, scoped, and lossless:
-
-1. **Preserve verbatim source text:** `IdeaDistillerSmartScript.distill()` archives the raw note in `verbatim_archive` while extracting atomic `ConceptNode`s, `#tags`, entities, and `[[wikilinks]]`.
-2. **Scope before exposure:** Declare scopes in note frontmatter inside your Obsidian vault (`obsidian_store`). `depot://context/descend` filters by authorized scope *before* building summaries or exposing slices to downstream System 1/System 2 steps.
-3. **Compose cleanly:** Wire `depot://context/descend` into your custom SmartScript or `depot://meta/do` workflow so mixed-permission folders rebuild safe local bucket views without leaking restricted notes.
 
 ---
 
-## 6. Visualizing, Distilling & Exposing Packs over MCP
+## 6. Verifying & Exposing Packs over MCP
 
-Turn authored or mined SmartScripts into inspectable artifacts and universal agent tools:
+Turn authored SmartScripts into verified artifacts and universal agent tools:
 
-- **Visualize (`smartscript-depot viz`):** Render any `depot://` pack or `smartscript.v2.1` manifest (plus optional execution receipts showing latency and cost overlays) into Mermaid, ASCII, HTML, or JSON graphs. Labels are HTML-escaped and sanitized offline.
-- **Distill (`smartscript-depot distill`):** Compile repeated successful `TraceEventV1` motifs into declarative `smartscript.v2.1` manifests complete with lifted typed parameters, `expr` trees, and `MaturityMeta`. Every candidate motif passes fail-closed `check_airlock()`, prompt-injection, shell-injection, and secret-leakage gates before emission.
-- **Expose over MCP (`smartscript-depot mcp`):** Launch the zero-dependency universal stdio MCP server to expose all **13** `depot_*` tools and `depot://` resources to Antigravity, Codex CLI, Claude Code, and Cursor. See the full setup and tool reference in [MCP_SERVER.md](MCP_SERVER.md) and the system overview in [ARCHITECTURE_V030.md](ARCHITECTURE_V030.md).
+- **Verify (`smartscript-depot verify`):** Run static IFC, effect-row, and bounds verification against any `depot://` pack or `smartscript.v2.1` manifest completely offline.
+- **Expose over MCP (`smartscript-depot mcp`):** Launch the zero-dependency universal stdio MCP server to expose all **6** `depot_*` tools (`depot_do`, `depot_explain`, `depot_still_gate`, `depot_video_judge`, `depot_doctor`, `depot_verify`) and `depot://` resources to Antigravity, Codex CLI, Claude Code, and Cursor. See the full setup and tool reference in [MCP_SERVER.md](MCP_SERVER.md) and the system overview in [ARCHITECTURE_V030.md](ARCHITECTURE_V030.md).
 
 ---
 

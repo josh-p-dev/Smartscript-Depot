@@ -44,13 +44,15 @@ Take the wheel and drive.
 | **System 1 (`s1_gate`)** | Calibrated fast decision gating | `<180ms` hosted `jev-1.16.0` API | Intent routing, barge-in detection, safety/relevance scoring, escalation gates |
 | **System 2 (`s2_fast`, `s2_deep`)** | Uncapped 1M-context reasoning & curious exploration | OpenRouter `:floor` routing with ability tiers | Idea distillation, multi-document synthesis, taste profiling, code/prose drafting |
 
-Read [docs/PHILOSOPHY.md](docs/PHILOSOPHY.md) for the full rationale behind System 0/1/2, ARMOR anti-flattening, and Self-Applying Constitutions, and [docs/ARCHITECTURE_V030.md](docs/ARCHITECTURE_V030.md) for the `v0.3.0` cognitive algebra architecture.
+Read [docs/PHILOSOPHY.md](docs/PHILOSOPHY.md) for the full rationale behind System 0/1/2, ARMOR anti-flattening, and Self-Applying Constitutions, and [docs/ARCHITECTURE_V030.md](docs/ARCHITECTURE_V030.md) for the lean `v0.4.0` core architecture.
+
+> **Experimental Frontier Archive:** In `v0.4.0`, the 10 experimental frontier modules (`optimizer`, `causal`, `evolution`, `prompt_compiler`, `calibration`, `federation`, `frontier`, `context`, `ledger`, `studio`) were pruned from `src/` to keep the runtime lean and zero-dependency. They remain preserved at git tag `archive/frontier-2026-12-28`.
 
 ---
 
 ## Verified Benchmark Scorecards
 
-### Core Runtime Receipts (`v0.2.1`)
+### Core Runtime Receipts
 
 All core runtime paths are pure Python with zero required runtime dependencies:
 
@@ -58,24 +60,7 @@ All core runtime paths are pure Python with zero required runtime dependencies:
 | :--- | :--- | :--- |
 | **S0 p95 latency** | `0.108ms` | vs `5ms` SLA |
 | **`Comb` algebra dispatch** | `0.015ms` | In-process composition overhead |
-| **`Race` / `Speculate` speedup** | `4.52x` | Parallel speculative execution |
-| **`Distill` Trace-to-IR throughput** | `61,331 events/s` | Motif mining & compilation |
-| **DAG Visualization (`viz`)** | `0.61ms` | ASCII / Mermaid / HTML rendering |
 | **Airlock scrubbing throughput** | `133,326 payloads/s` | Fail-closed egress redaction |
-
-### Frontier Capabilities (`v0.3.0`)
-
-| Subsystem | Benchmark Script | Measured Result |
-| :--- | :--- | :--- |
-| **E-Graph Equality Saturation Optimizer** | `benchmarks/bench_egraph_optimizer.py` | `10.6x` S0 fusion speedup / `2.05x` Split-Hoist security rewrite speedup |
-| **Static Verifier (CaMeL/Fides IFC + Effect Rows + Bounds)** | `benchmarks/bench_static_verifier.py` | `0.68ms` p50 static proof verification |
-| **Content-Addressed Merkle Ledger & Time-Travel Replay** | `benchmarks/bench_merkle_ledger.py` | `21.4µs` O(log N) lookup / `3.0x` prefix-reusing time-travel replay speedup |
-| **Blood Native Persistent S0 Worker** | `benchmarks/bench_blood_native.py` | `3,194x` persistent NDJSON IPC speedup over cold spawn |
-| **Async Streaming & Adaptive Backpressure Runtime** | `benchmarks/bench_async_streaming.py` | `458µs` first-event latency / `11.06x` cooperative `AsyncRace` cancellation speedup |
-| **MAP-Elites Evolutionary Compiler** | `benchmarks/bench_evolutionary_compiler.py` | `93x` latency frontier / `154x` cost frontier across QD archive |
-| **Causal Debugger (`ddmin` + Shapley + SCM)** | `benchmarks/bench_causal_debugger.py` | `96.9%` `ddmin` DAG failure-slice reduction |
-| **Obsidian Vault Knowledge Graph** | `benchmarks/bench_live_crucible.py` / `vault` index | `16.5x` incremental re-index speedup / `26ms` Personalized PageRank knowledge cone |
-| **Cognitive Algebra Studio** | `benchmarks/bench_studio_server.py` | `4.42ms` SSE first-byte loopback latency |
 
 ---
 
@@ -100,12 +85,10 @@ from smartscript_depot import Depot, Fence, compile_expr
 expr = {"op": "fence", "name": "airlock"}
 comb = compile_expr(expr)
 
-with Depot(ledger=":memory:") as depot:
+with Depot() as depot:
     report = depot.verify(expr)
-    opt = depot.optimize(expr, profile="balanced")
     receipt = depot.run(Fence("airlock"), {"text": "hello world"})
     assert report.ok
-    assert opt.selected_expr is not None
     assert receipt.status == "ok"
 ```
 
@@ -169,7 +152,7 @@ smartscript-depot init
 smartscript-depot doctor
 ```
 
-`init` creates your single DRY source of truth at `~/.smartscript-depot/config.toml`, separating provider bindings (`[providers.http.*]`, `[providers.process.*]`) from semantic abilities (`[abilities.*]`), permissioned context descent (`[context]`), and per-app overrides (`[apps.<name>]`):
+`init` creates your single DRY source of truth at `~/.smartscript-depot/config.toml`, separating provider bindings (`[providers.http.*]`, `[providers.process.*]`) from semantic abilities (`[abilities.*]`) and per-app overrides (`[apps.<name>]`):
 
 ```toml
 # ~/.smartscript-depot/config.toml
@@ -204,10 +187,6 @@ provider = "http.openrouter"
 model = "openrouter/auto:floor"
 max_context = 1000000
 
-[context]
-default_processing = "local_only"
-max_depth = 3
-
 [apps.notes]
 default_ability = "s2_fast"
 gate_ability = "s1_gate"
@@ -227,7 +206,7 @@ See [docs/EXTENDING.md](docs/EXTENDING.md) for a complete walkthrough of custom 
 
 ### 4. CLI Workflows
 
-All 19 `v0.3.0` CLI verbs work seamlessly from one entry point:
+All 10 `v0.4.0` CLI subcommands (`run`, `list`, `inspect`, `explain`, `serve-rpc`, `init`, `doctor`, `do`, `mcp`, `verify`) work seamlessly from one entry point:
 
 ```bash
 # Setup & diagnostics
@@ -241,21 +220,8 @@ smartscript-depot list                       # List registered depot:// SmartScr
 smartscript-depot inspect depot://meta/do    # Inspect resolved manifest JSON and metadata
 smartscript-depot explain depot://meta/do    # Explain composition tree and effect row
 
-# Verify, optimize, distill & evolve
+# Verify & interoperability
 smartscript-depot verify depot://meta/do     # Run static IFC, effect-row & bounds verification
-smartscript-depot optimize depot://meta/do   # Run E-graph equality saturation optimizer
-smartscript-depot distill traces.jsonl       # Mine repeated motifs into IR manifests
-smartscript-depot evolve depot://meta/do     # Run MAP-Elites evolutionary compiler
-
-# Replay, debug & knowledge graph
-smartscript-depot replay <run_id>            # Prefix-reusing time-travel replay from Merkle ledger
-smartscript-depot blame <run_id>             # Causal ddmin + Shapley failure-slice diagnosis
-smartscript-depot graph query "concept"      # Query Obsidian vault knowledge graph (PPR cone)
-smartscript-depot crucible                   # Run live crucible evaluation suite
-
-# Visualize, studio & interoperability
-smartscript-depot viz depot://meta/do        # Render DAG (ASCII, Mermaid, or HTML)
-smartscript-depot studio                     # Launch Cognitive Algebra Studio (SSE loopback)
 smartscript-depot mcp                        # Zero-dependency stdio MCP server
 smartscript-depot serve-rpc                  # Newline-delimited JSON-RPC 2.0 over stdio
 ```
@@ -266,9 +232,9 @@ Any client (TypeScript, Obsidian plugins, Rust CLIs, desktop apps, or MCP hosts)
 
 ## Documentation
 
-- [docs/MCP_SERVER.md](docs/MCP_SERVER.md) — Universal stdio MCP server setup for Antigravity, Codex CLI, Claude Code, and Cursor, plus all **13** `depot_*` MCP tools.
-- [docs/ARCHITECTURE_V030.md](docs/ARCHITECTURE_V030.md) — Deep dive into the `v0.3.0` cognitive algebra, E-graph optimizer, static verifier, Merkle ledger, async runtime, and Studio.
-- [docs/EXTENDING.md](docs/EXTENDING.md) — Writing custom SmartScripts, registering `entry_points` packs, Fractal Algebra (`v2.1`), `viz`, `distill`, and MCP integration.
+- [docs/MCP_SERVER.md](docs/MCP_SERVER.md) — Universal stdio MCP server setup for Antigravity, Codex CLI, Claude Code, and Cursor, plus all **6** `depot_*` MCP tools (`depot_do`, `depot_explain`, `depot_still_gate`, `depot_video_judge`, `depot_doctor`, `depot_verify`).
+- [docs/ARCHITECTURE_V030.md](docs/ARCHITECTURE_V030.md) — Architecture of the lean `v0.4.0` core, static verifier, async runtime, and bridges (pruned frontier modules preserved at `archive/frontier-2026-12-28`).
+- [docs/EXTENDING.md](docs/EXTENDING.md) — Writing custom SmartScripts, registering `entry_points` packs, Fractal Algebra (`v2.1`), and MCP integration.
 - [docs/PHILOSOPHY.md](docs/PHILOSOPHY.md) — System 0/1/2, *"Regex is dead, long live Regex"*, ARMOR anti-flattening, and Self-Applying Constitutions.
 
 ---

@@ -11,11 +11,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import importlib
 import json
 import os
 import sys
-import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -53,61 +51,6 @@ def _percentile(sorted_values: list[float], pct: float) -> float:
 
 def _round_ms(value: float) -> float:
     return round(value, 4)
-
-
-def _sample_manifest() -> dict[str, Any]:
-    """Return a representative v2.1 manifest dict for visualization benchmarking."""
-    return {
-        "schema_version": "smartscript.v2.1",
-        "id": "bench/frontier-sample",
-        "name": "frontier-sample",
-        "version": "0.2.0",
-        "effect_row": ["pure", "io:read"],
-        "expr": {
-            "combinator": "Pipe",
-            "op": ">>",
-            "meta": {"stage": "S0", "fallback_ref": "bases/3gear-core"},
-            "children": [
-                {
-                    "id": "extract",
-                    "combinator": "Store",
-                    "meta": {"stage": "S0"},
-                    "effect_row": ["pure"],
-                },
-                {
-                    "id": "triage",
-                    "combinator": "FanOut",
-                    "op": "|",
-                    "meta": {"stage": "S1", "fallback_ref": "s0_fallback"},
-                    "effect_row": ["net:jev"],
-                    "children": [
-                        {"id": "safety", "combinator": "Fence", "meta": {"stage": "S1"}},
-                        {"id": "speculate", "combinator": "Race", "meta": {"stage": "S2"}},
-                    ],
-                },
-            ],
-        },
-        "steps": [
-            {"id": "extract", "kind": "det", "params": {"action": "extract"}, "depends_on": []},
-            {"id": "triage", "kind": "jev_s1", "params": {"gate": "alignment"}, "depends_on": ["extract"]},
-            {"id": "reason", "kind": "embedded_s2", "params": {"mode": "reason"}, "depends_on": ["triage"]},
-        ],
-    }
-
-
-def _sample_receipts() -> list[dict[str, Any]]:
-    """Return synthetic receipts for HTML dashboard benchmarking."""
-    return [
-        {
-            "script_id": "bench/frontier-sample",
-            "run_id": "bench-run-001",
-            "status": "ok",
-            "stage_latencies_ms": {"s0": 0.12, "s1": 4.2, "s2": 32.5},
-            "cost_usd": {"s0": 0.0, "s1": 0.0001, "s2": 0.0024},
-            "stage_ratchet": {"S0": 2, "S1": 2, "S2": 1, "S3": 0},
-            "behavioral_delta": {"changed": False, "summary": "steady"},
-        }
-    ]
 
 
 def _build_airlock_payloads() -> list[str]:
@@ -216,187 +159,6 @@ def _bench_constitution_airlock_scan(iterations: int) -> dict[str, Any]:
     }
 
 
-def _bench_frontier_speculative() -> dict[str, Any]:
-    """Benchmark Race/Speculate cancellation speedup vs sequential baseline."""
-    try:
-        spec_mod = importlib.import_module("smartscript_depot.frontier.speculative")
-    except ImportError:
-        return {"status": "skipped_module_not_present"}
-
-    race_cls = getattr(spec_mod, "Race", None)
-    speculate_cls = getattr(spec_mod, "Speculate", None)
-    if race_cls is None:
-        return {"status": "skipped_module_not_present"}
-
-    def slow_branch(payload: Any, cancel_event: threading.Event) -> dict[str, Any]:
-        cancel_event.wait(0.05)
-        return {"ok": True, "value": "slow", "confidence": 0.99}
-
-    def fast_branch(payload: Any, cancel_event: threading.Event) -> dict[str, Any]:
-        cancel_event.wait(0.002)
-        return {"ok": True, "value": "fast", "confidence": 0.95}
-
-    payload = {"query": "bench"}
-
-    # Sequential baseline
-    seq_start = time.perf_counter()
-    _ = slow_branch(payload, threading.Event())
-    _ = fast_branch(payload, threading.Event())
-    sequential_ms = (time.perf_counter() - seq_start) * 1000.0
-
-    # Race benchmark
-    race_start = time.perf_counter()
-    try:
-        runner = race_cls([slow_branch, fast_branch])
-        if callable(runner):
-            _ = runner(payload)
-        elif hasattr(runner, "run"):
-            _ = runner.run(payload)
-        elif hasattr(runner, "execute"):
-            _ = runner.execute(payload)
-        else:
-            return {"status": "skipped_incompatible_api"}
-    except Exception as exc:  # noqa: BLE001
-        return {"status": "error", "error": type(exc).__name__}
-    race_ms = (time.perf_counter() - race_start) * 1000.0
-
-    # Speculate benchmark (optional)
-    speculate_ms: float | None = None
-    if speculate_cls is not None:
-        spec_start = time.perf_counter()
-        try:
-            spec_runner = speculate_cls(fast_branch, slow_branch)
-            if callable(spec_runner):
-                _ = spec_runner(payload)
-            elif hasattr(spec_runner, "run"):
-                _ = spec_runner.run(payload)
-            else:
-                return {"status": "skipped_incompatible_api"}
-        except Exception as exc:  # noqa: BLE001
-            return {"status": "error", "error": type(exc).__name__}
-        speculate_ms = (time.perf_counter() - spec_start) * 1000.0
-
-    result: dict[str, Any] = {
-        "status": "ok",
-        "sequential_ms": _round_ms(sequential_ms),
-        "speculative_ms": _round_ms(race_ms),
-        "race_ms": _round_ms(race_ms),
-        "speedup_x": round((sequential_ms / race_ms) if race_ms > 0 else 0.0, 3),
-    }
-    if speculate_ms is not None:
-        result["speculate_ms"] = _round_ms(speculate_ms)
-        result["speculate_speedup_x"] = round(
-            (sequential_ms / speculate_ms) if speculate_ms > 0 else 0.0, 3
-        )
-    return result
-
-
-def _bench_frontier_distill() -> dict[str, Any]:
-    """Benchmark mine_repeated_motifs + compile_motif_to_manifest throughput."""
-    try:
-        distill_mod = importlib.import_module("smartscript_depot.frontier.distill")
-    except ImportError:
-        return {"status": "skipped_module_not_present"}
-
-    mine_fn = getattr(distill_mod, "mine_repeated_motifs", None)
-    compile_fn = getattr(distill_mod, "compile_motif_to_manifest", None)
-    event_cls = getattr(distill_mod, "TraceEventV1", None)
-    if mine_fn is None or compile_fn is None:
-        return {"status": "skipped_module_not_present"}
-
-    events: list[Any] = []
-    for run_idx in range(20):
-        for step_name in ("extract", "validate", "route"):
-            if event_cls is not None:
-                events.append(
-                    event_cls(
-                        session_id=f"session-{run_idx}",
-                        step_op=step_name,
-                        args_template={"stage": step_name},
-                        effect_row=("read",),
-                        latency_ms=1.5,
-                        cost_usd=0.0001,
-                        ok=True,
-                        timestamp_utc="2026-12-28T00:00:00Z",
-                    )
-                )
-            else:
-                events.append(
-                    {
-                        "session_id": f"session-{run_idx}",
-                        "step_op": step_name,
-                        "args_template": {"stage": step_name},
-                        "effect_row": ("read",),
-                        "latency_ms": 1.5,
-                        "cost_usd": 0.0001,
-                        "ok": True,
-                        "timestamp_utc": "2026-12-28T00:00:00Z",
-                    }
-                )
-
-    start = time.perf_counter()
-    try:
-        motifs = mine_fn(events)
-        compiled_count = 0
-        if motifs:
-            for idx, motif in enumerate(motifs[:5]):
-                _ = compile_fn(motif, pack_id=f"bench/distilled-{idx}")
-                compiled_count += 1
-    except Exception as exc:  # noqa: BLE001
-        return {"status": "error", "error": type(exc).__name__}
-    elapsed_ms = (time.perf_counter() - start) * 1000.0
-    events_per_sec = (len(events) / (elapsed_ms / 1000.0)) if elapsed_ms > 0 else 0.0
-
-    return {
-        "status": "ok",
-        "events_count": len(events),
-        "motifs_found": len(motifs) if isinstance(motifs, list) else 0,
-        "compiled_count": compiled_count,
-        "elapsed_ms": _round_ms(elapsed_ms),
-        "events_per_sec": round(events_per_sec, 2),
-    }
-
-
-def _bench_frontier_visualize() -> dict[str, Any]:
-    """Benchmark ASCII tree, Mermaid flowchart, and HTML report rendering latency."""
-    try:
-        viz_mod = importlib.import_module("smartscript_depot.frontier.visualize")
-    except ImportError:
-        return {"status": "skipped_module_not_present"}
-
-    render_ascii_tree = getattr(viz_mod, "render_ascii_tree", None)
-    render_mermaid = getattr(viz_mod, "render_mermaid", None)
-    render_html_report = getattr(viz_mod, "render_html_report", None)
-    if render_ascii_tree is None or render_mermaid is None or render_html_report is None:
-        return {"status": "skipped_module_not_present"}
-
-    manifest = _sample_manifest()
-    receipts = _sample_receipts()
-
-    t0 = time.perf_counter()
-    ascii_out = render_ascii_tree(manifest)
-    ascii_ms = (time.perf_counter() - t0) * 1000.0
-
-    t1 = time.perf_counter()
-    mermaid_out = render_mermaid(manifest)
-    mermaid_ms = (time.perf_counter() - t1) * 1000.0
-
-    t2 = time.perf_counter()
-    html_out = render_html_report([manifest], receipts=receipts)
-    html_ms = (time.perf_counter() - t2) * 1000.0
-
-    return {
-        "status": "ok",
-        "ascii_ms": _round_ms(ascii_ms),
-        "mermaid_ms": _round_ms(mermaid_ms),
-        "html_ms": _round_ms(html_ms),
-        "total_ms": _round_ms(ascii_ms + mermaid_ms + html_ms),
-        "ascii_bytes": len(ascii_out.encode("utf-8")),
-        "mermaid_bytes": len(mermaid_out.encode("utf-8")),
-        "html_bytes": len(html_out.encode("utf-8")),
-    }
-
-
 def _run_live_probe(live: bool) -> dict[str, Any]:
     """Check hosted intelligence env configuration without ever exposing secret values."""
     if not live:
@@ -433,9 +195,6 @@ def run_benchmarks(iterations: int = 1000, live: bool = False) -> dict[str, Any]
         "benchmarks": {
             "s0_fast_path": _bench_s0_fast_path(n),
             "constitution_airlock_scan": _bench_constitution_airlock_scan(n),
-            "frontier_speculative": _bench_frontier_speculative(),
-            "frontier_distill": _bench_frontier_distill(),
-            "frontier_visualize": _bench_frontier_visualize(),
         },
         "live_probe": _run_live_probe(live),
     }

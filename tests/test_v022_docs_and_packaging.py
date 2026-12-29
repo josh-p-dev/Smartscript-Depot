@@ -11,12 +11,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 CORE_CLASS_EXPORTS = (
     "Depot",
     "Comb",
-    "Pipe",
-    "FanOut",
-    "Fallback",
 )
 
 CORE_FUNC_EXPORTS = (
+    "Pipe",
+    "FanOut",
+    "Fallback",
     "compile_expr",
     "explain_pack",
     "verify_manifest_static",
