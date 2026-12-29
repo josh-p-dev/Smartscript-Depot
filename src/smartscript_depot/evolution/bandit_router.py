@@ -18,17 +18,17 @@ from typing import Any, Literal
 from smartscript_depot.core.verdicts import ConstitutionalVerdictV1, SmartScriptRunReceipt
 
 __all__ = [
-    "BanditPolicy",
     "BanditArmDecision",
-    "RewardWeights",
-    "dot",
-    "mat_vec_mul",
-    "identity_matrix",
-    "solve_linear_system",
-    "sherman_morrison_update",
-    "cholesky_decompose",
-    "extract_reward_from_receipt",
+    "BanditPolicy",
     "ContextualBanditRouter",
+    "RewardWeights",
+    "cholesky_decompose",
+    "dot",
+    "extract_reward_from_receipt",
+    "identity_matrix",
+    "mat_vec_mul",
+    "sherman_morrison_update",
+    "solve_linear_system",
 ]
 
 BanditPolicy = Literal["linucb", "thompson_nig", "thompson_beta"]

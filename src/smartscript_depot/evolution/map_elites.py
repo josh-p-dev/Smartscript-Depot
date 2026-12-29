@@ -205,15 +205,7 @@ def _step_to_dag_node_and_expr(step: GeneStep) -> tuple[DagNode, dict[str, Any]]
             "op": "fence",
             "variant": str(step.params.get("variant", "airlock")),
         }
-    elif step.op == "speculate":
-        kind = "embedded_s2"
-        expr = {
-            "op": "invoke",
-            "kind": "local",
-            "target": step.step_id,
-            "effect_row": step.effect_row,
-        }
-    elif step.op == "race":
+    elif step.op in ("speculate", "race"):
         kind = "embedded_s2"
         expr = {
             "op": "invoke",
