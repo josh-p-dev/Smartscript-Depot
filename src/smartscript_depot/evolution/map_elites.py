@@ -5,7 +5,6 @@ from __future__ import annotations
 import bisect
 import copy
 import graphlib
-import hashlib
 import random
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -16,15 +15,21 @@ from smartscript_depot.constitution.kernel import (
     check_airlock,
     detect_prompt_injection,
 )
-from smartscript_depot.core.algebra import VALID_EFFECT_ROWS
+from smartscript_depot.core.canonical import canonical_json_bytes, sha256_canonical
 from smartscript_depot.core.dag import DagManifest, DagNode
-from smartscript_depot.core.verdicts import canonical_json_dumps
+from smartscript_depot.core.effects import (
+    CANONICAL_EFFECTS,
+    VALID_EFFECT_ROWS,
+    normalize_effect_row,
+)
 
 __all__ = [
     "ALLOWED_MUTATION_OPS",
+    "CANONICAL_EFFECTS",
     "DEFAULT_COST_BINS",
     "DEFAULT_LATENCY_BINS",
     "DEFAULT_SAFETY_BINS",
+    "VALID_EFFECT_ROWS",
     "ArchiveCell",
     "BehaviorDescriptor",
     "DagGenome",
@@ -291,8 +296,7 @@ class DagGenome:
             }
             for step in self.steps
         ]
-        encoded = canonical_json_dumps(normalized).encode("utf-8")
-        return hashlib.sha256(encoded).hexdigest()
+        return sha256_canonical(normalized)
 
     def to_dag_manifest(self, manifest_id: str | None = None) -> DagManifest:
         """Compile this genome into an executable smartscript.v2.1 DagManifest."""
@@ -470,7 +474,7 @@ class ArchiveCell:
 
 def _check_airlock_and_injection(label: str, payload: Any, reasons: list[str]) -> None:
     """Run fail-closed airlock and prompt-injection checks on canonical JSON."""
-    serialized = canonical_json_dumps(payload)
+    serialized = canonical_json_bytes(payload).decode("utf-8")
     try:
         check_airlock(serialized)
     except AirlockViolationError as exc:
@@ -580,10 +584,11 @@ def validate_genome_invariants(
         elif not seen_airlock:
             reasons.append("budget requires an airlock fence step")
 
+    effect_union = normalize_effect_row(effects) if not reasons else frozenset(effects)
     return InvariantCheckResult(
         valid=len(reasons) == 0,
         reasons=tuple(reasons),
-        effect_union=frozenset(effects),
+        effect_union=effect_union,
     )
 
 

@@ -8,7 +8,6 @@ in-process hot cache, and cryptographic inclusion proof verification.
 from __future__ import annotations
 
 import json
-import re
 import sqlite3
 import threading
 import types
@@ -19,10 +18,11 @@ from pathlib import Path
 from typing import Any, Literal, Self
 
 from smartscript_depot.constitution.kernel import (
+    AirlockScrubber,
     AirlockViolationError,  # noqa: F401
-    check_airlock,
 )
-from smartscript_depot.core.mixins import AirgapSafeMixin
+from smartscript_depot.core.canonical import canonical_json_str
+from smartscript_depot.core.effects import SIDE_EFFECT_ROWS, is_pure_read_only
 from smartscript_depot.ledger.merkle import (
     ExecutionMerkleDAG,
     MerkleInclusionProof,
@@ -35,7 +35,6 @@ from smartscript_depot.ledger.merkle import (
     verify_inclusion_proof,
 )
 
-SIDE_EFFECT_ROWS: frozenset[str] = frozenset({"fs_write", "net", "process"})
 MEMOIZABLE_EFFECT_ROWS: frozenset[str] = frozenset({"pure", "read_only"})
 
 _SIDE_EFFECT_PREFIXES: tuple[str, ...] = (
@@ -46,53 +45,13 @@ _SIDE_EFFECT_PREFIXES: tuple[str, ...] = (
     "exec:",
     "shell:",
     "mut:",
+    "secret:",
+    "secret_access:",
 )
-
-_SHORT_SECRET_RE = re.compile(r"(?i)(?:sk-|ghp_|gho_|xoxb-|aiza|akia)[A-Za-z0-9_\-]*")
-_WIN_HOME_RE = re.compile(r"(?i)[a-z]:\\+users\\+[^\\/\s\"']*")
-_POSIX_HOME_RE = re.compile(r"(?i)/(?:users|home)/[^/\s\"']*")
 
 
 class LedgerTamperError(MerkleIntegrityError):
     """Raised when persisted SQLite ledger rows fail cryptographic integrity checks."""
-
-
-def _redact_string(text: str) -> str:
-    redacted = AirgapSafeMixin.redact_text(text)
-    redacted = _SHORT_SECRET_RE.sub("[REDACTED_SECRET]", redacted)
-    redacted = _WIN_HOME_RE.sub("<HOME>", redacted)
-    redacted = _POSIX_HOME_RE.sub("<HOME>", redacted)
-    return redacted
-
-
-def _redact_recursive(value: Any) -> Any:
-    if isinstance(value, str):
-        return _redact_string(value)
-    if isinstance(value, dict):
-        return {
-            (_redact_string(k) if isinstance(k, str) else k): _redact_recursive(v)
-            for k, v in value.items()
-        }
-    if isinstance(value, list):
-        return [_redact_recursive(item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_redact_recursive(item) for item in value)
-    return value
-
-
-def _check_airlock_recursive(value: Any) -> None:
-    if isinstance(value, str):
-        check_airlock(value)
-        return
-    if isinstance(value, Mapping):
-        for k, v in value.items():
-            if isinstance(k, str):
-                check_airlock(k)
-            _check_airlock_recursive(v)
-        return
-    if isinstance(value, (list, tuple)):
-        for item in value:
-            _check_airlock_recursive(item)
 
 
 def scrub_for_persistence(
@@ -104,20 +63,20 @@ def scrub_for_persistence(
 
     In ``mode="reject"``, raises :class:`AirlockViolationError` on any violation.
     In ``mode="redact"``, recursively redacts strings (including dict keys) and
-    performs a final fail-closed :func:`check_airlock` verification.
+    performs a final fail-closed airlock verification.
     """
     if mode not in ("redact", "reject"):
         raise ValueError(f"Invalid airlock mode {mode!r}; expected 'redact' or 'reject'")
 
+    scrubber = AirlockScrubber()
     if mode == "reject":
-        _check_airlock_recursive(value)
-        check_airlock(json.dumps(value, sort_keys=True, default=str))
+        scrubber.assert_clean(value)
+        scrubber.assert_clean(json.dumps(value, sort_keys=True, default=str))
         return value
 
-    scrubbed = _redact_recursive(value)
-    if isinstance(scrubbed, str):
-        check_airlock(scrubbed)
-    check_airlock(json.dumps(scrubbed, sort_keys=True, default=str))
+    scrubbed = scrubber.scrub_value(value)
+    scrubber.assert_clean(scrubbed)
+    scrubber.assert_clean(json.dumps(scrubbed, sort_keys=True, default=str))
     return scrubbed
 
 
@@ -128,11 +87,19 @@ def is_memoizable(
 ) -> bool:
     """Return ``True`` iff an operation with *effect_row* may be safely memoized.
 
+    Steps involving ``secret_access`` (or ``secret:`` / ``secret_access:`` prefixes)
+    are NEVER memoized, even when ``idempotent is True``.
     Side-effecting operations (``fs_write``, ``net``, ``process``, and their
     prefixed variants) are NEVER memoized unless ``idempotent is True``.
     Unknown effects fail closed to ``bool(idempotent)``.
     """
     normalized = normalize_effect_row(effect_row)
+    for eff in normalized:
+        lowered = str(eff).strip().lower()
+        if lowered == "secret_access" or lowered.startswith(("secret:", "secret_access:")):
+            return False
+    if is_pure_read_only(normalized):
+        return True
     for eff in normalized:
         lowered = str(eff).strip().lower()
         if lowered in SIDE_EFFECT_ROWS or lowered.startswith(_SIDE_EFFECT_PREFIXES):
@@ -151,7 +118,7 @@ def _utc_now_iso() -> str:
 
 
 def _canonical_json(value: Any) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+    return canonical_json_str(value)
 
 
 @dataclass(frozen=True)

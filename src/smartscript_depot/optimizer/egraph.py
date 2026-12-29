@@ -15,16 +15,36 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from smartscript_depot.core.effects import (
+    CANONICAL_EFFECTS,
+    VALID_EFFECT_ROWS,
+    join_effects,
+    normalize_effect_row,
+)
+from smartscript_depot.core.effects import (
+    is_pure_read_only as _core_is_pure_read_only,
+)
+
 EClassId = int
 Subst = dict[str, EClassId]
-
-VALID_EFFECT_ROWS: frozenset[str] = frozenset({"read_only", "fs_write", "net", "process"})
 
 _READ_ONLY_OPS: frozenset[str] = frozenset(
     {"encode", "decode", "structurize", "identity", "cse_ref", "fence", "resolve"}
 )
 _COMBINATOR_OPS: frozenset[str] = frozenset(
-    {"pipe", "fanout", "map", "filter", "branch", "recurse", "compose", "partial"}
+    {
+        "pipe",
+        "fanout",
+        "map",
+        "filter",
+        "branch",
+        "recurse",
+        "compose",
+        "partial",
+        "fallback",
+        "race",
+        "speculate",
+    }
 )
 
 
@@ -266,7 +286,7 @@ class SaturationReport:
 
 def is_pure_read_only(effects: frozenset[str]) -> bool:
     """Return True iff the effect row contains at most `read_only` effects."""
-    return effects <= frozenset({"read_only"})
+    return _core_is_pure_read_only(effects)
 
 
 def _effect_rank(effects: frozenset[str]) -> tuple[int, int, tuple[str, ...]]:
@@ -278,67 +298,66 @@ def _choose_minimal_effect_row(a: frozenset[str], b: frozenset[str]) -> frozense
     return a if _effect_rank(a) <= _effect_rank(b) else b
 
 
+def _has_secret_access_attr(attrs: Mapping[str, Any]) -> bool:
+    return (
+        attrs.get("secret_access") is True
+        or attrs.get("secret") is True
+        or bool(attrs.get("secret_key"))
+        or bool(attrs.get("secret_ref"))
+    )
+
+
 def infer_node_effect_row(
     node: ENode,
     child_effects: Sequence[frozenset[str]] = (),
 ) -> frozenset[str]:
     """Infer the effect row of an E-Node given its children's effect rows."""
     attrs = node.attr_dict()
+    has_secret = _has_secret_access_attr(attrs)
     explicit = attrs.get("effect_row")
     if explicit is not None:
         if isinstance(explicit, str):
             cleaned = explicit.strip()
             if cleaned:
-                return frozenset({cleaned})
+                eff = normalize_effect_row(cleaned)
+                return join_effects(eff, "secret_access") if has_secret else eff
         elif isinstance(explicit, Iterable) and not isinstance(explicit, (bytes, bytearray)):
-            parsed = frozenset(str(x).strip() for x in explicit if str(x).strip())
+            parsed = [str(x).strip() for x in explicit if str(x).strip()]
             if parsed:
-                return parsed
+                eff = normalize_effect_row(parsed)
+                return join_effects(eff, "secret_access") if has_secret else eff
 
     op = node.op.strip().lower()
 
     if op in _READ_ONLY_OPS:
-        return frozenset({"read_only"})
-
-    if op == "fused_s0":
-        merged: set[str] = {"read_only"}
-        for eff in child_effects:
-            merged.update(eff)
-        return frozenset(merged)
-
-    if op == "store":
+        base_eff: frozenset[str] = frozenset({"read_only"})
+    elif op == "fused_s0":
+        base_eff = join_effects("read_only", *child_effects)
+    elif op == "store":
         default_store_op = "put" if "target" in attrs and "key" not in attrs else "get"
         store_op = str(attrs.get("store_op") or attrs.get("variant") or default_store_op).strip().lower()
         if store_op == "get" or attrs.get("scope") == "cse_ephemeral":
-            return frozenset({"read_only"})
-        return frozenset({"fs_write"})
-
-    if op == "judge":
-        if attrs.get("local_only"):
-            return frozenset({"read_only"})
-        return frozenset({"read_only", "net"})
-
-    if op == "invoke":
+            base_eff = frozenset({"read_only"})
+        else:
+            base_eff = frozenset({"fs_write"})
+    elif op == "judge":
+        base_eff = frozenset({"read_only"}) if attrs.get("local_only") else frozenset({"net"})
+    elif op == "invoke":
         kind = str(attrs.get("kind", "local")).strip().lower()
         if kind == "process":
-            return frozenset({"process"})
-        if kind == "http":
-            return frozenset({"net"})
-        if kind == "local":
-            if attrs.get("pure") is True:
-                return frozenset({"read_only"})
-            return frozenset({"fs_write"})
-        return frozenset({"fs_write"})
+            base_eff = frozenset({"process"})
+        elif kind == "http":
+            base_eff = frozenset({"net"})
+        elif kind == "local":
+            base_eff = frozenset({"read_only"}) if attrs.get("pure") is True else frozenset({"fs_write"})
+        else:
+            base_eff = frozenset({"fs_write"})
+    elif op in _COMBINATOR_OPS:
+        base_eff = join_effects(*child_effects) if child_effects else frozenset({"read_only"})
+    else:
+        base_eff = frozenset({"fs_write"})
 
-    if op in _COMBINATOR_OPS:
-        if not child_effects:
-            return frozenset({"read_only"})
-        merged_comb: set[str] = set()
-        for eff in child_effects:
-            merged_comb.update(eff)
-        return frozenset(merged_comb) if merged_comb else frozenset({"read_only"})
-
-    return frozenset({"fs_write"})
+    return join_effects(base_eff, "secret_access") if has_secret else base_eff
 
 
 def _is_expr_mapping(obj: Any) -> bool:
@@ -401,6 +420,38 @@ def infer_expr_effect_row(expr: Mapping[str, Any]) -> frozenset[str]:
         target = expr.get("fn") or expr.get("target") or expr.get("body")
         if _is_expr_mapping(target):
             child_exprs.append(target)
+    elif op == "fallback":
+        primary = expr.get("primary") or expr.get("left")
+        fb = expr.get("fallback") or expr.get("right")
+        if isinstance(primary, Mapping):
+            child_exprs.append(primary)
+        if isinstance(fb, Mapping):
+            child_exprs.append(fb)
+        if not child_exprs:
+            arms = expr.get("arms") or expr.get("steps") or expr.get("children")
+            if isinstance(arms, list):
+                child_exprs.extend(a for a in arms if isinstance(a, Mapping))
+    elif op == "race":
+        arms = (
+            expr.get("arms")
+            or expr.get("branches")
+            or expr.get("candidates")
+            or expr.get("children")
+        )
+        if isinstance(arms, list) and arms:
+            child_exprs.extend(a for a in arms if isinstance(a, Mapping))
+        else:
+            if isinstance(expr.get("left"), Mapping):
+                child_exprs.append(expr["left"])
+            if isinstance(expr.get("right"), Mapping):
+                child_exprs.append(expr["right"])
+    elif op == "speculate":
+        fast_arm = expr.get("fast_arm") or expr.get("fast")
+        deep_arm = expr.get("deep_arm") or expr.get("deep")
+        if isinstance(fast_arm, Mapping):
+            child_exprs.append(fast_arm)
+        if isinstance(deep_arm, Mapping):
+            child_exprs.append(deep_arm)
 
     child_effects = [infer_expr_effect_row(c) for c in child_exprs]
     node_attrs = {k: v for k, v in expr.items() if k != "op"}
@@ -799,6 +850,55 @@ class EGraph:
                 extra["target"] = target
             return self.add(ENode("partial", (), freeze_attrs(extra)))
 
+        if op == "fallback":
+            primary = expr_dict.get("primary") or expr_dict.get("left")
+            fb = expr_dict.get("fallback") or expr_dict.get("right")
+            extra = {
+                k: v
+                for k, v in expr_dict.items()
+                if k not in ("op", "primary", "fallback", "left", "right")
+            }
+            if isinstance(primary, Mapping) and isinstance(fb, Mapping):
+                lhs = self.add_expr(primary)
+                rhs = self.add_expr(fb)
+                return self.add(ENode("fallback", (lhs, rhs), freeze_attrs(extra)))
+            raise ValueError("fallback expression requires 'primary'/'fallback' or 'left'/'right'")
+
+        if op == "race":
+            extra = {
+                k: v
+                for k, v in expr_dict.items()
+                if k not in ("op", "arms", "branches", "candidates", "children", "left", "right")
+            }
+            arms = (
+                expr_dict.get("arms")
+                or expr_dict.get("branches")
+                or expr_dict.get("candidates")
+                or expr_dict.get("children")
+            )
+            if isinstance(arms, list) and arms:
+                child_ids = tuple(self.add_expr(a) for a in arms)
+                return self.add(ENode("race", child_ids, freeze_attrs(extra)))
+            if "left" in expr_dict and "right" in expr_dict:
+                lhs = self.add_expr(expr_dict["left"])
+                rhs = self.add_expr(expr_dict["right"])
+                return self.add(ENode("race", (lhs, rhs), freeze_attrs(extra)))
+            raise ValueError("race expression requires 'arms'/'branches'/'candidates' or 'left'/'right'")
+
+        if op == "speculate":
+            fast_arm = expr_dict.get("fast_arm") or expr_dict.get("fast")
+            deep_arm = expr_dict.get("deep_arm") or expr_dict.get("deep")
+            extra = {
+                k: v
+                for k, v in expr_dict.items()
+                if k not in ("op", "fast_arm", "fast", "deep_arm", "deep")
+            }
+            if isinstance(fast_arm, Mapping) and isinstance(deep_arm, Mapping):
+                fast_id = self.add_expr(fast_arm)
+                deep_id = self.add_expr(deep_arm)
+                return self.add(ENode("speculate", (fast_id, deep_id), freeze_attrs(extra)))
+            raise ValueError("speculate expression requires 'fast_arm'/'fast' and 'deep_arm'/'deep'")
+
         # Leaf ops: invoke, resolve, encode, decode, judge, structurize, store, fence, identity, etc.
         leaf_attrs = {k: v for k, v in expr_dict.items() if k != "op"}
         return self.add(ENode(op, (), freeze_attrs(leaf_attrs)))
@@ -927,6 +1027,26 @@ class EGraph:
                     out["target"] = self._to_expr_rec(node.children[0], best_nodes, visiting)
                 return out
 
+            if op == "fallback":
+                primary_expr = self._to_expr_rec(node.children[0], best_nodes, visiting)
+                fb_expr = self._to_expr_rec(node.children[1], best_nodes, visiting)
+                out = {"op": "fallback", "primary": primary_expr, "fallback": fb_expr}
+                out.update(clean_attrs)
+                return out
+
+            if op == "race":
+                arms_expr = [self._to_expr_rec(c, best_nodes, visiting) for c in node.children]
+                out = {"op": "race", "arms": arms_expr}
+                out.update(clean_attrs)
+                return out
+
+            if op == "speculate":
+                fast_expr = self._to_expr_rec(node.children[0], best_nodes, visiting)
+                deep_expr = self._to_expr_rec(node.children[1], best_nodes, visiting)
+                out = {"op": "speculate", "fast_arm": fast_expr, "deep_arm": deep_expr}
+                out.update(clean_attrs)
+                return out
+
             out = {"op": op}
             out.update(clean_attrs)
             return out
@@ -935,9 +1055,18 @@ class EGraph:
 
     def from_comb(self, comb: Any) -> EClassId:
         """Ingest a `Comb` object into the E-Graph."""
+        if isinstance(comb, Mapping) and "op" in comb:
+            return self.add_expr(comb)
         expr_dict = getattr(comb, "_expr_dict", None)
-        if isinstance(expr_dict, Mapping):
+        if isinstance(expr_dict, Mapping) and "op" in expr_dict:
             return self.add_expr(expr_dict)
+        to_expr_fn = getattr(comb, "to_expr", None)
+        if callable(to_expr_fn):
+            candidate = to_expr_fn()
+            if isinstance(candidate, Mapping) and "op" in candidate:
+                cand_op = str(candidate.get("op", "")).strip().lower()
+                if len(candidate) > 1 or cand_op not in _COMBINATOR_OPS:
+                    return self.add_expr(candidate)
         op = str(getattr(comb, "op", "invoke"))
         meta = getattr(comb, "meta", None)
         attrs: dict[str, Any] = {}
@@ -1102,6 +1231,7 @@ class EGraph:
 
 
 __all__ = [
+    "CANONICAL_EFFECTS",
     "VALID_EFFECT_ROWS",
     "EClass",
     "EClassId",

@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from smartscript_depot.constitution.kernel import (
-    AirlockViolationError,
+    AirlockScrubber,
     canonical_json_bytes,
     check_airlock,
 )
@@ -34,7 +34,6 @@ from smartscript_depot.context.obsidian_store import (
     extract_tags,
     parse_frontmatter,
 )
-from smartscript_depot.core.mixins import AirgapSafeMixin
 
 SCHEMA_VERSION = "knowledge_cone_receipt.v1"
 
@@ -43,12 +42,6 @@ _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 _WIKILINK_RE = re.compile(r"\[\[([^\[\]\n]+)\]\]")
 _H1_RE = re.compile(r"^#\s+(.+?)\s*$", re.MULTILINE)
 _WORD_RE = re.compile(r"[a-z0-9]+")
-
-_AIRLOCK_SECRET_RE = re.compile(
-    r"(?i)(?:sk-|ghp_|aiza|gho_|xoxb-|akia)[A-Za-z0-9_\-]*"
-)
-_AIRLOCK_WIN_PATH_RE = re.compile(r"(?i)[A-Za-z]:\\users\\[^\s\"'<>|]*")
-_AIRLOCK_POSIX_PATH_RE = re.compile(r"(?i)/(?:users|home)/[^\s\"'<>|]*")
 
 
 def _normalize_rel_path(path: str) -> str:
@@ -259,17 +252,11 @@ def parse_wikilink_refs(text: str) -> tuple[WikilinkRef, ...]:
 
 def scrub_airlock_text(text: str) -> tuple[str, bool]:
     """Check *text* against the airlock and deterministically redact violations."""
-    try:
-        check_airlock(text)
+    scrubber = AirlockScrubber()
+    if not scrubber.find_violations(text):
         return text, False
-    except AirlockViolationError:
-        pass
-
-    scrubbed = AirgapSafeMixin.redact_text(text)
-    scrubbed = _AIRLOCK_SECRET_RE.sub("[REDACTED_SECRET]", scrubbed)
-    scrubbed = _AIRLOCK_WIN_PATH_RE.sub("<HOME>", scrubbed)
-    scrubbed = _AIRLOCK_POSIX_PATH_RE.sub("<HOME>", scrubbed)
-    check_airlock(scrubbed)
+    scrubbed = scrubber.scrub_text(text)
+    scrubber.assert_clean(scrubbed)
     return scrubbed, True
 
 

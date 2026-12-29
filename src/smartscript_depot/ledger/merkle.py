@@ -10,12 +10,17 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import hmac
-import json
 import math
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import PurePath
 from typing import Any, Literal
+
+from smartscript_depot.core.canonical import (
+    canonical_json_bytes,
+    canonical_json_str,
+    sha256_canonical,
+)
 
 MERKLE_SCHEMA_VERSION = "merkle_dag.v1"
 MERKLE_PROOF_SCHEMA_VERSION = "merkle_proof.v1"
@@ -72,16 +77,6 @@ def normalize_effect_row(effect_row: Sequence[str] | str | None) -> tuple[str, .
     return tuple(sorted(cleaned))
 
 
-def _canonical_json_str(normalized: Any) -> str:
-    return json.dumps(
-        normalized,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-        allow_nan=False,
-    )
-
-
 def _normalize_for_canonical(value: Any) -> Any:
     if value is None or isinstance(value, (bool, int, str)):
         return value
@@ -97,7 +92,7 @@ def _normalize_for_canonical(value: Any) -> Any:
         return {str(k): _normalize_for_canonical(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
     if isinstance(value, (set, frozenset)):
         normalized_items = [_normalize_for_canonical(item) for item in value]
-        normalized_items.sort(key=_canonical_json_str)
+        normalized_items.sort(key=canonical_json_str)
         return normalized_items
     if isinstance(value, (list, tuple)):
         return [_normalize_for_canonical(item) for item in value]
@@ -111,14 +106,14 @@ def _normalize_for_canonical(value: Any) -> Any:
 
 def canonical_bytes(value: Any) -> bytes:
     """Serialize any supported Python value to deterministic UTF-8 canonical JSON bytes."""
-    normalized = _normalize_for_canonical(value)
-    return _canonical_json_str(normalized).encode("utf-8")
+    return canonical_json_bytes(_normalize_for_canonical(value))
 
 
 def sha256_digest(value: Any) -> str:
     """Return 64-character lowercase hex SHA-256 digest of bytes or canonicalized value."""
-    raw = bytes(value) if isinstance(value, (bytes, bytearray)) else canonical_bytes(value)
-    return hashlib.sha256(raw).hexdigest()
+    if isinstance(value, (bytes, bytearray)):
+        return hashlib.sha256(bytes(value)).hexdigest()
+    return sha256_canonical(_normalize_for_canonical(value))
 
 
 def hash_merkle_leaf(payload: Any) -> str:

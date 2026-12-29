@@ -12,9 +12,17 @@ from dataclasses import dataclass
 from typing import Any
 
 from smartscript_depot.core.dag import DagManifest
-
-CANONICAL_EFFECTS: frozenset[str] = frozenset(
-    {"read_only", "fs_write", "net", "process", "secret_access"}
+from smartscript_depot.core.effects import (
+    CANONICAL_EFFECTS,
+)
+from smartscript_depot.core.effects import (
+    is_effect_subtype as _core_is_effect_subtype,
+)
+from smartscript_depot.core.effects import (
+    join_effects as _core_join_effects,
+)
+from smartscript_depot.core.effects import (
+    normalize_effect_row as _core_normalize_effect_row,
 )
 
 EFFECT_PRIVILEGE_RANK: dict[str, int] = {
@@ -235,43 +243,26 @@ def _iter_raw_tags(effects: Iterable[str] | str | None) -> list[str]:
 
 def normalize_effect_row(effects: Iterable[str] | str | None) -> frozenset[str]:
     """Normalize a string or iterable of effect tags into a canonical effect row."""
-    canonical: set[str] = set()
-    for raw in _iter_raw_tags(effects):
-        mapped = normalize_effect_tag(raw)
-        if mapped is not None:
-            canonical.add(mapped)
-    non_read = canonical - {"read_only"}
-    if non_read:
-        return frozenset(non_read)
-    return frozenset({"read_only"})
+    mapped = [
+        tag
+        for raw in _iter_raw_tags(effects)
+        if (tag := normalize_effect_tag(raw)) is not None
+    ]
+    return _core_normalize_effect_row(mapped)
 
 
 def join_effects(*rows: Iterable[str]) -> frozenset[str]:
     """Lattice join over one or more effect rows."""
-    acc: set[str] = set()
-    for row in rows:
-        if row is None:
-            continue
-        if isinstance(row, str):
-            mapped = normalize_effect_tag(row)
-            if mapped is not None:
-                acc.add(mapped)
-        else:
-            for tag in row:
-                mapped = normalize_effect_tag(tag)
-                if mapped is not None:
-                    acc.add(mapped)
-    non_read = acc - {"read_only"}
-    if non_read:
-        return frozenset(non_read)
-    return frozenset({"read_only"})
+    normalized_rows = [normalize_effect_row(row) for row in rows if row is not None]
+    return _core_join_effects(*normalized_rows)
 
 
 def is_effect_subtype(inferred: Iterable[str], allowed: Iterable[str]) -> bool:
     """Return True iff *inferred* is a sound subtype of *allowed* in the effect lattice."""
-    inferred_row = normalize_effect_row(inferred)
-    allowed_row = normalize_effect_row(allowed)
-    return (inferred_row - {"read_only"}) <= allowed_row
+    return _core_is_effect_subtype(
+        normalize_effect_row(inferred),
+        normalize_effect_row(allowed),
+    )
 
 
 def _escalated_effects(inferred: frozenset[str], allowed: frozenset[str]) -> tuple[str, ...]:
