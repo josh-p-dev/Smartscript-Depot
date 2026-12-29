@@ -37,7 +37,7 @@ def _try_build_router() -> Any:
         from smartscript_depot.config.router import CapabilityRouter
 
         return CapabilityRouter()
-    except Exception:  # noqa: BLE001
+    except Exception:
         return None
 
 
@@ -83,7 +83,7 @@ def _extract_manifest_id(target: Any) -> str:
 class Depot:
     """Progressive-disclosure facade unifying all SmartScript-Depot capabilities."""
 
-    def __init__(  # noqa: PLR0913
+    def __init__(
         self,
         *,
         registry: PackRegistry | None = None,
@@ -451,7 +451,7 @@ class Depot:
         async for event in async_comb.astream(payload, async_ctx):
             yield event
 
-    def verify(  # noqa: PLR0913
+    def verify(
         self,
         target: Any,
         *,
@@ -521,7 +521,7 @@ class Depot:
             fuel=fuel,
         )
 
-    def distill(  # noqa: PLR0913
+    def distill(
         self,
         traces: str | Path | Sequence[Any],
         *,
@@ -560,7 +560,7 @@ class Depot:
         resolved_pack_id = pack_id or f"distilled/{motifs[0].motif_id[:12]}"
         return compile_motif_to_manifest(motifs[0], pack_id=resolved_pack_id)
 
-    def replay(  # noqa: PLR0913
+    def replay(
         self,
         run_id: str,
         fork_step: int,
@@ -629,7 +629,7 @@ class Depot:
             if owned:
                 store.close()
 
-    def blame(  # noqa: PLR0913
+    def blame(
         self,
         run_id: str,
         *,

@@ -248,16 +248,16 @@ def test_issue24_dynamic_namespace_discovery() -> None:
     discovered_namespaces = {entry["namespace"] for entry in packs}
 
     for ns in EXPECTED_BUNDLED_NAMESPACES:
-        assert ns in discovered_namespaces, f"Missing bundled namespace: {ns}"  # noqa: S101
+        assert ns in discovered_namespaces, f"Missing bundled namespace: {ns}"
 
     for ns in NON_LEGACY_NAMESPACES:
         ns_packs = [p for p in packs if p["namespace"] == ns]
-        assert ns_packs, f"Expected at least one pack in namespace {ns}"  # noqa: S101
+        assert ns_packs, f"Expected at least one pack in namespace {ns}"
         sample_uri = ns_packs[0]["uri"]
         resolved_path = registry.resolve_uri(sample_uri)
-        assert resolved_path.is_file()  # noqa: S101
+        assert resolved_path.is_file()
         manifest = registry.load_manifest(sample_uri)
-        assert manifest.id  # noqa: S101
+        assert manifest.id
 
 
 def test_issue24_entry_point_plugin_discovery_and_cli(
@@ -310,22 +310,22 @@ def test_issue24_entry_point_plugin_discovery_and_cli(
 
     registry = PackRegistry()
     uris = {entry["uri"] for entry in registry.list_packs()}
-    assert "depot://acme/custom-pack" in uris  # noqa: S101
+    assert "depot://acme/custom-pack" in uris
 
-    assert depot_cli.main(["list", "--json"]) == 0  # noqa: S101
+    assert depot_cli.main(["list", "--json"]) == 0
     list_payload = json.loads(capsys.readouterr().out)
-    assert any(  # noqa: S101
+    assert any(
         p["uri"] == "depot://acme/custom-pack" for p in list_payload["packs"]
     )
 
-    assert depot_cli.main(["inspect", "depot://acme/custom-pack", "--json"]) == 0  # noqa: S101
+    assert depot_cli.main(["inspect", "depot://acme/custom-pack", "--json"]) == 0
     inspect_payload = json.loads(capsys.readouterr().out)
-    assert inspect_payload["id"] == "acme/custom-pack"  # noqa: S101
+    assert inspect_payload["id"] == "acme/custom-pack"
 
-    assert depot_cli.main(["run", "depot://acme/custom-pack", "--json"]) == 0  # noqa: S101
+    assert depot_cli.main(["run", "depot://acme/custom-pack", "--json"]) == 0
     run_payload = json.loads(capsys.readouterr().out)
-    assert run_payload["status"] == "ok"  # noqa: S101
-    assert run_payload["script_id"] == "acme/custom-pack"  # noqa: S101
+    assert run_payload["status"] == "ok"
+    assert run_payload["script_id"] == "acme/custom-pack"
 
 
 # ---------------------------------------------------------------------------
@@ -341,19 +341,19 @@ def _verify_conformal_gate_step() -> None:
     for _ in range(4):
         gate.observe_outcome(0.90, 1)
     gate_res = gate({"text": "hello"}, ExecContext())
-    assert gate_res.ok is True  # noqa: S101
-    assert isinstance(gate_res.value, dict)  # noqa: S101
-    assert gate_res.value["decision"] in {"ACCEPT", "REJECT", "ESCALATE", "HOLD"}  # noqa: S101
-    assert gate_res.value["receipt"]["decision"] == gate_res.value["decision"]  # noqa: S101
+    assert gate_res.ok is True
+    assert isinstance(gate_res.value, dict)
+    assert gate_res.value["decision"] in {"ACCEPT", "REJECT", "ESCALATE", "HOLD"}
+    assert gate_res.value["receipt"]["decision"] == gate_res.value["decision"]
 
 
 def _verify_studio_health(depot: Depot) -> None:
     server = depot.studio(port=0, start=True)
     try:
-        with urllib.request.urlopen(f"{server.url}/api/health", timeout=5) as resp:  # noqa: S310
-            assert resp.status == HTTP_OK  # noqa: S101
+        with urllib.request.urlopen(f"{server.url}/api/health", timeout=5) as resp:
+            assert resp.status == HTTP_OK
             health_body = json.loads(resp.read().decode("utf-8"))
-            assert "ok" in health_body or "status" in health_body  # noqa: S101
+            assert "ok" in health_body or "status" in health_body
     finally:
         server.stop()
 
@@ -372,25 +372,25 @@ def test_full_closed_loop_cognitive_algebra_e2e(tmp_path: Path) -> None:
             pack_id="depot://distilled/e2e-loop",
             min_occurrences=3,
         )
-        assert compiled is not None  # noqa: S101
-        assert compiled.manifest is not None  # noqa: S101
-        assert compiled.manifest["schema_version"] == "smartscript.v2.1"  # noqa: S101
+        assert compiled is not None
+        assert compiled.manifest is not None
+        assert compiled.manifest["schema_version"] == "smartscript.v2.1"
 
         run_receipt = DagExecutor(registry=depot.registry).execute(
             DagManifest.from_dict(compiled.manifest),
             context={"text": "hello"},
         )
-        assert run_receipt.status == "ok"  # noqa: S101
+        assert run_receipt.status == "ok"
 
         # 2. Static verification
         proof = depot.verify(compiled.manifest)
-        assert proof.ok is True  # noqa: S101
-        assert proof.certificate.verified is True  # noqa: S101
+        assert proof.ok is True
+        assert proof.certificate.verified is True
 
         # 3. E-Graph optimization
         opt = depot.optimize(compiled.manifest, profile="balanced")
-        assert opt.verify_digest() is True  # noqa: S101
-        assert opt.accepted is True  # noqa: S101
+        assert opt.verify_digest() is True
+        assert opt.accepted is True
 
         # 4. Conformal calibrated gating
         _verify_conformal_gate_step()
@@ -407,25 +407,25 @@ def test_full_closed_loop_cognitive_algebra_e2e(tmp_path: Path) -> None:
             ]
 
         events = asyncio.run(_collect_stream())
-        assert events  # noqa: S101
-        assert all(isinstance(ev, StreamEventV1) for ev in events)  # noqa: S101
+        assert events
+        assert all(isinstance(ev, StreamEventV1) for ev in events)
 
         # 6. Merkle ledger record + Time-travel replay
-        assert depot.ledger is not None  # noqa: S101
+        assert depot.ledger is not None
         failing_run_id = _record_failing_ledger_run(depot.ledger, "run-e2e-loop-1")
         diff = depot.replay(failing_run_id, fork_step=1, override={"x": 99, "ok": True})
-        assert diff.verify_signature() is True  # noqa: S101
-        assert diff.prefix_inclusion_proofs  # noqa: S101
+        assert diff.verify_signature() is True
+        assert diff.prefix_inclusion_proofs
 
         # 7. Causal blame attribution
         blame = depot.blame(failing_run_id)
-        assert blame.verify() is True  # noqa: S101
-        assert blame.ranked_attributions  # noqa: S101
+        assert blame.verify() is True
+        assert blame.ranked_attributions
 
         # 8. MAP-Elites evolution
         evo = depot.evolve(compiled.manifest, generations=2, offspring_per_gen=2)
-        assert evo.verify_digest() is True  # noqa: S101
-        assert evo.archive_size >= 1  # noqa: S101
+        assert evo.verify_digest() is True
+        assert evo.archive_size >= 1
 
         # 9. Studio HTTP /api/health
         _verify_studio_health(depot)
@@ -433,13 +433,13 @@ def test_full_closed_loop_cognitive_algebra_e2e(tmp_path: Path) -> None:
         # 10. Knowledge graph cone retrieval
         vkg = depot.graph(vault_dir)
         cone = vkg.cone_retrieve(query="architecture")
-        assert cone.verify_digest() is True  # noqa: S101
-        assert cone.entries  # noqa: S101
+        assert cone.verify_digest() is True
+        assert cone.entries
 
         # 11. Live Crucible s0_only
         crucible_report = depot.crucible(mode="s0_only")
-        assert crucible_report.all_combinators_exercised is True  # noqa: S101
-        assert crucible_report.verify_digest() is True  # noqa: S101
+        assert crucible_report.all_combinators_exercised is True
+        assert crucible_report.verify_digest() is True
 
 
 # ---------------------------------------------------------------------------
@@ -460,44 +460,44 @@ def test_cli_frontier_commands_round_trip(
         run_id = _record_failing_ledger_run(store, "run-cli-rt-1")
 
     # verify
-    assert depot_cli.main(["verify", "depot://bases/3gear-core", "--json"]) == 0  # noqa: S101
+    assert depot_cli.main(["verify", "depot://bases/3gear-core", "--json"]) == 0
     verify_out = json.loads(capsys.readouterr().out)
-    assert verify_out["ok"] is True  # noqa: S101
+    assert verify_out["ok"] is True
 
     # optimize
-    assert (  # noqa: S101
+    assert (
         depot_cli.main(
             ["optimize", "depot://bases/3gear-core", "--profile", "min_cost", "--json"]
         )
         == 0
     )
     opt_out = json.loads(capsys.readouterr().out)
-    assert opt_out["profile"] == "min_cost"  # noqa: S101
-    assert opt_out["accepted"] is True  # noqa: S101
+    assert opt_out["profile"] == "min_cost"
+    assert opt_out["accepted"] is True
 
     # graph --cone
-    assert (  # noqa: S101
+    assert (
         depot_cli.main(["graph", str(vault_dir), "--cone", "architecture", "--json"]) == 0
     )
     cone_out = json.loads(capsys.readouterr().out)
-    assert cone_out["entries"]  # noqa: S101
+    assert cone_out["entries"]
 
     # graph --wikilink --dry-run (must leave vault files byte-for-byte untouched)
-    assert (  # noqa: S101
+    assert (
         depot_cli.main(["graph", str(vault_dir), "--wikilink", "--dry-run", "--json"]) == 0
     )
     wiki_out = json.loads(capsys.readouterr().out)
-    assert wiki_out["dry_run"] is True  # noqa: S101
+    assert wiki_out["dry_run"] is True
     for path, expected_bytes in original_files.items():
-        assert path.read_bytes() == expected_bytes  # noqa: S101
+        assert path.read_bytes() == expected_bytes
 
     # crucible
-    assert depot_cli.main(["crucible", "--mode", "s0_only", "--json"]) == 0  # noqa: S101
+    assert depot_cli.main(["crucible", "--mode", "s0_only", "--json"]) == 0
     crucible_out = json.loads(capsys.readouterr().out)
-    assert crucible_out["all_combinators_exercised"] is True  # noqa: S101
+    assert crucible_out["all_combinators_exercised"] is True
 
     # replay
-    assert (  # noqa: S101
+    assert (
         depot_cli.main(
             [
                 "replay",
@@ -514,26 +514,26 @@ def test_cli_frontier_commands_round_trip(
         == 0
     )
     replay_out = json.loads(capsys.readouterr().out)
-    assert replay_out["original_run_id"] == run_id  # noqa: S101
-    assert replay_out["fork_step_index"] == 1  # noqa: S101
+    assert replay_out["original_run_id"] == run_id
+    assert replay_out["fork_step_index"] == 1
 
     # blame
-    assert (  # noqa: S101
+    assert (
         depot_cli.main(["blame", run_id, "--ledger", str(ledger_path), "--json"]) == 0
     )
     blame_out = json.loads(capsys.readouterr().out)
-    assert blame_out["run_id"] == run_id  # noqa: S101
-    assert blame_out["ranked_attributions"]  # noqa: S101
+    assert blame_out["run_id"] == run_id
+    assert blame_out["ranked_attributions"]
 
     # evolve
-    assert (  # noqa: S101
+    assert (
         depot_cli.main(
             ["evolve", "default", "--generations", "2", "--offspring", "2", "--json"]
         )
         == 0
     )
     evolve_out = json.loads(capsys.readouterr().out)
-    assert evolve_out["archive_size"] >= 1  # noqa: S101
+    assert evolve_out["archive_size"] >= 1
 
 
 # ---------------------------------------------------------------------------
@@ -558,8 +558,8 @@ def test_mcp_protocol_negotiation_and_stateless_subprocess() -> None:
                 }
             ]
         )
-        assert proc.returncode == 0  # noqa: S101
-        assert responses[0]["result"]["protocolVersion"] == version  # noqa: S101
+        assert proc.returncode == 0
+        assert responses[0]["result"]["protocolVersion"] == version
 
     # Stateless calls WITHOUT prior initialize handshake
     proc, responses = _run_mcp_subprocess(
@@ -576,18 +576,18 @@ def test_mcp_protocol_negotiation_and_stateless_subprocess() -> None:
             },
         ]
     )
-    assert proc.returncode == 0  # noqa: S101
+    assert proc.returncode == 0
     tools = responses[0]["result"]["tools"]
-    assert len(tools) == EXPECTED_MCP_TOOL_COUNT  # noqa: S101
+    assert len(tools) == EXPECTED_MCP_TOOL_COUNT
     tool_map = {t["name"]: t for t in tools}
     for name in NEW_FRONTIER_MCP_TOOLS:
-        assert name in tool_map  # noqa: S101
-        assert tool_map[name]["inputSchema"]["type"] == "object"  # noqa: S101
+        assert name in tool_map
+        assert tool_map[name]["inputSchema"]["type"] == "object"
 
     verify_res = responses[1]["result"]
-    assert verify_res["isError"] is False  # noqa: S101
+    assert verify_res["isError"] is False
     verify_payload = json.loads(verify_res["content"][0]["text"])
-    assert verify_payload["ok"] is True  # noqa: S101
+    assert verify_payload["ok"] is True
 
 
 def test_mcp_frontier_tools_aliases_and_airlock(
@@ -616,13 +616,13 @@ def test_mcp_frontier_tools_aliases_and_airlock(
                 "params": {"name": name, "arguments": arguments},
             }
         )
-        assert resp is not None  # noqa: S101
+        assert resp is not None
         return resp["result"]
 
     # 5 new frontier tools end-to-end
     r_verify = _call("depot_verify", {"target": "depot://bases/3gear-core"})
-    assert r_verify["isError"] is False  # noqa: S101
-    assert json.loads(r_verify["content"][0]["text"])["ok"] is True  # noqa: S101
+    assert r_verify["isError"] is False
+    assert json.loads(r_verify["content"][0]["text"])["ok"] is True
 
     r_opt = _call(
         "depot_optimize",
@@ -637,8 +637,8 @@ def test_mcp_frontier_tools_aliases_and_airlock(
             "profile": "balanced",
         },
     )
-    assert r_opt["isError"] is False  # noqa: S101
-    assert json.loads(r_opt["content"][0]["text"])["accepted"] is True  # noqa: S101
+    assert r_opt["isError"] is False
+    assert json.loads(r_opt["content"][0]["text"])["accepted"] is True
 
     r_replay = _call(
         "depot_replay",
@@ -649,38 +649,38 @@ def test_mcp_frontier_tools_aliases_and_airlock(
             "override": {"x": 99},
         },
     )
-    assert r_replay["isError"] is False  # noqa: S101
-    assert json.loads(r_replay["content"][0]["text"])["original_run_id"] == run_id  # noqa: S101
+    assert r_replay["isError"] is False
+    assert json.loads(r_replay["content"][0]["text"])["original_run_id"] == run_id
 
     r_cone = _call(
         "depot_graph_cone",
         {"root": str(vault_dir), "query": "architecture"},
     )
-    assert r_cone["isError"] is False  # noqa: S101
-    assert json.loads(r_cone["content"][0]["text"])["entries"]  # noqa: S101
+    assert r_cone["isError"] is False
+    assert json.loads(r_cone["content"][0]["text"])["entries"]
 
     r_blame = _call(
         "depot_blame",
         {"run_id": run_id, "ledger": str(ledger_path)},
     )
-    assert r_blame["isError"] is False  # noqa: S101
-    assert json.loads(r_blame["content"][0]["text"])["ranked_attributions"]  # noqa: S101
+    assert r_blame["isError"] is False
+    assert json.loads(r_blame["content"][0]["text"])["ranked_attributions"]
 
     # Parameter aliases on existing tools
     r_explain = _call("depot_explain", {"target": "depot://bases/3gear-core"})
-    assert r_explain["isError"] is False  # noqa: S101
+    assert r_explain["isError"] is False
 
     r_viz = _call(
         "depot_visualize",
         {"target": "depot://bases/3gear-core", "format": "mermaid"},
     )
-    assert r_viz["isError"] is False  # noqa: S101
+    assert r_viz["isError"] is False
 
     r_descend = _call(
         "depot_context_descend",
         {"root": str(vault_dir), "query": "architecture"},
     )
-    assert r_descend["isError"] is False  # noqa: S101
+    assert r_descend["isError"] is False
 
     r_distill = _call(
         "depot_distill",
@@ -689,10 +689,10 @@ def test_mcp_frontier_tools_aliases_and_airlock(
             "min_support": 3,
         },
     )
-    assert r_distill["isError"] is False  # noqa: S101
+    assert r_distill["isError"] is False
 
     r_doctor = _call("depot_doctor", {"verbose": False})
-    assert r_doctor["isError"] is False  # noqa: S101
+    assert r_doctor["isError"] is False
 
     png_b64 = base64.b64encode(_make_png()).decode("ascii")
     r_still = _call(
@@ -703,8 +703,8 @@ def test_mcp_frontier_tools_aliases_and_airlock(
             "question": "Is there a diagram?",
         },
     )
-    assert r_still["isError"] is False  # noqa: S101
-    assert "INTELLIGENCE_UNAVAILABLE" in r_still["content"][0]["text"]  # noqa: S101
+    assert r_still["isError"] is False
+    assert "INTELLIGENCE_UNAVAILABLE" in r_still["content"][0]["text"]
 
     r_video = _call(
         "depot_video_judge",
@@ -713,8 +713,8 @@ def test_mcp_frontier_tools_aliases_and_airlock(
             "question": "Describe the motion.",
         },
     )
-    assert r_video["isError"] is False  # noqa: S101
-    assert "INTELLIGENCE_UNAVAILABLE" in r_video["content"][0]["text"]  # noqa: S101
+    assert r_video["isError"] is False
+    assert "INTELLIGENCE_UNAVAILABLE" in r_video["content"][0]["text"]
 
     # Fail-closed airlock blocks synthetic secrets
     for secret in (SYNTHETIC_OPENAI_SECRET, SYNTHETIC_GITHUB_SECRET):
@@ -729,10 +729,10 @@ def test_mcp_frontier_tools_aliases_and_airlock(
                 "format": "json",
             },
         )
-        assert r_blocked["isError"] is True  # noqa: S101
+        assert r_blocked["isError"] is True
         text = r_blocked["content"][0]["text"]
-        assert "AIRLOCK_VIOLATION" in text  # noqa: S101
-        assert secret not in text  # noqa: S101
+        assert "AIRLOCK_VIOLATION" in text
+        assert secret not in text
 
 
 # ---------------------------------------------------------------------------
@@ -774,7 +774,7 @@ resolved = [
 assert all(obj is not None for obj in resolved)
 print("PEP562_OK")
 """
-    proc = subprocess.run(  # noqa: S603
+    proc = subprocess.run(
         [sys.executable, "-c", probe_code],
         capture_output=True,
         text=True,
@@ -783,5 +783,5 @@ print("PEP562_OK")
         timeout=30,
         check=False,
     )
-    assert proc.returncode == 0, f"stderr: {proc.stderr}\nstdout: {proc.stdout}"  # noqa: S101
-    assert "PEP562_OK" in proc.stdout  # noqa: S101
+    assert proc.returncode == 0, f"stderr: {proc.stderr}\nstdout: {proc.stdout}"
+    assert "PEP562_OK" in proc.stdout
