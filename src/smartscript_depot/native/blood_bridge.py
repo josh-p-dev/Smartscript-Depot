@@ -140,7 +140,7 @@ class BloodS0Accelerator:
         payload: dict[str, Any],
     ) -> dict[str, Any]:
         try:
-            proc = subprocess.run(  # noqa: S603
+            proc = subprocess.run(
                 [binary, "s0", "--action", str(action)],
                 input=json.dumps(payload, default=str),
                 text=True,
