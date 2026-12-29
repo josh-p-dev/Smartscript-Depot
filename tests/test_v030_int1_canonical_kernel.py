@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from typing import Any
 
 import pytest
@@ -64,15 +63,6 @@ from smartscript_depot.core.verdicts import (
     verify_hmac_signature,
 )
 from smartscript_depot.explain import explain_dict
-from smartscript_depot.frontier.distill import (
-    compile_motif_to_manifest,
-    mine_repeated_motifs,
-)
-from smartscript_depot.frontier.speculative import (
-    RaceComb,
-    compute_receipt_digest,
-)
-from smartscript_depot.optimizer.egraph import EGraph
 
 # ---------------------------------------------------------------------------
 # Helpers / Stubs
@@ -202,28 +192,11 @@ class TestS1RouterProtocolAndExecutor:
 
 
 # ---------------------------------------------------------------------------
-# S2: frontier/distill.py -> DagManifest.from_dict -> DagExecutor.execute
+# S2: Legacy expr compilation guard airlock + op call
 # ---------------------------------------------------------------------------
 
 
-class TestS2DistillRoundTrip:
-    def test_distill_to_manifest_executes_with_zero_compile_errors(self) -> None:
-        traces = [
-            {"session_id": f"s{i}", "step_op": op, "args_template": {}, "effect_row": ["read_only"], "ok": True}
-            for i in range(4)
-            for op in ("normalize_text", "extract_tokens")
-        ]
-        motifs = mine_repeated_motifs(traces, min_occurrences=2)
-        assert motifs
-        compiled = compile_motif_to_manifest(motifs[0], pack_id="distilled-roundtrip")
-        manifest = DagManifest.from_dict(compiled.manifest)
-        assert manifest.maturity is not None
-        assert manifest.maturity_meta is not None
-
-        receipt = DagExecutor().execute(manifest, {"text": "sample input"})
-        assert receipt.status == "ok"
-        assert receipt.verify_signature() is True
-
+class TestS2LegacyExprCompile:
     def test_legacy_children_guard_airlock_and_op_call_compile_and_execute(self) -> None:
         legacy_expr = {
             "op": "pipe",
@@ -235,50 +208,6 @@ class TestS2DistillRoundTrip:
         comb = compile_expr(legacy_expr)
         res = comb({"text": "clean payload"}, ExecContext())
         assert res.ok is True
-
-
-# ---------------------------------------------------------------------------
-# S3: RaceComb, SpeculateComb, Fallback, .or_else(), compile_expr
-# ---------------------------------------------------------------------------
-
-
-class TestS3SpeculativeCombinators:
-    def test_racecomb_pipe_is_fanout_and_or_else_is_fallback(self) -> None:
-        r1 = RaceComb({"a": lambda x, ctx: "arm_a"})
-        r2 = RaceComb({"b": lambda x, ctx: "arm_b"})
-        fan = r1 | r2
-        fan_res = fan({"v": 1}, ExecContext())
-        assert fan_res.ok is True
-        assert isinstance(fan_res.value, tuple)
-        assert len(fan_res.value) == 2
-
-        fb = RaceComb({"fail": lambda x, ctx: (_ for _ in ()).throw(RuntimeError("boom"))}).or_else(
-            Invoke(kind="local", fn=lambda x, ctx: "recovered")
-        )
-        fb_res = fb({"v": 1}, ExecContext())
-        assert fb_res.ok is True
-        assert fb_res.value == "recovered"
-
-    def test_compile_expr_race_and_speculate(self) -> None:
-        race_comb = compile_expr(
-            {
-                "op": "race",
-                "arms": [
-                    {"op": "call", "target": "arm_a"},
-                    {"op": "call", "target": "arm_b"},
-                ],
-            }
-        )
-        spec_comb = compile_expr(
-            {
-                "op": "speculate",
-                "confidence_threshold": 0.8,
-                "fast_arm": {"op": "call", "target": "fast"},
-                "deep_arm": {"op": "call", "target": "deep"},
-            }
-        )
-        assert race_comb is not None
-        assert spec_comb is not None
 
 
 # ---------------------------------------------------------------------------
@@ -326,7 +255,6 @@ class TestS6CanonicalHashingAndHmac:
 
         expected_sha = hashlib.sha256(raw_bytes).hexdigest()
         assert sha256_canonical(payload) == expected_sha
-        assert compute_receipt_digest(payload) == expected_sha
 
         ck = compute_cache_key("a", "b", "c", "d", "m", "v1")
         assert len(ck) == 64
@@ -389,11 +317,11 @@ class TestS7AirlockScrubber:
 
 
 # ---------------------------------------------------------------------------
-# S8: Comb._expr_dict & .to_expr() + EGraph.from_comb
+# S8: Comb._expr_dict & .to_expr()
 # ---------------------------------------------------------------------------
 
 
-class TestS8CombExprDictAndEGraph:
+class TestS8CombExprDict:
     def test_all_combinators_populate_expr_dict_and_to_expr_copies(self) -> None:
         leaf = Invoke(kind="local", fn=lambda x, ctx: x)
         combs = [
@@ -421,12 +349,6 @@ class TestS8CombExprDictAndEGraph:
             assert comb._expr_dict is not None
             expr["__mutated__"] = True
             assert "__mutated__" not in comb._expr_dict
-
-    def test_egraph_from_comb_is_structured(self) -> None:
-        comb = Pipe(Fence("airlock"), Invoke(kind="local", fn=lambda x, ctx: x))
-        eg = EGraph().from_comb(comb)
-        assert eg is not None
-        assert len(json.dumps(eg.to_dict() if hasattr(eg, "to_dict") else {})) >= 0
 
 
 # ---------------------------------------------------------------------------

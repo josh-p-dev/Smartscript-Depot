@@ -20,7 +20,7 @@ MCP_DOCS_GENERATOR = REPO_ROOT / "scripts" / "generate_mcp_docs.py"
 MCP_DOCS_PATH = REPO_ROOT / "docs" / "MCP_SERVER.md"
 ARCHITECTURE_DOC_PATH = REPO_ROOT / "docs" / "ARCHITECTURE_V030.md"
 
-MIN_MCP_TOOL_COUNT = 13
+MIN_MCP_TOOL_COUNT = 6
 MIN_DOCTEST_BLOCKS_PER_DOC = 2
 
 DOCTEST_DOCS = (
@@ -49,34 +49,14 @@ STALE_DOC_TOKENS = (
 
 README_CI_BADGE_WORKFLOW = "josh-p-dev/Smartscript-Depot/actions/workflows/ci.yml"
 
-V030_FRONTIER_SCORECARD_METRICS = (
-    "10.6x",
-    "2.05x",
-    "0.68ms",
-    "21.4",
-    "3.0x",
-    "3,194x",
-    "458",
-    "11.06x",
-    "93x",
-    "154x",
-    "96.9%",
-    "16.5x",
-    "26ms",
-    "4.42ms",
-)
+V040_ARCHIVE_TAG = "archive/frontier-2026-12-28"
 
-ARCHITECTURE_CLOSED_LOOP_STAGES = (
-    "Trace",
-    "Distill",
+ARCHITECTURE_CORE_STAGES = (
+    "AirlockScrubber",
     "StaticVerify",
-    "EGraphOptimize",
-    "ConformalGate",
     "AsyncStream",
-    "MerkleLedger",
-    "CausalBlame",
-    "MapElitesEvolve",
-    "Studio",
+    "Depot",
+    "Comb",
 )
 
 PYTHON_FENCE_RE = re.compile(
@@ -254,7 +234,7 @@ def test_no_stale_tokens_or_hygiene_leaks_in_v030_docs() -> None:
     assert not hygiene_findings, f"Public hygiene leaks found: {hygiene_findings}"
 
 
-def test_readme_badge_and_v030_frontier_scorecard() -> None:
+def test_readme_badge_and_v040_archive_reference() -> None:
     readme_path = REPO_ROOT / "README.md"
     assert readme_path.is_file(), "Missing README.md"
     text = readme_path.read_text(encoding="utf-8")
@@ -262,12 +242,12 @@ def test_readme_badge_and_v030_frontier_scorecard() -> None:
     assert README_CI_BADGE_WORKFLOW in text, (
         f"README.md missing CI badge workflow reference: {README_CI_BADGE_WORKFLOW}"
     )
+    assert V040_ARCHIVE_TAG in text, (
+        f"README.md missing archive tag reference: {V040_ARCHIVE_TAG}"
+    )
 
-    missing_metrics = [metric for metric in V030_FRONTIER_SCORECARD_METRICS if metric not in text]
-    assert not missing_metrics, f"README.md missing v0.3.0 Frontier Scorecard metrics: {missing_metrics}"
 
-
-def test_architecture_v030_doc_covers_closed_loop_stack() -> None:
+def test_architecture_doc_covers_core_stack() -> None:
     assert ARCHITECTURE_DOC_PATH.is_file(), f"Missing {ARCHITECTURE_DOC_PATH}"
     text = ARCHITECTURE_DOC_PATH.read_text(encoding="utf-8")
 
@@ -275,5 +255,5 @@ def test_architecture_v030_doc_covers_closed_loop_stack() -> None:
         "docs/ARCHITECTURE_V030.md must include at least one fenced mermaid diagram block"
     )
 
-    missing_stages = [stage for stage in ARCHITECTURE_CLOSED_LOOP_STAGES if stage not in text]
-    assert not missing_stages, f"docs/ARCHITECTURE_V030.md missing closed-loop stages: {missing_stages}"
+    missing_stages = [stage for stage in ARCHITECTURE_CORE_STAGES if stage not in text]
+    assert not missing_stages, f"docs/ARCHITECTURE_V030.md missing core stages: {missing_stages}"

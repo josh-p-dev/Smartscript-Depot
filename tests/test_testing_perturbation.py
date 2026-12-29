@@ -203,7 +203,6 @@ class TestRealBuiltinPacks:
         "pack_uri",
         [
             "depot://meta/do",
-            "depot://context/descend",
             "depot://verify/slice",
         ],
     )

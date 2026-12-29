@@ -23,12 +23,10 @@ SRC_DIR = REPO_ROOT / "src"
 EXPECTED_TOOLS = {
     "depot_do",
     "depot_explain",
-    "depot_context_descend",
     "depot_still_gate",
     "depot_video_judge",
-    "depot_distill",
-    "depot_visualize",
     "depot_doctor",
+    "depot_verify",
 }
 
 SYNTHETIC_OPENAI_TOKEN = "sk" + "-testsecret1234567890"
@@ -312,73 +310,7 @@ def test_tools_call_doctor_explain_and_do() -> None:
     assert "status" in do_payload
 
 
-def test_tools_call_distill_and_visualize_all_formats() -> None:
-    traces = [
-        # Session A, occurrence 1
-        {
-            "session_id": "sess-1",
-            "step_op": "fetch_issue",
-            "args_template": {"repo": "core", "issue_id": 101},
-            "effect_row": ["net.read"],
-            "latency_ms": 80.0,
-            "cost_usd": 0.01,
-            "ok": True,
-            "timestamp_utc": "2026-12-01T12:01:00+00:00",
-        },
-        {
-            "session_id": "sess-1",
-            "step_op": "classify_issue",
-            "args_template": {"model": "fast", "issue_id": 101},
-            "effect_row": ["compute"],
-            "latency_ms": 120.0,
-            "cost_usd": 0.02,
-            "ok": True,
-            "timestamp_utc": "2026-12-01T12:02:00+00:00",
-        },
-        # Session A, occurrence 2
-        {
-            "session_id": "sess-1",
-            "step_op": "fetch_issue",
-            "args_template": {"repo": "core", "issue_id": 102},
-            "effect_row": ["net.read"],
-            "latency_ms": 90.0,
-            "cost_usd": 0.01,
-            "ok": True,
-            "timestamp_utc": "2026-12-01T12:05:00+00:00",
-        },
-        {
-            "session_id": "sess-1",
-            "step_op": "classify_issue",
-            "args_template": {"model": "fast", "issue_id": 102},
-            "effect_row": ["compute"],
-            "latency_ms": 110.0,
-            "cost_usd": 0.02,
-            "ok": True,
-            "timestamp_utc": "2026-12-01T12:06:00+00:00",
-        },
-        # Session B, occurrence 3
-        {
-            "session_id": "sess-2",
-            "step_op": "fetch_issue",
-            "args_template": {"repo": "core", "issue_id": 203},
-            "effect_row": ["net.read"],
-            "latency_ms": 85.0,
-            "cost_usd": 0.01,
-            "ok": True,
-            "timestamp_utc": "2026-12-01T12:10:00+00:00",
-        },
-        {
-            "session_id": "sess-2",
-            "step_op": "classify_issue",
-            "args_template": {"model": "fast", "issue_id": 203},
-            "effect_row": ["compute"],
-            "latency_ms": 115.0,
-            "cost_usd": 0.02,
-            "ok": True,
-            "timestamp_utc": "2026-12-01T12:11:00+00:00",
-        },
-    ]
-
+def test_tools_call_verify() -> None:
     proc, responses = _run_newline_session(
         [
             _init_msg(1),
@@ -387,128 +319,15 @@ def test_tools_call_distill_and_visualize_all_formats() -> None:
                 "id": 2,
                 "method": "tools/call",
                 "params": {
-                    "name": "depot_distill",
-                    "arguments": {
-                        "traces": traces,
-                        "min_occurrences": 3,
-                        "min_sessions": 2,
-                        "pack_id": "distilled/issue-triage",
-                        "name": "Issue Triage",
-                    },
-                },
-            },
-            {
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "tools/call",
-                "params": {
-                    "name": "depot_visualize",
-                    "arguments": {"uri": "depot://bases/3gear-core", "format": "ascii"},
-                },
-            },
-            {
-                "jsonrpc": "2.0",
-                "id": 4,
-                "method": "tools/call",
-                "params": {
-                    "name": "depot_visualize",
-                    "arguments": {"uri": "depot://bases/3gear-core", "format": "mermaid"},
-                },
-            },
-            {
-                "jsonrpc": "2.0",
-                "id": 5,
-                "method": "tools/call",
-                "params": {
-                    "name": "depot_visualize",
-                    "arguments": {"uri": "depot://bases/3gear-core", "format": "html"},
+                    "name": "depot_verify",
+                    "arguments": {"uri": "depot://bases/3gear-core"},
                 },
             },
         ]
     )
     assert proc.returncode == 0
-
-    distill_payload = _extract_tool_json(responses[1])
-    assert distill_payload["motif_count"] >= 1
-    manifest = distill_payload["manifest"]
-    assert isinstance(manifest, dict)
-    assert manifest["schema_version"] == "smartscript.v2.1"
-
-    ascii_payload = _extract_tool_json(responses[2])
-    assert ascii_payload["format"] == "ascii"
-    assert ascii_payload["output"].strip()
-
-    mermaid_payload = _extract_tool_json(responses[3])
-    assert mermaid_payload["format"] == "mermaid"
-    assert "flowchart" in mermaid_payload["output"] or "graph" in mermaid_payload["output"]
-
-    html_payload = _extract_tool_json(responses[4])
-    assert html_payload["format"] == "html"
-    assert "<html" in html_payload["output"].lower()
-
-
-def test_tools_call_context_descend_forbidden_and_local_vault(tmp_path: Path) -> None:
-    vault_dir = tmp_path / "vault"
-    note_dir = vault_dir / "tone"
-    note_dir.mkdir(parents=True)
-    (note_dir / "delivery.md").write_text(
-        "---\n"
-        "scopes:\n"
-        "  - tone\n"
-        "fields:\n"
-        "  delivery: concise and direct\n"
-        "basis: declared\n"
-        "as_of: 2026-12-01T12:00:00Z\n"
-        "---\n\n"
-        "Prefer concise and direct explanations.\n",
-        encoding="utf-8",
-    )
-
-    proc, responses = _run_newline_session(
-        [
-            _init_msg(1),
-            {
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {
-                    "name": "depot_context_descend",
-                    "arguments": {
-                        "vault_dir": str(vault_dir),
-                        "decision": "Pick delivery tone for reply",
-                        "fields": ["delivery"],
-                        "allowed_scopes": ["tone"],
-                        "mode": "forbidden",
-                    },
-                },
-            },
-            {
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "tools/call",
-                "params": {
-                    "name": "depot_context_descend",
-                    "arguments": {
-                        "vault_dir": str(vault_dir),
-                        "decision": "Pick delivery tone for reply",
-                        "fields": ["delivery"],
-                        "allowed_scopes": ["tone"],
-                        "mode": "local_only",
-                    },
-                },
-            },
-        ]
-    )
-    assert proc.returncode == 0
-
-    forbidden_payload = _extract_tool_json(responses[1])
-    assert forbidden_payload["receipt"]["store_reads"] == 0
-    assert forbidden_payload["slice"]["signals"] == []
-
-    local_payload = _extract_tool_json(responses[2])
-    assert local_payload["receipt"]["store_reads"] >= 1
-    assert local_payload["slice"]["status"] in {"ready", "partial", "empty"}
-    assert local_payload["slice"]["processing"] == "local_only"
+    verify_payload = _extract_tool_json(responses[1])
+    assert verify_payload["ok"] is True
 
 
 def test_tools_call_multimodal_honest_unavailable_without_keys() -> None:
@@ -578,10 +397,13 @@ def test_airlock_blocks_synthetic_secrets_without_echoing_them() -> None:
                 "id": 2,
                 "method": "tools/call",
                 "params": {
-                    "name": "depot_distill",
+                    "name": "depot_verify",
                     "arguments": {
-                        "traces": [],
-                        "name": f"leaked {SYNTHETIC_OPENAI_TOKEN}",
+                        "manifest": {
+                            "schema_version": "smartscript.v2.1",
+                            "id": f"leak-{SYNTHETIC_OPENAI_TOKEN}",
+                            "expr": {"op": "leaf", "name": "noop"},
+                        },
                     },
                 },
             },
@@ -590,26 +412,13 @@ def test_airlock_blocks_synthetic_secrets_without_echoing_them() -> None:
                 "id": 3,
                 "method": "tools/call",
                 "params": {
-                    "name": "depot_distill",
-                    "arguments": {
-                        "traces": [],
-                        "name": f"leaked {SYNTHETIC_GITHUB_TOKEN}",
-                    },
-                },
-            },
-            {
-                "jsonrpc": "2.0",
-                "id": 4,
-                "method": "tools/call",
-                "params": {
-                    "name": "depot_visualize",
+                    "name": "depot_verify",
                     "arguments": {
                         "manifest": {
                             "schema_version": "smartscript.v2.1",
-                            "id": f"leak-{SYNTHETIC_OPENAI_TOKEN}",
+                            "id": f"leak-{SYNTHETIC_GITHUB_TOKEN}",
                             "expr": {"op": "leaf", "name": "noop"},
                         },
-                        "format": "ascii",
                     },
                 },
             },
@@ -620,7 +429,7 @@ def test_airlock_blocks_synthetic_secrets_without_echoing_them() -> None:
     assert SYNTHETIC_OPENAI_TOKEN not in stdout_text
     assert SYNTHETIC_GITHUB_TOKEN not in stdout_text
 
-    for resp in (responses[1], responses[2], responses[3]):
+    for resp in (responses[1], responses[2]):
         result = resp["result"]
         assert result["isError"] is True
         assert "AIRLOCK_VIOLATION" in result["content"][0]["text"]

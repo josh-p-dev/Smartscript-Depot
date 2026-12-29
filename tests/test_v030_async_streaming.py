@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import re
 import time
 from email.utils import formatdate
@@ -342,16 +341,3 @@ def test_zero_invented_caps_and_hygiene_audit() -> None:
     # Verify RateLimitError carries structured metadata.
     err = RateLimitError("too many requests", status_code=429, retry_after="2")
     assert err.status_code == 429
-
-
-def test_streaming_fanout_pack_manifest_valid() -> None:
-    manifest_path = (
-        REPO_ROOT / "src" / "smartscript_depot" / "packs" / "frontier" / "streaming-fanout.smartscript.json"
-    )
-    assert manifest_path.exists(), f"Missing pack manifest: {manifest_path}"
-
-    data = json.loads(manifest_path.read_text(encoding="utf-8"))
-    assert isinstance(data, dict)
-    assert data.get("id") == "frontier/streaming-fanout"
-    assert data.get("schema_version") == "smartscript.v2.1"
-    assert data.get("expr", {}).get("op") == "async_pipe"
