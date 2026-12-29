@@ -14,10 +14,10 @@ from smartscript_depot.runtime_async.telemetry import AsyncExecutionTelemetry
 
 __all__ = [
     "STREAM_EVENT_TYPES",
+    "AsyncExecContext",
+    "StreamChannel",
     "StreamEventType",
     "StreamEventV1",
-    "StreamChannel",
-    "AsyncExecContext",
     "ensure_async_context",
 ]
 

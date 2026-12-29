@@ -14,11 +14,11 @@ from dataclasses import dataclass
 from typing import Any
 
 __all__ = [
-    "canonical_json_dumps",
-    "compute_sha256_digest",
+    "AsyncExecutionTelemetry",
     "NodeLatencyStats",
     "StreamingRunReceiptV1",
-    "AsyncExecutionTelemetry",
+    "canonical_json_dumps",
+    "compute_sha256_digest",
 ]
 
 
@@ -160,7 +160,7 @@ class StreamingRunReceiptV1:
 class _NodeBucket:
     """Mutable internal accumulator for a single node's telemetry."""
 
-    __slots__ = ("latencies_ms", "ok_count", "error_count", "cancelled_count", "total_cost_usd")
+    __slots__ = ("cancelled_count", "error_count", "latencies_ms", "ok_count", "total_cost_usd")
 
     def __init__(self) -> None:
         self.latencies_ms: list[float] = []
@@ -232,8 +232,7 @@ class AsyncExecutionTelemetry:
 
     def update_inflight_high_water(self, inflight: int) -> None:
         """Update the observed in-flight high-water mark."""
-        if inflight > self._inflight_high_water:
-            self._inflight_high_water = inflight
+        self._inflight_high_water = max(self._inflight_high_water, inflight)
 
     def record_node_start(self, node_id: str) -> None:
         """Record that *node_id* has started executing."""

@@ -47,6 +47,9 @@ TIn = TypeVar("TIn")
 TOut = TypeVar("TOut")
 P = TypeVar("P")
 
+_DEFAULT_META = MaturityMeta()
+_DEFAULT_GATE_META = MaturityMeta(stage=1, provenance="s1_gate")
+
 _VERDICT_SEVERITY: dict[str, int] = {
     "ALIGNED": 0,
     "ESCALATE_TO_CURIOUS_S2": 1,
@@ -171,7 +174,7 @@ class AsyncComb(Generic[TIn, TOut]):
         op: str = "async_comb",
         *,
         node_id: str | None = None,
-        meta: MaturityMeta = MaturityMeta(),
+        meta: MaturityMeta = _DEFAULT_META,
         stream_fn: Callable[..., AsyncIterator[Any]] | None = None,
     ) -> None:
         self._fn = fn
@@ -217,7 +220,7 @@ class AsyncComb(Generic[TIn, TOut]):
                     raw = await raw
         except asyncio.CancelledError:
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             elapsed_ms = (time.monotonic() - t0) * 1000.0
             err_res: AlgebraicResult[Any] = AlgebraicResult(
                 value=None,
@@ -345,7 +348,7 @@ class AsyncComb(Generic[TIn, TOut]):
                 )
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 receipt = stream_ctx.telemetry.finalize(ok=False, verdict="ESCALATE_TO_S2B")
                 channel.emit(
                     "final_receipt",
@@ -412,7 +415,7 @@ def lift_sync_comb(
 def AsyncPipe(
     *steps: Any,
     node_id: str = "async_pipe",
-    meta: MaturityMeta = MaturityMeta(),
+    meta: MaturityMeta = _DEFAULT_META,
 ) -> AsyncComb[Any, Any]:
     """Sequential async pipeline with G8 short-circuiting and incremental streaming."""
     if len(steps) == 1 and isinstance(steps[0], Sequence) and not isinstance(steps[0], (str, bytes)):
@@ -484,7 +487,7 @@ class _AsyncFanOutFactory:
         node_id: str = "async_fanout",
         return_tuple: bool | None = None,
         retry_on_429: int = 0,
-        meta: MaturityMeta = MaturityMeta(),
+        meta: MaturityMeta = _DEFAULT_META,
     ) -> AsyncComb[Any, Any]:
         if not branches:
             raise ValueError("AsyncFanOut requires at least one branch or worker combinator")
@@ -542,7 +545,7 @@ class _AsyncFanOutFactory:
         governor: AdaptiveBackpressureGovernor | None = None,
         node_id: str = "async_fanout_map",
         retry_on_429: int = 0,
-        meta: MaturityMeta = MaturityMeta(),
+        meta: MaturityMeta = _DEFAULT_META,
     ) -> AsyncComb[Any, Any]:
         """Fan out a single combinator concurrently across every item in an input Sequence."""
         worker = _coerce_async_comb(comb, default_name=f"{node_id}_worker")
@@ -683,8 +686,7 @@ def _merge_fanout_results(
         worst_verdict = _worst_verdict(worst_verdict, r.verdict)
         evidence = _merge_evidence(evidence, r.evidence_refs)
         total_cost += r.cost_usd
-        if r.latency_ms > max_latency:
-            max_latency = r.latency_ms
+        max_latency = max(max_latency, r.latency_ms)
         if r.error:
             errors.append(r.error)
 
@@ -731,7 +733,7 @@ def AsyncRace(
     timeout_s: float | None = None,
     cancel_losers: bool = True,
     node_id: str = "async_race",
-    meta: MaturityMeta = MaturityMeta(),
+    meta: MaturityMeta = _DEFAULT_META,
 ) -> AsyncComb[Any, Any]:
     """Race multiple async arms concurrently, returning once ``quorum`` pass ``judge``."""
     if quorum < 1:
@@ -790,7 +792,7 @@ def AsyncRace(
                         res = task.result()
                     except asyncio.CancelledError:
                         continue
-                    except Exception as exc:
+                    except Exception as exc:  # noqa: BLE001
                         res = AlgebraicResult(
                             value=None,
                             ok=False,
@@ -920,7 +922,7 @@ def AsyncSpeculate(
     timeout_s: float | None = None,
     parallel_launch: bool = True,
     node_id: str = "async_speculate",
-    meta: MaturityMeta = MaturityMeta(),
+    meta: MaturityMeta = _DEFAULT_META,
 ) -> AsyncComb[Any, Any]:
     """Speculatively run a fast arm alongside a deep arm, cancelling deep on high confidence."""
     fast_comb = _coerce_async_comb(fast_arm, default_name=f"{node_id}_fast")
@@ -1058,7 +1060,7 @@ def AsyncGate(
     on_escalate: Any = None,
     on_hold: Any = None,
     node_id: str = "async_gate",
-    meta: MaturityMeta = MaturityMeta(stage=1, provenance="s1_gate"),
+    meta: MaturityMeta = _DEFAULT_GATE_META,
 ) -> AsyncComb[Any, Any]:
     """Async calibrated decision gate routing to act, escalate, or hold branches."""
     gate_comb = _coerce_async_comb(gate_fn, default_name=f"{node_id}_eval")

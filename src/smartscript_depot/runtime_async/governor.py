@@ -14,22 +14,26 @@ import asyncio
 import ctypes
 import datetime
 import email.utils
+import logging
 import math
 import os
 import sys
 import time
+import types
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Self
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
-    "RateLimitError",
-    "PressureSnapshot",
-    "SystemPressureProbe",
+    "AdaptiveBackpressureGovernor",
     "BackpressureAdjustment",
     "BackpressureLease",
-    "AdaptiveBackpressureGovernor",
+    "PressureSnapshot",
+    "RateLimitError",
+    "SystemPressureProbe",
     "parse_retry_after",
 ]
 
@@ -43,7 +47,7 @@ def _extract_retry_after_header(headers: Mapping[str, str] | None) -> str | None
     return None
 
 
-def parse_retry_after(value: str | int | float | None, *, now: float | None = None) -> float:
+def parse_retry_after(value: str | float | None, *, now: float | None = None) -> float:
     """Parse an HTTP Retry-After value (delta-seconds or HTTP-date) into non-negative seconds."""
     if value is None:
         return 0.0
@@ -73,7 +77,7 @@ def parse_retry_after(value: str | int | float | None, *, now: float | None = No
         if dt is None:
             return 0.0
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=datetime.timezone.utc)
+            dt = dt.replace(tzinfo=datetime.UTC)
         ref_now = time.time() if now is None else float(now)
         delta = dt.timestamp() - ref_now
         if math.isnan(delta) or math.isinf(delta):
@@ -90,7 +94,7 @@ class RateLimitError(RuntimeError):
         message: str = "HTTP 429 Too Many Requests",
         *,
         status_code: int = 429,
-        retry_after: str | int | float | None = None,
+        retry_after: str | float | None = None,
         headers: Mapping[str, str] | None = None,
     ) -> None:
         super().__init__(message)
@@ -98,7 +102,7 @@ class RateLimitError(RuntimeError):
         self.headers: dict[str, str] = dict(headers) if headers is not None else {}
         if retry_after is None:
             retry_after = _extract_retry_after_header(self.headers)
-        self.retry_after: str | int | float | None = retry_after
+        self.retry_after: str | float | None = retry_after
 
 
 @dataclass(frozen=True)
@@ -190,8 +194,8 @@ class SystemPressureProbe:
                         ts_monotonic_ms=now_ms,
                         source="win32_global_memory_status_ex",
                     )
-            except Exception:
-                pass
+            except (OSError, AttributeError, ValueError, TypeError):
+                logger.debug("Win32 GlobalMemoryStatusEx probe failed; falling back", exc_info=True)
 
         meminfo_path = Path("/proc/meminfo")
         if meminfo_path.is_file():
@@ -236,8 +240,8 @@ class SystemPressureProbe:
                     ts_monotonic_ms=now_ms,
                     source="linux_proc_meminfo",
                 )
-            except Exception:
-                pass
+            except (OSError, ValueError):
+                logger.debug("Linux /proc/meminfo probe failed; falling back", exc_info=True)
 
         return PressureSnapshot(
             memory_used_ratio=0.0,
@@ -294,7 +298,7 @@ class BackpressureLease:
         self.waited_ms: float = 0.0
         self.settled: bool = False
 
-    async def __aenter__(self) -> BackpressureLease:
+    async def __aenter__(self) -> Self:
         enter_ms = time.perf_counter() * 1000.0
         await self.governor._acquire_slot()
         admitted_ms = time.perf_counter() * 1000.0
@@ -303,7 +307,12 @@ class BackpressureLease:
         self.settled = False
         return self
 
-    async def __aexit__(self, exc_type: Any, exc: BaseException | None, tb: Any) -> Literal[False]:
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: types.TracebackType | None,
+    ) -> Literal[False]:
         try:
             elapsed_ms = max(0.0, time.perf_counter() * 1000.0 - self.started_monotonic_ms)
             if exc is None:
@@ -340,7 +349,7 @@ class BackpressureLease:
 
     def record_rate_limit(
         self,
-        retry_after: str | int | float | None = None,
+        retry_after: str | float | None = None,
         *,
         headers: Mapping[str, str] | None = None,
     ) -> None:
@@ -491,8 +500,7 @@ class AdaptiveBackpressureGovernor:
                 limit = self.effective_limit
                 if limit is None or self._inflight < limit:
                     self._inflight += 1
-                    if self._inflight > self._high_water_inflight:
-                        self._high_water_inflight = self._inflight
+                    self._high_water_inflight = max(self._high_water_inflight, self._inflight)
                     return
                 await cond.wait()
 
@@ -532,7 +540,7 @@ class AdaptiveBackpressureGovernor:
 
     def on_rate_limit(
         self,
-        retry_after: str | int | float | None = None,
+        retry_after: str | float | None = None,
         *,
         status_code: int = 429,
         headers: Mapping[str, str] | None = None,
