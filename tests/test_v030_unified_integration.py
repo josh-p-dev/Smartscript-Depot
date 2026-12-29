@@ -1,9 +1,9 @@
-"""Unified v0.3.0 integration test suite for SmartScript Depot.
+"""Unified v0.4.0 integration test suite for SmartScript Depot.
 
 Covers:
 1. GitHub Issue #24 regression proof (dynamic pack namespace discovery + entry-point plugins).
-2. Full closed-loop Cognitive Algebra end-to-end workflow via ``Depot``.
-3. CLI round-trip tests for all v0.3.0 frontier commands.
+2. Lean closed-loop Cognitive Algebra end-to-end workflow via ``Depot``.
+3. CLI round-trip tests for kept v0.4.0 commands.
 4. MCP 2026-07-28 stdio JSON-RPC round-trip tests (subprocess + in-process).
 5. Cold-start PEP 562 lazy import proof in a fresh Python subprocess.
 """
@@ -18,7 +18,6 @@ import os
 import struct
 import subprocess
 import sys
-import urllib.request
 import zlib
 from pathlib import Path
 from typing import Any
@@ -28,17 +27,9 @@ import pytest
 from smartscript_depot import Depot
 from smartscript_depot.bridge import cli as depot_cli
 from smartscript_depot.bridge.mcp_server import McpServer
-from smartscript_depot.calibration import ConformalGateComb
-from smartscript_depot.core.algebra import ExecContext
 from smartscript_depot.core.dag import DagManifest
 from smartscript_depot.core.executor import DagExecutor
 from smartscript_depot.core.registry import PackRegistry
-from smartscript_depot.frontier.distill import TraceEventV1
-from smartscript_depot.ledger import (
-    MerkleLedgerStore,
-    ReplayStepSpec,
-    TimeTravelReplayEngine,
-)
 from smartscript_depot.runtime_async import (
     AdaptiveBackpressureGovernor,
     StreamEventV1,
@@ -49,14 +40,11 @@ SRC_DIR = REPO_ROOT / "src"
 
 SYNTHETIC_OPENAI_SECRET = "sk" + "-synthetic0000"
 SYNTHETIC_GITHUB_SECRET = "ghp" + "_synthetic0000"
-HTTP_OK = 200
-EXPECTED_MCP_TOOL_COUNT = 13
+EXPECTED_MCP_TOOL_COUNT = 6
 
 EXPECTED_BUNDLED_NAMESPACES = (
     "bases",
     "constitution",
-    "context",
-    "frontier",
     "library",
     "meta",
     "multimodal",
@@ -65,20 +53,19 @@ EXPECTED_BUNDLED_NAMESPACES = (
 )
 
 NON_LEGACY_NAMESPACES = (
-    "frontier",
     "meta",
-    "context",
     "verify",
     "org",
     "multimodal",
 )
 
-NEW_FRONTIER_MCP_TOOLS = (
+KEPT_MCP_TOOLS = (
+    "depot_do",
+    "depot_explain",
+    "depot_still_gate",
+    "depot_video_judge",
+    "depot_doctor",
     "depot_verify",
-    "depot_optimize",
-    "depot_replay",
-    "depot_graph_cone",
-    "depot_blame",
 )
 
 
@@ -126,114 +113,6 @@ def _run_mcp_subprocess(
     stdout_text = proc.stdout.decode("utf-8")
     responses = [json.loads(line) for line in stdout_text.splitlines() if line.strip()]
     return proc, responses
-
-
-def _build_synthetic_traces() -> list[TraceEventV1]:
-    traces: list[TraceEventV1] = []
-    sessions = ("sess-alpha", "sess-beta", "sess-gamma")
-    for idx, session_id in enumerate(sessions):
-        traces.append(
-            TraceEventV1(
-                session_id=session_id,
-                step_op="fetch_note",
-                args_template={"topic": f"topic-{idx}"},
-                effect_row=("read_only",),
-                latency_ms=4.5,
-                cost_usd=0.0,
-                ok=True,
-                timestamp_utc=f"2026-01-01T00:0{idx}:00Z",
-            )
-        )
-        traces.append(
-            TraceEventV1(
-                session_id=session_id,
-                step_op="summarize_note",
-                args_template={"style": "concise", "topic": f"topic-{idx}"},
-                effect_row=("read_only",),
-                latency_ms=6.0,
-                cost_usd=0.0,
-                ok=True,
-                timestamp_utc=f"2026-01-01T00:0{idx}:01Z",
-            )
-        )
-    return traces
-
-
-def _create_sample_vault(vault_dir: Path) -> dict[Path, bytes]:
-    vault_dir.mkdir(parents=True, exist_ok=True)
-    files: dict[Path, bytes] = {}
-    notes = {
-        "architecture.md": (
-            "---\n"
-            "title: Architecture Overview\n"
-            "tags: [architecture, design]\n"
-            "scope: engineering\n"
-            "---\n\n"
-            "# Architecture Overview\n\n"
-            "The system uses a composable algebra and references [[ledger]] for auditing.\n"
-            "See also verification notes for static proofs.\n"
-        ),
-        "ledger.md": (
-            "---\n"
-            "title: Merkle Ledger\n"
-            "tags: [ledger, architecture]\n"
-            "scope: engineering\n"
-            "---\n\n"
-            "# Merkle Ledger\n\n"
-            "Stores tamper-evident execution DAGs for time-travel replay.\n"
-        ),
-        "verification.md": (
-            "---\n"
-            "title: Verification\n"
-            "tags: [verify, proofs]\n"
-            "scope: engineering\n"
-            "---\n\n"
-            "# Verification\n\n"
-            "Static effect, taint, and bounds verification before execution.\n"
-        ),
-    }
-    for name, body in notes.items():
-        note_path = vault_dir / name
-        raw = body.encode("utf-8")
-        note_path.write_bytes(raw)
-        files[note_path] = raw
-    return files
-
-
-def _record_failing_ledger_run(store: MerkleLedgerStore, run_id: str) -> str:
-    engine = TimeTravelReplayEngine(store)
-    steps = [
-        ReplayStepSpec(
-            step_id="ingest",
-            fn=lambda inp: {"x": int(inp.get("x", 1)) + 1, "ok": True},
-            op_id="ingest",
-            effect_row=("read_only",),
-            idempotent=True,
-        ),
-        ReplayStepSpec(
-            step_id="validate",
-            fn=lambda inp: {"ok": False, "verdict": "ERROR", "received": inp},
-            op_id="validate",
-            effect_row=("read_only",),
-            idempotent=True,
-            depends_on=("ingest",),
-        ),
-        ReplayStepSpec(
-            step_id="emit",
-            fn=lambda inp: {"ok": bool(inp.get("ok", True)), "summary": inp},
-            op_id="emit",
-            effect_row=("read_only",),
-            idempotent=True,
-            depends_on=("validate",),
-        ),
-    ]
-    recorded = engine.record_run(
-        run_id=run_id,
-        script_id="depot://tests/e2e-failing-run",
-        steps=steps,
-        initial_input={"x": 10},
-    )
-    return recorded.run_id
 
 
 # ---------------------------------------------------------------------------
@@ -329,79 +208,32 @@ def test_issue24_entry_point_plugin_discovery_and_cli(
 
 
 # ---------------------------------------------------------------------------
-# 2. Full Closed-Loop Cognitive Algebra End-to-End Test
+# 2. Lean Closed-Loop Cognitive Algebra End-to-End Test
 # ---------------------------------------------------------------------------
 
 
-def _verify_conformal_gate_step() -> None:
-    gate = ConformalGateComb(
-        judge=lambda _inp: {"probability": 0.92},
-        min_calibration=3,
-    )
-    for _ in range(4):
-        gate.observe_outcome(0.90, 1)
-    gate_res = gate({"text": "hello"}, ExecContext())
-    assert gate_res.ok is True
-    assert isinstance(gate_res.value, dict)
-    assert gate_res.value["decision"] in {"ACCEPT", "REJECT", "ESCALATE", "HOLD"}
-    assert gate_res.value["receipt"]["decision"] == gate_res.value["decision"]
-
-
-def _verify_studio_health(depot: Depot) -> None:
-    server = depot.studio(port=0, start=True)
-    try:
-        with urllib.request.urlopen(f"{server.url}/api/health", timeout=5) as resp:
-            assert resp.status == HTTP_OK
-            health_body = json.loads(resp.read().decode("utf-8"))
-            assert "ok" in health_body or "status" in health_body
-    finally:
-        server.stop()
-
-
-def test_full_closed_loop_cognitive_algebra_e2e(tmp_path: Path) -> None:
-    """Exercise the entire Cognitive Algebra loop in one connected Depot flow."""
-    ledger_path = tmp_path / "ledger.db"
-    vault_dir = tmp_path / "vault"
-    _create_sample_vault(vault_dir)
-
-    with Depot(ledger=ledger_path) as depot:
-        # 1. Distill traces -> smartscript.v2.1 manifest
-        traces = _build_synthetic_traces()
-        compiled = depot.distill(
-            traces,
-            pack_id="depot://distilled/e2e-loop",
-            min_occurrences=3,
-        )
-        assert compiled is not None
-        assert compiled.manifest is not None
-        assert compiled.manifest["schema_version"] == "smartscript.v2.1"
-
-        run_receipt = DagExecutor(registry=depot.registry).execute(
-            DagManifest.from_dict(compiled.manifest),
-            context={"text": "hello"},
-        )
-        assert run_receipt.status == "ok"
-
-        # 2. Static verification
-        proof = depot.verify(compiled.manifest)
+def test_full_closed_loop_cognitive_algebra_e2e() -> None:
+    """Exercise the lean v0.4.0 Depot loop: verify -> run -> async stream."""
+    manifest_dict = {
+        "schema_version": "smartscript.v2.1",
+        "id": "depot://tests/e2e-loop",
+        "name": "e2e-loop",
+        "expr": {"op": "encode", "codec": "query_norm"},
+    }
+    with Depot() as depot:
+        proof = depot.verify(manifest_dict)
         assert proof.ok is True
         assert proof.certificate.verified is True
 
-        # 3. E-Graph optimization
-        opt = depot.optimize(compiled.manifest, profile="balanced")
-        assert opt.verify_digest() is True
-        assert opt.accepted is True
+        run_receipt = depot.run(DagManifest.from_dict(manifest_dict), context={"text": "hello"})
+        assert run_receipt.status == "ok"
 
-        # 4. Conformal calibrated gating
-        _verify_conformal_gate_step()
-
-        # 5. Async streaming
         async def _collect_stream() -> list[StreamEventV1]:
             return [
                 ev
                 async for ev in depot.stream(
-                    compiled.manifest,
-                    {"text": "hello"},
+                    manifest_dict,
+                    "  Hello World  ",
                     governor=AdaptiveBackpressureGovernor(),
                 )
             ]
@@ -410,36 +242,11 @@ def test_full_closed_loop_cognitive_algebra_e2e(tmp_path: Path) -> None:
         assert events
         assert all(isinstance(ev, StreamEventV1) for ev in events)
 
-        # 6. Merkle ledger record + Time-travel replay
-        assert depot.ledger is not None
-        failing_run_id = _record_failing_ledger_run(depot.ledger, "run-e2e-loop-1")
-        diff = depot.replay(failing_run_id, fork_step=1, override={"x": 99, "ok": True})
-        assert diff.verify_signature() is True
-        assert diff.prefix_inclusion_proofs
-
-        # 7. Causal blame attribution
-        blame = depot.blame(failing_run_id)
-        assert blame.verify() is True
-        assert blame.ranked_attributions
-
-        # 8. MAP-Elites evolution
-        evo = depot.evolve(compiled.manifest, generations=2, offspring_per_gen=2)
-        assert evo.verify_digest() is True
-        assert evo.archive_size >= 1
-
-        # 9. Studio HTTP /api/health
-        _verify_studio_health(depot)
-
-        # 10. Knowledge graph cone retrieval
-        vkg = depot.graph(vault_dir)
-        cone = vkg.cone_retrieve(query="architecture")
-        assert cone.verify_digest() is True
-        assert cone.entries
-
-        # 11. Live Crucible s0_only
-        crucible_report = depot.crucible(mode="s0_only")
-        assert crucible_report.all_combinators_exercised is True
-        assert crucible_report.verify_digest() is True
+        exec_receipt = DagExecutor(registry=depot.registry).execute(
+            DagManifest.from_dict(manifest_dict),
+            context={"text": "hello"},
+        )
+        assert exec_receipt.status == "ok"
 
 
 # ---------------------------------------------------------------------------
@@ -447,93 +254,33 @@ def test_full_closed_loop_cognitive_algebra_e2e(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_cli_frontier_commands_round_trip(
-    tmp_path: Path,
+def test_cli_kept_commands_round_trip(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """All v0.3.0 frontier CLI commands exit 0 and emit valid JSON."""
-    vault_dir = tmp_path / "cli_vault"
-    original_files = _create_sample_vault(vault_dir)
-
-    ledger_path = tmp_path / "cli_ledger.db"
-    with MerkleLedgerStore(ledger_path) as store:
-        run_id = _record_failing_ledger_run(store, "run-cli-rt-1")
-
-    # verify
+    """All kept v0.4.0 CLI commands exit 0 and emit valid JSON."""
     assert depot_cli.main(["verify", "depot://bases/3gear-core", "--json"]) == 0
     verify_out = json.loads(capsys.readouterr().out)
     assert verify_out["ok"] is True
 
-    # optimize
-    assert (
-        depot_cli.main(
-            ["optimize", "depot://bases/3gear-core", "--profile", "min_cost", "--json"]
-        )
-        == 0
-    )
-    opt_out = json.loads(capsys.readouterr().out)
-    assert opt_out["profile"] == "min_cost"
-    assert opt_out["accepted"] is True
+    assert depot_cli.main(["list", "--json"]) == 0
+    list_out = json.loads(capsys.readouterr().out)
+    assert list_out["packs"]
 
-    # graph --cone
-    assert (
-        depot_cli.main(["graph", str(vault_dir), "--cone", "architecture", "--json"]) == 0
-    )
-    cone_out = json.loads(capsys.readouterr().out)
-    assert cone_out["entries"]
+    assert depot_cli.main(["inspect", "depot://bases/3gear-core", "--json"]) == 0
+    inspect_out = json.loads(capsys.readouterr().out)
+    assert inspect_out["id"] == "bases/3gear-core"
 
-    # graph --wikilink --dry-run (must leave vault files byte-for-byte untouched)
-    assert (
-        depot_cli.main(["graph", str(vault_dir), "--wikilink", "--dry-run", "--json"]) == 0
-    )
-    wiki_out = json.loads(capsys.readouterr().out)
-    assert wiki_out["dry_run"] is True
-    for path, expected_bytes in original_files.items():
-        assert path.read_bytes() == expected_bytes
+    assert depot_cli.main(["explain", "depot://bases/3gear-core", "--json"]) == 0
+    explain_out = json.loads(capsys.readouterr().out)
+    assert explain_out["explanation"].strip()
 
-    # crucible
-    assert depot_cli.main(["crucible", "--mode", "s0_only", "--json"]) == 0
-    crucible_out = json.loads(capsys.readouterr().out)
-    assert crucible_out["all_combinators_exercised"] is True
+    assert depot_cli.main(["doctor", "--json"]) == 0
+    doctor_out = json.loads(capsys.readouterr().out)
+    assert "providers" in doctor_out or "status" in doctor_out or "ok" in doctor_out
 
-    # replay
-    assert (
-        depot_cli.main(
-            [
-                "replay",
-                run_id,
-                "--ledger",
-                str(ledger_path),
-                "--fork-step",
-                "1",
-                "--override",
-                '{"x": 99}',
-                "--json",
-            ]
-        )
-        == 0
-    )
-    replay_out = json.loads(capsys.readouterr().out)
-    assert replay_out["original_run_id"] == run_id
-    assert replay_out["fork_step_index"] == 1
-
-    # blame
-    assert (
-        depot_cli.main(["blame", run_id, "--ledger", str(ledger_path), "--json"]) == 0
-    )
-    blame_out = json.loads(capsys.readouterr().out)
-    assert blame_out["run_id"] == run_id
-    assert blame_out["ranked_attributions"]
-
-    # evolve
-    assert (
-        depot_cli.main(
-            ["evolve", "default", "--generations", "2", "--offspring", "2", "--json"]
-        )
-        == 0
-    )
-    evolve_out = json.loads(capsys.readouterr().out)
-    assert evolve_out["archive_size"] >= 1
+    assert depot_cli.main(["do", "explain 3gear-core", "--read-only-leaf", "--json"]) == 0
+    do_out = json.loads(capsys.readouterr().out)
+    assert do_out["schema_version"] == "do.receipt.v1"
 
 
 # ---------------------------------------------------------------------------
@@ -553,7 +300,7 @@ def test_mcp_protocol_negotiation_and_stateless_subprocess() -> None:
                     "params": {
                         "protocolVersion": version,
                         "capabilities": {},
-                        "clientInfo": {"name": "e2e-suite", "version": "0.3.0"},
+                        "clientInfo": {"name": "e2e-suite", "version": "0.4.0"},
                     },
                 }
             ]
@@ -580,7 +327,7 @@ def test_mcp_protocol_negotiation_and_stateless_subprocess() -> None:
     tools = responses[0]["result"]["tools"]
     assert len(tools) == EXPECTED_MCP_TOOL_COUNT
     tool_map = {t["name"]: t for t in tools}
-    for name in NEW_FRONTIER_MCP_TOOLS:
+    for name in KEPT_MCP_TOOLS:
         assert name in tool_map
         assert tool_map[name]["inputSchema"]["type"] == "object"
 
@@ -590,18 +337,10 @@ def test_mcp_protocol_negotiation_and_stateless_subprocess() -> None:
     assert verify_payload["ok"] is True
 
 
-def test_mcp_frontier_tools_aliases_and_airlock(
-    tmp_path: Path,
+def test_mcp_kept_tools_aliases_and_airlock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Execute all 5 new frontier tools, verify parameter aliases, and prove airlock."""
-    vault_dir = tmp_path / "mcp_vault"
-    _create_sample_vault(vault_dir)
-
-    ledger_path = tmp_path / "mcp_ledger.db"
-    with MerkleLedgerStore(ledger_path) as store:
-        run_id = _record_failing_ledger_run(store, "run-mcp-e2e-1")
-
+    """Execute all 6 kept MCP tools, verify parameter aliases, and prove airlock."""
     monkeypatch.delenv("JEV_API_KEY", raising=False)
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
 
@@ -619,80 +358,18 @@ def test_mcp_frontier_tools_aliases_and_airlock(
         assert resp is not None
         return resp["result"]
 
-    # 5 new frontier tools end-to-end
     r_verify = _call("depot_verify", {"target": "depot://bases/3gear-core"})
     assert r_verify["isError"] is False
     assert json.loads(r_verify["content"][0]["text"])["ok"] is True
 
-    r_opt = _call(
-        "depot_optimize",
-        {
-            "expr": {
-                "op": "pipe",
-                "steps": [
-                    {"op": "invoke", "kind": "local", "name": "step_a"},
-                    {"op": "invoke", "kind": "local", "name": "step_b"},
-                ],
-            },
-            "profile": "balanced",
-        },
-    )
-    assert r_opt["isError"] is False
-    assert json.loads(r_opt["content"][0]["text"])["accepted"] is True
-
-    r_replay = _call(
-        "depot_replay",
-        {
-            "run_id": run_id,
-            "ledger": str(ledger_path),
-            "fork_step": 1,
-            "override": {"x": 99},
-        },
-    )
-    assert r_replay["isError"] is False
-    assert json.loads(r_replay["content"][0]["text"])["original_run_id"] == run_id
-
-    r_cone = _call(
-        "depot_graph_cone",
-        {"root": str(vault_dir), "query": "architecture"},
-    )
-    assert r_cone["isError"] is False
-    assert json.loads(r_cone["content"][0]["text"])["entries"]
-
-    r_blame = _call(
-        "depot_blame",
-        {"run_id": run_id, "ledger": str(ledger_path)},
-    )
-    assert r_blame["isError"] is False
-    assert json.loads(r_blame["content"][0]["text"])["ranked_attributions"]
-
-    # Parameter aliases on existing tools
     r_explain = _call("depot_explain", {"target": "depot://bases/3gear-core"})
     assert r_explain["isError"] is False
 
-    r_viz = _call(
-        "depot_visualize",
-        {"target": "depot://bases/3gear-core", "format": "mermaid"},
-    )
-    assert r_viz["isError"] is False
-
-    r_descend = _call(
-        "depot_context_descend",
-        {"root": str(vault_dir), "query": "architecture"},
-    )
-    assert r_descend["isError"] is False
-
-    r_distill = _call(
-        "depot_distill",
-        {
-            "traces": [t.to_dict() for t in _build_synthetic_traces()],
-            "min_support": 3,
-        },
-    )
-    assert r_distill["isError"] is False
-
     r_doctor = _call("depot_doctor", {"verbose": False})
     assert r_doctor["isError"] is False
+
+    r_do = _call("depot_do", {"intent": "explain 3gear-core", "read_only_leaf": True})
+    assert r_do["isError"] is False
 
     png_b64 = base64.b64encode(_make_png()).decode("ascii")
     r_still = _call(
@@ -719,14 +396,13 @@ def test_mcp_frontier_tools_aliases_and_airlock(
     # Fail-closed airlock blocks synthetic secrets
     for secret in (SYNTHETIC_OPENAI_SECRET, SYNTHETIC_GITHUB_SECRET):
         r_blocked = _call(
-            "depot_visualize",
+            "depot_verify",
             {
                 "manifest": {
-                    "id": "airlock-test",
+                    "id": f"leak-{secret}",
                     "name": f"leak-{secret}",
                     "steps": [],
                 },
-                "format": "json",
             },
         )
         assert r_blocked["isError"] is True
@@ -746,18 +422,12 @@ def test_cold_start_pep562_lazy_import_subprocess() -> None:
 import sys
 import smartscript_depot
 
-assert smartscript_depot.__version__ == "0.3.1", smartscript_depot.__version__
+assert smartscript_depot.__version__ == "0.4.0", smartscript_depot.__version__
 
 heavy_submodules = (
-    "smartscript_depot.optimizer",
     "smartscript_depot.verification",
-    "smartscript_depot.calibration",
     "smartscript_depot.runtime_async",
-    "smartscript_depot.ledger",
-    "smartscript_depot.causal",
-    "smartscript_depot.evolution",
-    "smartscript_depot.studio",
-    "smartscript_depot.frontier",
+    "smartscript_depot.explain",
 )
 loaded_eagerly = [m for m in heavy_submodules if m in sys.modules]
 assert not loaded_eagerly, f"Eagerly loaded heavy submodules: {loaded_eagerly}"
@@ -766,10 +436,10 @@ resolved = [
     smartscript_depot.Depot,
     smartscript_depot.Comb,
     smartscript_depot.Pipe,
-    smartscript_depot.optimize_expr,
     smartscript_depot.verify_manifest_static,
-    smartscript_depot.StudioServer,
-    smartscript_depot.diagnose_dag_failure,
+    smartscript_depot.AsyncComb,
+    smartscript_depot.StreamEventV1,
+    smartscript_depot.explain_pack,
 ]
 assert all(obj is not None for obj in resolved)
 print("PEP562_OK")

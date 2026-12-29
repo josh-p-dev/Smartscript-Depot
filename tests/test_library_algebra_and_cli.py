@@ -8,7 +8,6 @@ import json
 import socket
 import sys
 import urllib.request
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -18,12 +17,6 @@ from smartscript_depot.bridge.cli import main as cli_main
 from smartscript_depot.core.algebra import Comb, ExecContext, MaturityMeta
 from smartscript_depot.core.registry import PackRegistry
 from smartscript_depot.explain import explain_pack
-from smartscript_depot.frontier.distill import TraceEventV1
-from smartscript_depot.frontier.visualize import (
-    render_ascii_tree,
-    render_html_report,
-    render_mermaid,
-)
 from smartscript_depot.library.barge_in_turn import (
     BackgroundJob,
     BargeInTurnSmartScript,
@@ -267,14 +260,6 @@ class TestLibraryAlgebraAndManifests:
         explanation = explain_pack(uri)
         assert isinstance(explanation, str) and explanation.strip()
 
-        ascii_tree = render_ascii_tree(raw)
-        mermaid = render_mermaid(raw)
-        html_report = render_html_report(raw)
-
-        assert isinstance(ascii_tree, str) and ascii_tree.strip()
-        assert isinstance(mermaid, str) and ("graph" in mermaid or "flowchart" in mermaid)
-        assert isinstance(html_report, str) and "<html" in html_report.lower()
-
 
 class TestIdeaDistillerObsidianContextDescend:
     def test_backward_compat_when_vault_root_is_none(self) -> None:
@@ -346,10 +331,10 @@ class TestIdeaDistillerObsidianContextDescend:
 
         # Receipt proves local-only S0 context descend
         assert graph.context_receipt is not None
-        assert graph.context_receipt["uri"] == "depot://context/descend"
+        assert graph.context_receipt["uri"] == "local://obsidian-vault"
         assert graph.context_receipt["processing"] == "local_only"
         assert graph.context_receipt["judge_is_remote"] is False
-        assert graph.context_receipt["judge_destination"] == "local"
+        assert graph.context_receipt["judge_destination"] == "local_only"
         assert graph.context_receipt["scopes"] == ["10-Ideas", "20-Architecture"]
 
         # S0 Fence: zero reads from 99-Private, sentinel absent everywhere
@@ -365,138 +350,6 @@ class TestIdeaDistillerObsidianContextDescend:
 
 
 class TestCliVerbs:
-    @pytest.mark.parametrize("fmt", ["ascii", "mermaid", "html"])
-    def test_viz_stdout_and_out_file(
-        self,
-        fmt: str,
-        tmp_path: Path,
-        capsys: pytest.CaptureFixture[str],
-    ) -> None:
-        rc_stdout = cli_main(["viz", "depot://library/idea-distiller", "--format", fmt])
-        assert rc_stdout == 0
-        stdout_text = capsys.readouterr().out
-        assert stdout_text.strip()
-
-        out_file = tmp_path / f"idea-distiller.{fmt}.txt"
-        rc_file = cli_main(
-            ["viz", "depot://library/idea-distiller", "--format", fmt, "--out", str(out_file)]
-        )
-        assert rc_file == 0
-        assert out_file.is_file()
-        file_text = out_file.read_text(encoding="utf-8")
-        assert file_text.strip()
-        assert file_text.strip() == stdout_text.strip()
-
-        if fmt == "mermaid":
-            assert "graph" in file_text or "flowchart" in file_text
-        elif fmt == "html":
-            assert "<html" in file_text.lower()
-
-    def test_distill_jsonl_stdout_and_out_file(
-        self,
-        tmp_path: Path,
-        capsys: pytest.CaptureFixture[str],
-    ) -> None:
-        ts_base = datetime(2026, 12, 1, 12, 0, 0, tzinfo=UTC)
-        events = [
-            TraceEventV1(
-                session_id="sess-1",
-                step_op="fetch_note",
-                args_template={"vault": "ideas", "note_id": "n1"},
-                effect_row=("read_only",),
-                latency_ms=12.0,
-                cost_usd=0.0,
-                ok=True,
-                timestamp_utc=ts_base.replace(minute=1).isoformat(),
-            ),
-            TraceEventV1(
-                session_id="sess-1",
-                step_op="link_note",
-                args_template={"mode": "wikilink", "note_id": "n1"},
-                effect_row=("read_only",),
-                latency_ms=8.0,
-                cost_usd=0.0,
-                ok=True,
-                timestamp_utc=ts_base.replace(minute=2).isoformat(),
-            ),
-            TraceEventV1(
-                session_id="sess-2",
-                step_op="fetch_note",
-                args_template={"vault": "ideas", "note_id": "n2"},
-                effect_row=("read_only",),
-                latency_ms=11.0,
-                cost_usd=0.0,
-                ok=True,
-                timestamp_utc=ts_base.replace(minute=5).isoformat(),
-            ),
-            TraceEventV1(
-                session_id="sess-2",
-                step_op="link_note",
-                args_template={"mode": "wikilink", "note_id": "n2"},
-                effect_row=("read_only",),
-                latency_ms=7.0,
-                cost_usd=0.0,
-                ok=True,
-                timestamp_utc=ts_base.replace(minute=6).isoformat(),
-            ),
-        ]
-        traces_path = tmp_path / "traces.jsonl"
-        traces_path.write_text(
-            "\n".join(json.dumps(ev.to_dict()) for ev in events) + "\n",
-            encoding="utf-8",
-        )
-
-        rc_stdout = cli_main(
-            [
-                "distill",
-                str(traces_path),
-                "--pack-id",
-                "depot://distilled/note-linker",
-                "--min-occurrences",
-                "2",
-            ]
-        )
-        assert rc_stdout == 0
-        stdout_payload = json.loads(capsys.readouterr().out)
-        assert stdout_payload["schema_version"] == "smartscript.v2.1"
-        assert stdout_payload["id"] == "depot://distilled/note-linker"
-
-        out_manifest = tmp_path / "distilled.smartscript.json"
-        rc_file = cli_main(
-            [
-                "distill",
-                str(traces_path),
-                "--pack-id",
-                "depot://distilled/note-linker",
-                "--min-occurrences",
-                "2",
-                "--out",
-                str(out_manifest),
-            ]
-        )
-        assert rc_file == 0
-        file_payload = json.loads(out_manifest.read_text(encoding="utf-8"))
-        assert file_payload["schema_version"] == "smartscript.v2.1"
-        assert file_payload["id"] == "depot://distilled/note-linker"
-
-        def _strip_volatile_timestamps(payload: dict[str, Any]) -> dict[str, Any]:
-            normalized = json.loads(json.dumps(payload))
-            for meta_key in ("maturity", "maturity_meta"):
-                meta = normalized.get(meta_key)
-                if isinstance(meta, dict):
-                    created = datetime.fromisoformat(meta["created_utc"])
-                    expiry = datetime.fromisoformat(meta["expiry_utc"])
-                    assert created.tzinfo == UTC
-                    assert expiry.tzinfo == UTC
-                    assert expiry > created
-                    if "expiry" in meta:
-                        assert meta["expiry"] == meta["expiry_utc"]
-                    for ts_key in ("created_utc", "expiry", "expiry_utc"):
-                        meta.pop(ts_key, None)
-            return normalized
-
-        assert _strip_volatile_timestamps(file_payload) == _strip_volatile_timestamps(stdout_payload)
-
     def test_mcp_help_exits_zero_without_importing_mcp_server(
         self,
         monkeypatch: pytest.MonkeyPatch,

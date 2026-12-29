@@ -3,24 +3,12 @@
 from __future__ import annotations
 
 import re
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from smartscript_depot.context.contracts import (
-    ContextBudget,
-    ContextGrant,
-    ContextNeed,
-)
-from smartscript_depot.context.descend import (
-    ContextDescendEngine,
-    DefaultLocalJudge,
-)
-from smartscript_depot.context.obsidian_store import (
-    ObsidianVaultStore,
-    VaultNote,
-)
 from smartscript_depot.core.algebra import (
     Comb,
     Fence,
@@ -28,6 +16,18 @@ from smartscript_depot.core.algebra import (
     MaturityMeta,
     Store,
 )
+
+
+@dataclass(frozen=True)
+class _VaultNote:
+    """Minimal self-contained Markdown note representation for local vault scanning."""
+
+    note_id: str
+    title: str
+    rel_path: str
+    tags: tuple[str, ...]
+    body: str
+    scopes: tuple[str, ...]
 
 try:
     from smartscript_depot.core.base import SmartScript
@@ -87,7 +87,7 @@ DEFAULT_CONTEXT_APP_ID = "obsidian_ideas"
 DEFAULT_CONTEXT_SLOT = "prior_ideas"
 DEFAULT_CONTEXT_SCOPES: tuple[str, ...] = ("10-Ideas", "20-Architecture")
 DEFAULT_CONTEXT_PROCESSING = "local_only"
-DEFAULT_CONTEXT_URI = "depot://context/descend"
+DEFAULT_CONTEXT_URI = "local://obsidian-vault"
 DEFAULT_DUPLICATE_THRESHOLD = 0.45
 _CONTEXT_FIELDS: tuple[str, ...] = (
     "title",
@@ -182,7 +182,7 @@ def _content_tokens(text: str) -> set[str]:
     }
 
 
-def _note_similarity(query_text: str, note: VaultNote) -> float:
+def _note_similarity(query_text: str, note: _VaultNote) -> float:
     query_tokens = _content_tokens(query_text)
     if not query_tokens:
         return 0.0
@@ -274,6 +274,41 @@ def _normalize_comb_input(inp: Any) -> dict[str, Any]:
         "slot": DEFAULT_CONTEXT_SLOT,
         "duplicate_threshold": DEFAULT_DUPLICATE_THRESHOLD,
     }
+
+
+def _scan_vault_notes(vault_root: Path, allowed_scopes: frozenset[str]) -> list[_VaultNote]:
+    """Scan local Markdown notes strictly inside granted top-level scope directories."""
+    if not vault_root.is_dir():
+        return []
+    notes: list[_VaultNote] = []
+    for scope in sorted(allowed_scopes):
+        scope_dir = vault_root / scope
+        if not scope_dir.is_dir():
+            continue
+        for md_path in sorted(scope_dir.rglob("*.md")):
+            try:
+                body = md_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            rel_path = md_path.relative_to(vault_root).as_posix()
+            title = md_path.stem
+            for line in body.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("# "):
+                    title = stripped[2:].strip() or title
+                    break
+            tags = tuple(dict.fromkeys(m.lower() for m in _TAG_RE.findall(body)))
+            notes.append(
+                _VaultNote(
+                    note_id=rel_path,
+                    title=title,
+                    rel_path=rel_path,
+                    tags=tags,
+                    body=body,
+                    scopes=(scope,),
+                )
+            )
+    return notes
 
 
 def _dedupe_tuple(*groups: Sequence[str]) -> tuple[str, ...]:
@@ -407,6 +442,7 @@ class IdeaDistillerSmartScript(SmartScript):
         if not decision:
             return None
 
+        t0 = time.perf_counter()
         active_scopes = _normalize_scopes(payload.get("scopes"))
         allowed_scopes = frozenset(active_scopes)
         app_id = str(payload.get("app_id") or DEFAULT_CONTEXT_APP_ID)
@@ -415,58 +451,12 @@ class IdeaDistillerSmartScript(SmartScript):
             payload.get("duplicate_threshold", DEFAULT_DUPLICATE_THRESHOLD)
         )
 
-        budget = ContextBudget(
-            max_nodes=24,
-            max_depth=3,
-            max_model_calls=0,
-            max_tokens=4000,
-            deadline_ms=1000,
-        )
-        grant = ContextGrant(
-            app_id=app_id,
-            person_id="local_user",
-            allowed_scopes=allowed_scopes,
-            allowed_fields=frozenset(_CONTEXT_FIELDS),
-            allowed_influences=frozenset(_CONTEXT_INFLUENCES),
-            allowed_processing=frozenset({DEFAULT_CONTEXT_PROCESSING}),
-            max_budget=budget,
-        )
-        need = ContextNeed(
-            slot=slot,
-            mode="optional",
-            purpose="Find overlapping local vault notes for wikilinks and duplicate detection.",
-            decision=decision,
-            scopes=active_scopes,
-            fields=_CONTEXT_FIELDS,
-            may_influence=_CONTEXT_INFLUENCES,
-            processing=DEFAULT_CONTEXT_PROCESSING,
-            budget=budget,
-        )
+        notes = _scan_vault_notes(Path(vault_root), allowed_scopes)
+        status = "ok" if Path(vault_root).is_dir() else "unavailable"
+        stop_reason = "completed" if notes else ("vault_missing" if status == "unavailable" else "no_matches")
 
-        store = ObsidianVaultStore(vault_root, namespace="ideas")
-        if store.is_available():
-            store.refresh()
-
-        judge = DefaultLocalJudge()
-        engine = ContextDescendEngine(store, judge=judge, cache_enabled=True)
-        descend_result = engine.resolve_with_receipt(need, grant)
-        slice_obj = descend_result.slice
-        receipt = descend_result.receipt
-
-        matched_notes: dict[str, VaultNote] = {}
-        if slice_obj.status not in ("denied", "unavailable", "stale") and store.is_available():
-            for sig in slice_obj.signals:
-                if sig.source_ref.startswith("note:"):
-                    nid = sig.source_ref[len("note:") :]
-                    note = store.get_authorized_note(nid, allowed_scopes)
-                    if note is not None:
-                        matched_notes[note.note_id] = note
-
-            for note, _score in store.direct_leaf_search(decision, allowed_scopes, limit=12):
-                matched_notes.setdefault(note.note_id, note)
-
-        ranked_matches: list[tuple[float, VaultNote]] = []
-        for note in matched_notes.values():
+        ranked_matches: list[tuple[float, _VaultNote]] = []
+        for note in notes:
             sim = _note_similarity(raw_text, note)
             if sim > 0.0:
                 ranked_matches.append((sim, note))
@@ -497,25 +487,26 @@ class IdeaDistillerSmartScript(SmartScript):
                     {k: v for k, v in entry.items() if k != "tokens"}
                 )
 
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         context_receipt = {
             "uri": DEFAULT_CONTEXT_URI,
             "app_id": app_id,
             "slot": slot,
             "scopes": list(active_scopes),
-            "processing": slice_obj.processing,
-            "status": slice_obj.status,
-            "stop_reason": slice_obj.stop_reason,
-            "revision": receipt.revision,
-            "store_reads": receipt.store_reads,
-            "cache_hit": receipt.cache_hit,
-            "model_calls": receipt.model_calls,
-            "nodes_visited": receipt.nodes_visited,
-            "direct_leaf_hits": receipt.direct_leaf_hits,
-            "elapsed_ms": receipt.elapsed_ms,
+            "processing": DEFAULT_CONTEXT_PROCESSING,
+            "status": status,
+            "stop_reason": stop_reason,
+            "revision": 0,
+            "store_reads": len(notes),
+            "cache_hit": False,
+            "model_calls": 0,
+            "nodes_visited": len(notes),
+            "direct_leaf_hits": len(ranked_matches),
+            "elapsed_ms": elapsed_ms,
             "matched_notes": len(ranked_matches),
             "duplicate_threshold": duplicate_threshold,
-            "judge_destination": judge.destination,
-            "judge_is_remote": judge.is_remote,
+            "judge_destination": "local_only",
+            "judge_is_remote": False,
         }
 
         return {

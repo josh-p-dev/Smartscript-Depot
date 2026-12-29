@@ -70,7 +70,7 @@ In v0.2.0, configuration is organized cleanly into composable sections:
   - `local_stt` — local speech-to-text.
   - `local_tts` — local text-to-speech.
   - `local_wake` — local wake-word detection.
-- **`[context]`** — shared context budget, descent policy, and provenance rules (used by `depot://context/descend`).
+- **`[context]`** — shared context budget and provenance policy.
 - **`[apps.<name>]`** — open per-app overrides for any host application without hardcoding app names in the core engine.
 
 ### Modality-True Multimodal Routing

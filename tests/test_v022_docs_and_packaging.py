@@ -8,31 +8,28 @@ import smartscript_depot
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-FRONTIER_CLASS_EXPORTS = (
-    "Race",
-    "Speculate",
-    "TournamentReceiptV1",
-    "DistilledMotif",
-    "TraceEventV1",
+CORE_CLASS_EXPORTS = (
+    "Depot",
+    "Comb",
 )
 
-FRONTIER_FUNC_EXPORTS = (
-    "compile_motif_to_manifest",
-    "mine_repeated_motifs",
-    "render_ascii_tree",
-    "render_mermaid",
-    "render_html_report",
+CORE_FUNC_EXPORTS = (
+    "Pipe",
+    "FanOut",
+    "Fallback",
+    "compile_expr",
+    "explain_pack",
+    "verify_manifest_static",
+    "lift_sync_comb",
 )
 
 MCP_TOOL_NAMES = (
     "depot_do",
     "depot_explain",
-    "depot_context_descend",
     "depot_still_gate",
     "depot_video_judge",
-    "depot_distill",
-    "depot_visualize",
     "depot_doctor",
+    "depot_verify",
 )
 
 MCP_REQUIRED_TOKENS = (
@@ -65,25 +62,18 @@ CORE_MANTRA_LINES = (
 
 README_REQUIRED_TOKENS = (
     "docs/assets/now_its_time_to_rebuild_meme.jpg",
-    "0.108ms",
-    "0.015ms",
-    "4.52x",
-    "61,331",
-    "0.61ms",
-    "133,326",
     "smartscript-depot mcp",
     "docs/MCP_SERVER.md",
     "from smartscript_depot import do",
+    "archive/frontier-2026-12-28",
 )
 
 EXTENDING_REQUIRED_TOKENS = (
     ".to_comb()",
     "MaturityMeta",
     "v2.1",
-    "depot://context/descend",
-    "smartscript-depot viz",
-    "smartscript-depot distill",
     "smartscript-depot mcp",
+    "smartscript-depot verify",
 )
 
 HYGIENE_SCAN_FILES = (
@@ -106,23 +96,23 @@ FORBIDDEN_PATTERNS = (
 )
 
 
-def test_version_is_0_3_1_and_matches_pyproject() -> None:
+def test_version_is_0_4_0_and_matches_pyproject() -> None:
     pyproject_path = REPO_ROOT / "pyproject.toml"
     pyproject_data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
     project_version = pyproject_data["project"]["version"]
-    assert project_version == "0.3.1"
-    assert smartscript_depot.__version__ == "0.3.1"
+    assert project_version == "0.4.0"
+    assert smartscript_depot.__version__ == "0.4.0"
     assert smartscript_depot.__version__ == project_version
 
 
-def test_frontier_reexports_available_and_typed() -> None:
-    for name in FRONTIER_CLASS_EXPORTS:
+def test_core_reexports_available_and_typed() -> None:
+    for name in CORE_CLASS_EXPORTS:
         assert hasattr(smartscript_depot, name), f"Missing class re-export: {name}"
         obj = getattr(smartscript_depot, name)
         assert isinstance(obj, type), f"Expected {name} to be a class, got {type(obj).__name__}"
         assert name in smartscript_depot.__all__, f"{name} missing from __all__"
 
-    for name in FRONTIER_FUNC_EXPORTS:
+    for name in CORE_FUNC_EXPORTS:
         assert hasattr(smartscript_depot, name), f"Missing function re-export: {name}"
         obj = getattr(smartscript_depot, name)
         assert callable(obj), f"Expected {name} to be callable, got {type(obj).__name__}"

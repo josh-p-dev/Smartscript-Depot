@@ -2362,45 +2362,6 @@ def compile_expr(expr_dict: dict[str, Any]) -> Comb[Any, Any]:
             meta=meta,
         )
 
-    if op == "race":
-        try:
-            from smartscript_depot.frontier.speculative import RaceComb
-        except ImportError as exc:
-            raise AlgebraCompileError(
-                f"race expression requires smartscript_depot.frontier.speculative: {exc}"
-            ) from exc
-        arms_spec = expr_dict.get("arms") or expr_dict.get("branches") or expr_dict.get("children")
-        if not isinstance(arms_spec, list) or not arms_spec:
-            raise AlgebraCompileError("race expression requires non-empty 'arms'/'branches'/'children'")
-        compiled_arms = [compile_expr(dict(arm)) for arm in arms_spec]
-        return RaceComb(
-            compiled_arms,
-            quorum=int(expr_dict.get("quorum", 1)),
-            timeout_s=expr_dict.get("timeout_s"),
-            cancel_losers=bool(expr_dict.get("cancel_losers", True)),
-        )
-
-    if op == "speculate":
-        try:
-            from smartscript_depot.frontier.speculative import SpeculateComb
-        except ImportError as exc:
-            raise AlgebraCompileError(
-                f"speculate expression requires smartscript_depot.frontier.speculative: {exc}"
-            ) from exc
-        fast_spec = expr_dict.get("fast_arm") or expr_dict.get("fast")
-        deep_spec = expr_dict.get("deep_arm") or expr_dict.get("deep")
-        if not isinstance(fast_spec, Mapping) or not isinstance(deep_spec, Mapping):
-            raise AlgebraCompileError(
-                "speculate expression requires 'fast_arm'/'fast' and 'deep_arm'/'deep' mappings"
-            )
-        return SpeculateComb(
-            compile_expr(dict(fast_spec)),
-            compile_expr(dict(deep_spec)),
-            confidence_threshold=float(expr_dict.get("confidence_threshold", 0.85)),
-            timeout_s=expr_dict.get("timeout_s"),
-            parallel_launch=bool(expr_dict.get("parallel_launch", False)),
-        )
-
     if op == "partial":
         target_spec = expr_dict.get("fn") or expr_dict.get("target") or expr_dict.get("body")
         bound_raw = expr_dict.get("kwargs") or expr_dict.get("params") or {}

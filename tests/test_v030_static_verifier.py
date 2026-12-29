@@ -720,12 +720,11 @@ class TestProofCertificate:
 class TestBundledPacksVerification:
     def test_all_bundled_packs_verify_and_meet_latency_gate(self) -> None:
         pack_paths = sorted(PACKS_ROOT.rglob("*.smartscript.json"))
-        assert len(pack_paths) >= 24
+        assert len(pack_paths) >= 18
 
-        # Ensure frontier/static-verify.smartscript.json is present and parses as DagManifest
-        static_verify_pack = PACKS_ROOT / "frontier" / "static-verify.smartscript.json"
-        assert static_verify_pack.is_file()
-        sv_data = json.loads(static_verify_pack.read_text(encoding="utf-8"))
+        verify_pack = PACKS_ROOT / "verify" / "slice.smartscript.json"
+        assert verify_pack.is_file()
+        sv_data = json.loads(verify_pack.read_text(encoding="utf-8"))
         DagManifest.from_dict(sv_data)
 
         timings_ms: list[float] = []
