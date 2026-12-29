@@ -1,0 +1,246 @@
+{
+  "schema_version": "smartscript.v2.1",
+  "id": "frontier/causal-blame",
+  "uri": "depot://frontier/causal-blame",
+  "name": "Causal Blame Debugger",
+  "version": "1.0.0",
+  "description": "Deterministic causal root-cause debugger combining exact/Monte-Carlo Shapley attribution, Halpern-Pearl counterfactual interventions, and delta-debugging (ddmin) DAG minimization to emit a signed CausalBlameReceiptV1.",
+  "expr": {
+    "op": "pipe",
+    "children": [
+      {
+        "op": "fence",
+        "guard": "airlock"
+      },
+      {
+        "op": "fanout",
+        "children": [
+          {
+            "op": "call",
+            "step_op": "shapley_attribution",
+            "args_template": {
+              "dag": "$param_dag",
+              "failed_node": "$param_failed_node",
+              "seed": "$param_seed",
+              "monte_carlo_samples": "$param_monte_carlo_samples"
+            },
+            "effect_row": [
+              "read:execution_dag",
+              "compute:shapley"
+            ]
+          },
+          {
+            "op": "call",
+            "step_op": "counterfactual_interventions",
+            "args_template": {
+              "dag": "$param_dag",
+              "failed_node": "$param_failed_node",
+              "max_interventions": "$param_max_interventions"
+            },
+            "effect_row": [
+              "read:execution_dag",
+              "compute:counterfactual"
+            ]
+          },
+          {
+            "op": "call",
+            "step_op": "ddmin_minimizer",
+            "args_template": {
+              "dag": "$param_dag",
+              "failed_node": "$param_failed_node"
+            },
+            "effect_row": [
+              "read:execution_dag",
+              "compute:ddmin"
+            ]
+          }
+        ]
+      },
+      {
+        "op": "call",
+        "step_op": "causal_blame_receipt",
+        "args_template": {
+          "dag": "$param_dag",
+          "failed_node": "$param_failed_node",
+          "shapley": "$fanout_0",
+          "counterfactuals": "$fanout_1",
+          "minimal_dag": "$fanout_2"
+        },
+        "effect_row": [
+          "emit:causal_blame_receipt",
+          "receipt_digest"
+        ]
+      },
+      {
+        "op": "store",
+        "target": "receipt"
+      }
+    ]
+  },
+  "effect_row": [
+    "security:airlock",
+    "read:execution_dag",
+    "compute:shapley",
+    "compute:counterfactual",
+    "compute:ddmin",
+    "emit:causal_blame_receipt",
+    "receipt_digest",
+    "store:receipt"
+  ],
+  "io_schema": {
+    "input": {
+      "type": "object",
+      "required": [
+        "dag",
+        "failed_node"
+      ],
+      "properties": {
+        "dag": {
+          "type": "object",
+          "description": "Execution DAG capturing nodes, directed edges, inputs, outputs, and failure status."
+        },
+        "failed_node": {
+          "type": "string",
+          "description": "Identifier of the failing target node in the execution DAG."
+        },
+        "seed": {
+          "type": "integer",
+          "default": 0,
+          "description": "Deterministic PRNG seed for Monte-Carlo Shapley sampling."
+        },
+        "monte_carlo_samples": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 256,
+          "description": "Number of permutation samples when exact Shapley enumeration is exceeded."
+        },
+        "max_interventions": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 64,
+          "description": "Maximum number of Halpern-Pearl counterfactual interventions to evaluate."
+        },
+        "deterministic_replay": {
+          "type": [
+            "boolean",
+            "object"
+          ],
+          "default": true,
+          "description": "Enable deterministic recorded replay (boolean toggle or cassette/replay_hook configuration object) to preserve ddmin and counterfactual monotonicity."
+        }
+      }
+    },
+    "output": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "failed_node",
+        "shapley_scores",
+        "ranked_attributions",
+        "top_suspects",
+        "counterfactuals",
+        "minimal_failing_nodes",
+        "minimal_dag_size",
+        "original_dag_size",
+        "sha256_digest"
+      ],
+      "properties": {
+        "schema_version": {
+          "type": "string",
+          "const": "causal_blame_receipt.v1"
+        },
+        "failed_node": {
+          "type": "string"
+        },
+        "shapley_scores": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number"
+          },
+          "description": "Mapping of node IDs to their Shapley blame attribution scores."
+        },
+        "ranked_attributions": {
+          "type": "array",
+          "description": "Per-node BlameAttributionV1 records ranked by composite causal blame, including Shapley uncertainty bounds.",
+          "items": {
+            "type": "object",
+            "required": [
+              "node_id",
+              "failure_shapley",
+              "failure_shapley_se",
+              "failure_shapley_ci_low",
+              "failure_shapley_ci_high"
+            ],
+            "properties": {
+              "node_id": {
+                "type": "string"
+              },
+              "failure_shapley": {
+                "type": "number"
+              },
+              "failure_shapley_se": {
+                "type": "number",
+                "minimum": 0.0,
+                "description": "Standard error of the failure Shapley attribution estimate (0.0 for exact enumeration)."
+              },
+              "failure_shapley_ci_low": {
+                "type": "number",
+                "description": "Lower confidence interval bound for failure_shapley."
+              },
+              "failure_shapley_ci_high": {
+                "type": "number",
+                "description": "Upper confidence interval bound for failure_shapley."
+              }
+            }
+          }
+        },
+        "top_suspects": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Node IDs ranked in descending order of causal blame."
+        },
+        "counterfactuals": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          },
+          "description": "Halpern-Pearl counterfactual intervention results."
+        },
+        "minimal_failing_nodes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "1-minimal subset of nodes preserving failure as found by ddmin."
+        },
+        "minimal_dag_size": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "original_dag_size": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "signature": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional cryptographic signature over the canonical receipt payload."
+        },
+        "sha256_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    }
+  },
+  "maturity_meta": {
+    "tier": "frontier",
+    "stability": "experimental",
+    "determinism": "receipt_sha256"
+  },
+  "fallback_ref": "depot://bases/3gear-core"
+}
