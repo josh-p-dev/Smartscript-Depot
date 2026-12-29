@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import copy
-import hashlib
 import hmac
-import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from smartscript_depot.core.algebra import (
     AlgebraCompileError,
     ExecContext,
     compile_expr,
+)
+from smartscript_depot.core.canonical import (
+    canonical_json_bytes,
+    sha256_canonical,
 )
 from smartscript_depot.optimizer.cost_model import CostModel, CostProfile
 from smartscript_depot.optimizer.egraph import (
@@ -24,17 +26,32 @@ from smartscript_depot.optimizer.egraph import (
 )
 from smartscript_depot.optimizer.rewrites import default_rewrite_rules
 
+if TYPE_CHECKING:
+    from smartscript_depot.verification import StaticVerificationReport
+
 
 def canonical_sha256(payload: Any) -> str:
     """Compute a deterministic canonical SHA-256 hex digest for JSON-like payloads."""
-    raw = json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        default=str,
-    ).encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()
+    return sha256_canonical(payload)
+
+
+def _extract_expr_dict(expr_or_comb: Any) -> dict[str, Any]:
+    """Extract a deep-copied expression dict from a Mapping or Python-built Comb."""
+    if isinstance(expr_or_comb, Mapping):
+        return copy.deepcopy(dict(expr_or_comb))
+    raw_expr = getattr(expr_or_comb, "_expr_dict", None)
+    if isinstance(raw_expr, Mapping):
+        return copy.deepcopy(dict(raw_expr))
+    to_expr = getattr(expr_or_comb, "to_expr", None)
+    if callable(to_expr):
+        extracted = to_expr()
+        if isinstance(extracted, Mapping):
+            return copy.deepcopy(dict(extracted))
+    msg = (
+        "Expected an expression Mapping or Comb object with '_expr_dict' or 'to_expr()', "
+        f"got {type(expr_or_comb).__name__}"
+    )
+    raise TypeError(msg)
 
 
 @dataclass(frozen=True)
@@ -122,6 +139,7 @@ class OptimizationReceiptV1:
     witness: dict[str, Any]
     sha256_digest: str
     schema_version: str = "optimization_receipt.v1"
+    static_proof_sha256: str | None = None
 
     def _unsigned_dict(self) -> dict[str, Any]:
         return {
@@ -147,6 +165,7 @@ class OptimizationReceiptV1:
             "effect_row_before": list(self.effect_row_before),
             "effect_row_after": list(self.effect_row_after),
             "witness": dict(self.witness),
+            "static_proof_sha256": self.static_proof_sha256,
         }
 
     def to_dict(self) -> dict[str, Any]:
@@ -368,7 +387,7 @@ def verify_semantic_equivalence(
 
 
 def optimize_expr(
-    expr: Mapping[str, Any],
+    expr: Mapping[str, Any] | Any,
     *,
     profile: CostProfile = "balanced",
     rules: Sequence[Rewrite] | None = None,
@@ -381,11 +400,15 @@ def optimize_expr(
     router_factory: Callable[[], Any] | None = None,
     equivalence_mode: str = "strict",
     result_comparator: Callable[[Any, Any], bool] | None = None,
-    force_candidate_expr: Mapping[str, Any] | None = None,
+    force_candidate_expr: Mapping[str, Any] | Any | None = None,
+    verify_static: bool = False,
+    static_policy: Any | None = None,
+    fail_closed_static: bool = False,
+    manifest_id: str = "certgraph_opt",
 ) -> OptimizationReceiptV1:
     """Optimize a `smartscript.v2.1` expression via E-Graph saturation with fail-closed rollback."""
     cost_model = CostModel(profile=profile)
-    original_expr = copy.deepcopy(dict(expr))
+    original_expr = _extract_expr_dict(expr)
 
     egraph = EGraph()
     root_id = egraph.add_expr(original_expr)
@@ -400,7 +423,7 @@ def optimize_expr(
 
     cost_before_vec = cost_model.expr_cost(original_expr)
     if force_candidate_expr is not None:
-        candidate_expr = copy.deepcopy(dict(force_candidate_expr))
+        candidate_expr = _extract_expr_dict(force_candidate_expr)
         cost_after_vec = cost_model.expr_cost(candidate_expr)
     else:
         extraction = cost_model.extract(egraph, root_id)
@@ -432,6 +455,43 @@ def optimize_expr(
         selected_cost_dict = cost_before_vec.to_dict()
         selected_effect_row = witness.effect_row_before
 
+    static_proof_sha256: str | None = None
+    if verify_static:
+        from smartscript_depot.verification import verify_manifest_static
+
+        static_report = verify_manifest_static(
+            {
+                "schema_version": "smartscript.v2.1",
+                "id": manifest_id,
+                "expr": selected_expr,
+            },
+            policy=static_policy,
+        )
+        static_proof_sha256 = static_report.certificate.certificate_sha256
+        if fail_closed_static and not static_report.ok:
+            was_candidate = selected_expr is not original_expr
+            accepted = False
+            rolled_back = True
+            static_reason = f"Static verification failed for manifest {manifest_id!r}"
+            rollback_reason = (
+                static_reason
+                if rollback_reason is None
+                else f"{rollback_reason}; {static_reason}"
+            )
+            selected_expr = original_expr
+            selected_cost_dict = cost_before_vec.to_dict()
+            selected_effect_row = witness.effect_row_before
+            if was_candidate:
+                fallback_report = verify_manifest_static(
+                    {
+                        "schema_version": "smartscript.v2.1",
+                        "id": manifest_id,
+                        "expr": selected_expr,
+                    },
+                    policy=static_policy,
+                )
+                static_proof_sha256 = fallback_report.certificate.certificate_sha256
+
     original_sha = canonical_sha256(original_expr)
     selected_sha = canonical_sha256(selected_expr)
 
@@ -458,6 +518,7 @@ def optimize_expr(
         effect_row_after=selected_effect_row,
         witness=witness.to_dict(),
         sha256_digest="",
+        static_proof_sha256=static_proof_sha256,
     )
     digest = canonical_sha256(receipt_draft._unsigned_dict())
     return OptimizationReceiptV1(
@@ -484,14 +545,69 @@ def optimize_expr(
         witness=receipt_draft.witness,
         sha256_digest=digest,
         schema_version=receipt_draft.schema_version,
+        static_proof_sha256=receipt_draft.static_proof_sha256,
     )
+
+
+class CertGraph:
+    """Bridge helper uniting E-Graph optimization, canonical digests, and static certification."""
+
+    @staticmethod
+    def extract_expr(expr_or_comb: Any) -> dict[str, Any]:
+        """Extract a normalized `smartscript.v2.1` expression dict from a Mapping or Comb."""
+        return _extract_expr_dict(expr_or_comb)
+
+    @staticmethod
+    def canonical_digest(expr_or_comb: Any) -> str:
+        """Compute the canonical SHA-256 digest for an expression Mapping or Comb."""
+        return sha256_canonical(CertGraph.extract_expr(expr_or_comb))
+
+    @staticmethod
+    def certify_expr(
+        expr_or_comb: Any,
+        *,
+        policy: Any | None = None,
+        manifest_id: str = "certgraph",
+    ) -> StaticVerificationReport:
+        """Run static verification and seal a proof certificate for an expression or Comb."""
+        from smartscript_depot.verification import verify_manifest_static
+
+        expr_dict = CertGraph.extract_expr(expr_or_comb)
+        return verify_manifest_static(
+            {
+                "schema_version": "smartscript.v2.1",
+                "id": manifest_id,
+                "expr": expr_dict,
+            },
+            policy=policy,
+        )
+
+    @staticmethod
+    def optimize(
+        expr_or_comb: Any,
+        *,
+        profile: CostProfile = "balanced",
+        verify_static: bool = True,
+        static_policy: Any | None = None,
+        fail_closed_static: bool = True,
+        **kwargs: Any,
+    ) -> OptimizationReceiptV1:
+        """Optimize an expression or Comb with static verification enabled by default."""
+        return optimize_expr(
+            expr_or_comb,
+            profile=profile,
+            verify_static=verify_static,
+            static_policy=static_policy,
+            fail_closed_static=fail_closed_static,
+            **kwargs,
+        )
 
 
 def egraph_optimize_handler(inp: Any, ctx: ExecContext) -> dict[str, Any]:
     """Local `Invoke` handler for `egraph_optimize` returning a signed `OptimizationReceiptV1` dict."""
     payload: Mapping[str, Any] = inp if isinstance(inp, Mapping) else ctx.inputs
     expr = payload.get("expr")
-    if not isinstance(expr, Mapping):
+    if expr is None:
         raise TypeError("egraph_optimize_handler requires an 'expr' mapping in input or ctx.inputs")
 
     profile: CostProfile = payload.get("profile", "balanced")
@@ -502,6 +618,16 @@ def egraph_optimize_handler(inp: Any, ctx: ExecContext) -> dict[str, Any]:
     time_budget_s = payload.get("time_budget_s")
     equivalence_mode = str(payload.get("equivalence_mode", "strict"))
     router_factory = (lambda: ctx.router) if ctx.router is not None else None
+
+    optional_kwargs: dict[str, Any] = {}
+    if "verify_static" in payload:
+        optional_kwargs["verify_static"] = bool(payload["verify_static"])
+    if "static_policy" in payload:
+        optional_kwargs["static_policy"] = payload["static_policy"]
+    if "fail_closed_static" in payload:
+        optional_kwargs["fail_closed_static"] = bool(payload["fail_closed_static"])
+    if "manifest_id" in payload:
+        optional_kwargs["manifest_id"] = str(payload["manifest_id"])
 
     receipt = optimize_expr(
         expr,
@@ -514,14 +640,17 @@ def egraph_optimize_handler(inp: Any, ctx: ExecContext) -> dict[str, Any]:
         bindings=ctx.bindings,
         router_factory=router_factory,
         equivalence_mode=equivalence_mode,
+        **optional_kwargs,
     )
     return receipt.to_dict()
 
 
 __all__ = [
+    "CertGraph",
     "DifferentialCaseResult",
     "EquivalenceWitness",
     "OptimizationReceiptV1",
+    "canonical_json_bytes",
     "canonical_sha256",
     "egraph_optimize_handler",
     "optimize_expr",

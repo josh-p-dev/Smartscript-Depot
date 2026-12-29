@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from smartscript_depot.core.canonical import canonical_json_str
 from smartscript_depot.optimizer.egraph import (
     EClass,
     EClassId,
@@ -622,7 +622,7 @@ class CostModel:
         for profile in target_profiles:
             model = CostModel(profile=profile, fence_reject_rate=self.fence_reject_rate)
             result = model.extract(egraph, root)
-            key = json.dumps(result.expr, sort_keys=True, separators=(",", ":"))
+            key = canonical_json_str(result.expr)
             if key not in seen_exprs:
                 seen_exprs.add(key)
                 deduped.append(result)
@@ -637,3 +637,15 @@ class CostModel:
             if not dominated:
                 frontier.append(candidate)
         return frontier
+
+
+EGraphCostModel = CostModel
+
+__all__ = [
+    "VALID_COST_PROFILES",
+    "CostModel",
+    "CostProfile",
+    "CostVector",
+    "EGraphCostModel",
+    "ExtractionResult",
+]

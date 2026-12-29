@@ -9,7 +9,6 @@ airlock sanitization and content-addressed SHA-256 reporting.
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import hmac
 import json
 import os
@@ -24,9 +23,7 @@ from typing import Any, Literal
 from smartscript_depot.config.router import CapabilityRouter
 from smartscript_depot.config.secrets import resolve_secret
 from smartscript_depot.constitution.kernel import (
-    _AIRLOCK_PATH_MARKERS,
-    _AIRLOCK_SECRET_PREFIXES,
-    canonical_json_bytes,
+    AirlockScrubber,
     check_airlock,
 )
 from smartscript_depot.core.algebra import (
@@ -40,7 +37,7 @@ from smartscript_depot.core.algebra import (
     Pipe,
     Recurse,
 )
-from smartscript_depot.core.mixins import AirgapSafeMixin
+from smartscript_depot.core.canonical import sha256_canonical
 from smartscript_depot.frontier.distill import (
     TraceEventV1,
     compile_motif_to_manifest,
@@ -71,44 +68,14 @@ PROVENANCE_STATES: tuple[str, ...] = (
     "intelligence_unavailable",
 )
 
-_SECRET_PREFIX_RE = re.compile(
-    r"(?:" + "|".join(re.escape(p) for p in _AIRLOCK_SECRET_PREFIXES) + r")[A-Za-z0-9_\-]*",
-    re.IGNORECASE,
-)
-_WIN_USER_PATH_RE = re.compile(
-    r"[A-Za-z]:\\+users\\+[^\s\"'<>|,;}\]]*",
-    re.IGNORECASE,
-)
-_POSIX_USER_PATH_RE = re.compile(
-    r"(?:/users/|/home/)[^\s\"'<>|,;}\]]*",
-    re.IGNORECASE,
-)
 _DOTENV_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$")
-
-
-def _scrub_string(text: str) -> str:
-    """Deterministically scrub secrets and host user paths from a string."""
-    cleaned = AirgapSafeMixin.redact_text(text)
-    cleaned = _WIN_USER_PATH_RE.sub("<HOME>", cleaned)
-    cleaned = _POSIX_USER_PATH_RE.sub("<HOME>", cleaned)
-    cleaned = _SECRET_PREFIX_RE.sub("[REDACTED_SECRET]", cleaned)
-
-    lowered = cleaned.lower()
-    for prefix in _AIRLOCK_SECRET_PREFIXES:
-        if prefix in lowered:
-            cleaned = re.sub(re.escape(prefix), "[REDACTED]", cleaned, flags=re.IGNORECASE)
-            lowered = cleaned.lower()
-    for marker in _AIRLOCK_PATH_MARKERS:
-        if marker in lowered:
-            cleaned = re.sub(re.escape(marker), "<HOME>/", cleaned, flags=re.IGNORECASE)
-            lowered = cleaned.lower()
-    return cleaned
 
 
 def sanitize_crucible_value(value: Any) -> Any:
     """Recursively redact secrets and host user paths so check_airlock always passes."""
+    scrubber = AirlockScrubber()
     if isinstance(value, str):
-        return _scrub_string(value)
+        return scrubber.scrub_value(value)
     if isinstance(value, Mapping):
         return {
             sanitize_crucible_value(str(k)): sanitize_crucible_value(v)
@@ -120,12 +87,12 @@ def sanitize_crucible_value(value: Any) -> Any:
         return tuple(sanitize_crucible_value(item) for item in value)
     if isinstance(value, (set, frozenset)):
         return [sanitize_crucible_value(item) for item in sorted(value, key=str)]
-    return value
+    return scrubber.scrub_value(value)
 
 
 def _compute_report_digest(payload: Mapping[str, Any]) -> str:
     unsigned = {k: v for k, v in payload.items() if k != "sha256_digest"}
-    return hashlib.sha256(canonical_json_bytes(unsigned)).hexdigest()
+    return sha256_canonical(unsigned)
 
 
 @dataclass(frozen=True)
