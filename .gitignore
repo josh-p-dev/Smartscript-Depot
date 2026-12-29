@@ -14,6 +14,7 @@ build/
 htmlcov/
 .venv/
 venv/
+uv.lock
 
 # Environments & secrets
 .env*
@@ -21,8 +22,13 @@ venv/
 
 # Operations, worktrees, and captures
 .ops/
+.ops/captures/
+.ops/*key*
+.ops/.*key*
 .worktrees/
 *.cul-capture.*
+*.cul-capture.png
+*.cul-capture.mp4
 DONE.json
 
 # OS / IDE
