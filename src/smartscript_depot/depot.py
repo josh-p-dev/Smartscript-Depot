@@ -37,7 +37,7 @@ def _try_build_router() -> Any:
         from smartscript_depot.config.router import CapabilityRouter
 
         return CapabilityRouter()
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
 
 
