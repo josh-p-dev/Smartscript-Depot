@@ -26,24 +26,24 @@ _EMPTY_ROOT_SENTINEL = b"smartscript.merkle.empty.v1"
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 
 __all__ = [
-    "MERKLE_SCHEMA_VERSION",
-    "MERKLE_PROOF_SCHEMA_VERSION",
     "LEAF_DOMAIN_PREFIX",
+    "MERKLE_PROOF_SCHEMA_VERSION",
+    "MERKLE_SCHEMA_VERSION",
     "NODE_DOMAIN_PREFIX",
-    "MerkleIntegrityError",
-    "normalize_effect_row",
-    "canonical_bytes",
-    "sha256_digest",
-    "hash_merkle_leaf",
-    "hash_merkle_pair",
-    "compute_memo_key",
-    "MerkleNode",
+    "ExecutionMerkleDAG",
     "InclusionProofStep",
     "MerkleInclusionProof",
-    "compute_merkle_root",
+    "MerkleIntegrityError",
+    "MerkleNode",
     "build_inclusion_proof",
+    "canonical_bytes",
+    "compute_memo_key",
+    "compute_merkle_root",
+    "hash_merkle_leaf",
+    "hash_merkle_pair",
+    "normalize_effect_row",
+    "sha256_digest",
     "verify_inclusion_proof",
-    "ExecutionMerkleDAG",
 ]
 
 
@@ -233,7 +233,7 @@ class MerkleNode:
             if any(not _is_valid_sha256_hex(parent) for parent in self.parent_hashes):
                 return False
             return hmac.compare_digest(self.node_hash, self.expected_hash())
-        except Exception:
+        except (TypeError, ValueError, AttributeError, MerkleIntegrityError):
             return False
 
     def assert_valid(self) -> None:
@@ -432,7 +432,7 @@ def verify_inclusion_proof(proof: MerkleInclusionProof, expected_root: str | Non
             idx >>= 1
 
         return hmac.compare_digest(current, target_root.lower())
-    except Exception:
+    except (TypeError, ValueError, AttributeError, MerkleIntegrityError):
         return False
 
 
@@ -644,13 +644,13 @@ class ExecutionMerkleDAG:
         dag = cls(run_id=run_id, nodes=nodes, verify=verify)
         if verify:
             expected_root = data.get("root_hash")
-            if expected_root is not None:
-                if not _is_valid_sha256_hex(expected_root) or not hmac.compare_digest(
-                    expected_root.lower(), dag.root_hash
-                ):
-                    raise MerkleIntegrityError(
-                        f"DAG root_hash mismatch: expected {expected_root!r}, computed {dag.root_hash!r}"
-                    )
+            if expected_root is not None and (
+                not _is_valid_sha256_hex(expected_root)
+                or not hmac.compare_digest(expected_root.lower(), dag.root_hash)
+            ):
+                raise MerkleIntegrityError(
+                    f"DAG root_hash mismatch: expected {expected_root!r}, computed {dag.root_hash!r}"
+                )
         return dag
 
     def __len__(self) -> int:

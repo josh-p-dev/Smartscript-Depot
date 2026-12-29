@@ -429,9 +429,8 @@ def test_on_disk_sqlite_tamper_detection(tmp_path: Path) -> None:
     finally:
         conn.close()
 
-    with MerkleLedgerStore(db_node_tamper) as store:
-        with pytest.raises(LedgerTamperError):
-            store.get_run("node-hash-run", verify=True)
+    with MerkleLedgerStore(db_node_tamper) as store, pytest.raises(LedgerTamperError):
+        store.get_run("node-hash-run", verify=True)
 
     # 5c. Fresh DB: mutate runs.root_hash directly
     db_root_tamper = tmp_path / "tamper_root_hash.db"
@@ -456,9 +455,8 @@ def test_on_disk_sqlite_tamper_detection(tmp_path: Path) -> None:
     finally:
         conn.close()
 
-    with MerkleLedgerStore(db_root_tamper) as store:
-        with pytest.raises(LedgerTamperError):
-            store.get_run("root-hash-run", verify=True)
+    with MerkleLedgerStore(db_root_tamper) as store, pytest.raises(LedgerTamperError):
+        store.get_run("root-hash-run", verify=True)
 
 
 # ---------------------------------------------------------------------------

@@ -11,11 +11,12 @@ import json
 import re
 import sqlite3
 import threading
+import types
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 from smartscript_depot.constitution.kernel import (
     AirlockViolationError,  # noqa: F401
@@ -389,10 +390,15 @@ class MerkleLedgerStore:
             self._hot_cache.clear()
             self._conn.close()
 
-    def __enter__(self) -> MerkleLedgerStore:
+    def __enter__(self) -> Self:
         return self
 
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: types.TracebackType | None,
+    ) -> None:
         self.close()
 
     def put_run(
@@ -973,12 +979,12 @@ class MerkleLedgerStore:
 
 
 __all__ = [
-    "SIDE_EFFECT_ROWS",
     "MEMOIZABLE_EFFECT_ROWS",
+    "SIDE_EFFECT_ROWS",
     "LedgerTamperError",
-    "scrub_for_persistence",
-    "is_memoizable",
     "MemoHit",
-    "StoredRunRecord",
     "MerkleLedgerStore",
+    "StoredRunRecord",
+    "is_memoizable",
+    "scrub_for_persistence",
 ]

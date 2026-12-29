@@ -36,8 +36,8 @@ _UNSET: Any = object()
 
 __all__ = [
     "DIFF_RECEIPT_SCHEMA_VERSION",
-    "ReplayStepSpec",
     "RecordedRun",
+    "ReplayStepSpec",
     "StepDiff",
     "TimeTravelDiffReceiptV1",
     "TimeTravelReplayEngine",
@@ -750,11 +750,15 @@ class TimeTravelReplayEngine:
         orig_total_latency = sum(float(n.latency_ms) for n in orig_dag.nodes)
         orig_total_cost = sum(float(n.cost_usd) for n in orig_dag.nodes)
         cf_total_latency = sum(
-            0.0 if orig_dag.get_by_index(i).node_hash == cf_dag.get_by_index(i).node_hash else float(cf_dag.get_by_index(i).latency_ms)
+            0.0
+            if orig_dag.get_by_index(i).node_hash == cf_dag.get_by_index(i).node_hash
+            else float(cf_dag.get_by_index(i).latency_ms)
             for i in range(len(cf_dag))
         )
         cf_total_cost = sum(
-            0.0 if orig_dag.get_by_index(i).node_hash == cf_dag.get_by_index(i).node_hash else float(cf_dag.get_by_index(i).cost_usd)
+            0.0
+            if orig_dag.get_by_index(i).node_hash == cf_dag.get_by_index(i).node_hash
+            else float(cf_dag.get_by_index(i).cost_usd)
             for i in range(len(cf_dag))
         )
 
