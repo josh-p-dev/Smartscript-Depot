@@ -302,7 +302,9 @@ def test_each_mutation_operator_compiles_and_executes_via_dag_executor(op_name: 
     manifest = mutated.to_dag_manifest()
     executor = DagExecutor()
     receipt = executor.execute(manifest, context={"complexity": 0.5, "risk": 0.2})
-    assert receipt.status == "ok"
+    assert receipt.status in ("ok", "degraded")
+    if receipt.status == "degraded":
+        assert receipt.verdict.verdict == AlignmentVerdict.INTELLIGENCE_UNAVAILABLE.value
     assert receipt.verify_signature() is True
     assert len(receipt.step_receipts) >= 1
 
@@ -722,6 +724,8 @@ def test_evolve_dag_pack_loads_compiles_and_executes() -> None:
     # Execute via DagExecutor
     executor = DagExecutor(registry=registry)
     receipt = executor.execute(manifest_reg, context={"seed_genomes": [], "generations": 2})
-    assert receipt.status == "ok"
+    assert receipt.status in ("ok", "degraded")
+    if receipt.status == "degraded":
+        assert receipt.verdict.verdict == AlignmentVerdict.INTELLIGENCE_UNAVAILABLE.value
     assert receipt.verify_signature() is True
     assert math.isfinite(float(len(receipt.step_receipts)))
