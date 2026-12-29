@@ -1,0 +1,282 @@
+{
+  "schema_version": "smartscript.v2.1",
+  "id": "frontier/static-verify",
+  "uri": "depot://frontier/static-verify",
+  "name": "Static Proof Verifier",
+  "version": "1.0.0",
+  "description": "Deterministic S0 static verification pipeline proving effect-row subtyping, non-interference taint safety, termination/cost bounds, and sealing a canonical StaticProofCertificateV1 receipt.",
+  "effect_row": [
+    "read_only"
+  ],
+  "maturity": {
+    "stage": 0,
+    "provenance": "s0_deterministic"
+  },
+  "maturity_meta": {
+    "stage": 0,
+    "provenance": "s0_deterministic",
+    "tier": "frontier",
+    "determinism": "static_proof_certificate.v1"
+  },
+  "expr": {
+    "op": "pipe",
+    "children": [
+      {
+        "op": "fence",
+        "variant": "airlock",
+        "guard": "airlock"
+      },
+      {
+        "op": "fanout",
+        "children": [
+          {
+            "op": "invoke",
+            "kind": "local",
+            "target": "effect_checker",
+            "effect_row": [
+              "read_only"
+            ]
+          },
+          {
+            "op": "invoke",
+            "kind": "local",
+            "target": "taint_analyzer",
+            "effect_row": [
+              "read_only"
+            ]
+          },
+          {
+            "op": "invoke",
+            "kind": "local",
+            "target": "bounds_checker",
+            "effect_row": [
+              "read_only"
+            ]
+          }
+        ]
+      },
+      {
+        "op": "invoke",
+        "kind": "local",
+        "target": "seal_proof_certificate",
+        "effect_row": [
+          "read_only"
+        ]
+      },
+      {
+        "op": "store",
+        "store_op": "receipt",
+        "target": "static_proof_certificate.v1",
+        "effect_row": [
+          "read_only"
+        ]
+      }
+    ]
+  },
+  "steps": [
+    {
+      "id": "airlock_fence",
+      "kind": "det",
+      "depends_on": [],
+      "params": {
+        "op": "fence",
+        "variant": "airlock",
+        "guard": "airlock",
+        "effect_row": [
+          "read_only"
+        ]
+      }
+    },
+    {
+      "id": "effect_checker",
+      "kind": "det",
+      "depends_on": [
+        "airlock_fence"
+      ],
+      "params": {
+        "op": "invoke",
+        "kind": "local",
+        "target": "effect_checker",
+        "effect_row": [
+          "read_only"
+        ]
+      }
+    },
+    {
+      "id": "taint_analyzer",
+      "kind": "det",
+      "depends_on": [
+        "airlock_fence"
+      ],
+      "params": {
+        "op": "invoke",
+        "kind": "local",
+        "target": "taint_analyzer",
+        "effect_row": [
+          "read_only"
+        ]
+      }
+    },
+    {
+      "id": "bounds_checker",
+      "kind": "det",
+      "depends_on": [
+        "airlock_fence"
+      ],
+      "params": {
+        "op": "invoke",
+        "kind": "local",
+        "target": "bounds_checker",
+        "effect_row": [
+          "read_only"
+        ]
+      }
+    },
+    {
+      "id": "seal_proof_certificate",
+      "kind": "det",
+      "depends_on": [
+        "effect_checker",
+        "taint_analyzer",
+        "bounds_checker"
+      ],
+      "params": {
+        "op": "invoke",
+        "kind": "local",
+        "target": "seal_proof_certificate",
+        "effect_row": [
+          "read_only"
+        ]
+      }
+    },
+    {
+      "id": "emit_receipt",
+      "kind": "det",
+      "depends_on": [
+        "seal_proof_certificate"
+      ],
+      "params": {
+        "op": "store",
+        "store_op": "receipt",
+        "target": "static_proof_certificate.v1",
+        "effect_row": [
+          "read_only"
+        ]
+      }
+    }
+  ],
+  "io_schema": {
+    "input": {
+      "type": "object",
+      "required": [
+        "manifest"
+      ],
+      "properties": {
+        "manifest": {
+          "type": "object",
+          "description": "SmartScript v2.1 manifest dictionary to verify statically."
+        },
+        "policy": {
+          "type": "object",
+          "description": "Optional VerificationPolicy configuration (allowed_effects, initial_taint, max_depth, max_cost_usd, max_s2_calls)."
+        }
+      }
+    },
+    "output": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "manifest_id",
+        "manifest_sha256",
+        "verified",
+        "verdict",
+        "inferred_effects",
+        "declared_effects",
+        "effect_ok",
+        "taint_ok",
+        "bounds_ok",
+        "certificate_sha256"
+      ],
+      "properties": {
+        "schema_version": {
+          "type": "string",
+          "const": "static_proof_certificate.v1"
+        },
+        "manifest_id": {
+          "type": "string"
+        },
+        "manifest_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "verified": {
+          "type": "boolean"
+        },
+        "verdict": {
+          "type": "string"
+        },
+        "inferred_effects": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "declared_effects": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "effect_ok": {
+          "type": "boolean"
+        },
+        "taint_ok": {
+          "type": "boolean"
+        },
+        "bounds_ok": {
+          "type": "boolean"
+        },
+        "max_depth_bound": {
+          "type": "integer"
+        },
+        "max_cost_usd_bound": {
+          "type": "number"
+        },
+        "max_s2_calls_bound": {
+          "type": "integer"
+        },
+        "policy_digest": {
+          "type": "string"
+        },
+        "violations": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "verification_ms": {
+          "type": "number"
+        },
+        "issued_at_utc": {
+          "type": "string"
+        },
+        "certificate_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "hmac_signature": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    }
+  }
+}
