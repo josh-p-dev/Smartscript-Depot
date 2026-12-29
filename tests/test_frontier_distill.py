@@ -295,12 +295,14 @@ class TestManifestIREmission:
 
         expr = manifest["expr"]
         assert expr["op"] == "pipe"
-        children = expr["children"]
-        assert len(children) == 3
-        assert children[0] == {"op": "fence", "guard": "airlock"}
-        assert children[1]["op"] == "pipe"
-        assert len(children[1]["children"]) == len(motif.steps)
-        assert children[2] == {"op": "store", "target": "receipt"}
+        steps = expr["steps"]
+        assert len(steps) == 3
+        assert steps[0] == {"op": "fence", "variant": "airlock"}
+        assert steps[1]["op"] == "pipe"
+        assert len(steps[1]["steps"]) == len(motif.steps)
+        assert all(node["op"] == "invoke" and node["kind"] == "local" for node in steps[1]["steps"])
+        assert steps[2] == {"op": "store", "store_op": "receipt", "target": "receipt"}
+        assert manifest["maturity"] == manifest["maturity_meta"]
 
         io_schema = manifest["io_schema"]
         assert io_schema["input"]["type"] == "object"

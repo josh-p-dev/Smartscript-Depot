@@ -1,12 +1,30 @@
 from __future__ import annotations
 
-import hashlib
-import hmac
-import json
-import os
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
+
+from smartscript_depot.core.canonical import (
+    DEFAULT_HMAC_KEY,
+    canonical_json_bytes,
+    canonical_json_str,
+    resolve_hmac_key,
+    sign_hmac,
+    verify_hmac,
+)
+
+__all__ = [
+    "ALIGNMENT_VERDICTS",
+    "AlignmentVerdict",
+    "ConstitutionalVerdictV1",
+    "SmartScriptRunReceipt",
+    "canonical_json_bytes",
+    "canonical_json_dumps",
+    "compute_hmac_signature",
+    "sign_hmac",
+    "verify_hmac",
+    "verify_hmac_signature",
+]
 
 ALIGNMENT_VERDICTS: tuple[str, ...] = (
     "ALIGNED",
@@ -16,7 +34,7 @@ ALIGNMENT_VERDICTS: tuple[str, ...] = (
     "INTELLIGENCE_UNAVAILABLE",
 )
 
-_DEFAULT_HMAC_KEY = "smartscript-depot-default-key"
+_DEFAULT_HMAC_KEY = DEFAULT_HMAC_KEY
 
 
 class AlignmentVerdict(StrEnum):
@@ -29,31 +47,21 @@ class AlignmentVerdict(StrEnum):
 
 def canonical_json_dumps(value: Any) -> str:
     """Serialize *value* deterministically as canonical JSON."""
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+    return canonical_json_str(value)
 
 
 def _resolve_hmac_key(key: str | bytes | None = None) -> bytes:
-    if key is None:
-        raw = os.environ.get("SMARTSCRIPT_DEPOT_HMAC_KEY", _DEFAULT_HMAC_KEY)
-        return raw.encode("utf-8")
-    if isinstance(key, bytes):
-        return key
-    return key.encode("utf-8")
+    return resolve_hmac_key(key, allow_default=True)
 
 
 def compute_hmac_signature(payload: Any, key: str | bytes | None = None) -> str:
     """Compute hex-encoded HMAC-SHA256 signature over canonical JSON of *payload*."""
-    secret = _resolve_hmac_key(key)
-    message = payload if isinstance(payload, bytes) else canonical_json_dumps(payload).encode("utf-8")
-    return hmac.new(secret, message, hashlib.sha256).hexdigest()
+    return sign_hmac(payload, key=key, allow_default=True)
 
 
 def verify_hmac_signature(payload: Any, signature: str, key: str | bytes | None = None) -> bool:
     """Verify an HMAC-SHA256 hex *signature* in constant time."""
-    if not signature:
-        return False
-    expected = compute_hmac_signature(payload, key=key)
-    return hmac.compare_digest(expected, signature)
+    return verify_hmac(payload, signature, key=key, allow_default=True)
 
 
 @dataclass
@@ -74,9 +82,8 @@ class ConstitutionalVerdictV1:
         if isinstance(self.verdict, AlignmentVerdict):
             self.verdict = self.verdict.value
         elif self.verdict not in ALIGNMENT_VERDICTS:
-            raise ValueError(
-                f"Invalid alignment verdict {self.verdict!r}; expected one of {ALIGNMENT_VERDICTS}"
-            )
+            msg = f"Invalid alignment verdict {self.verdict!r}; expected one of {ALIGNMENT_VERDICTS}"
+            raise ValueError(msg)
 
     def to_dict(self) -> dict[str, Any]:
         return {

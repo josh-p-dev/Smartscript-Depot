@@ -18,6 +18,88 @@ class RoutingError(RuntimeError):
     """Raised when no configured provider satisfies an AbilityNeed."""
 
 
+_VALID_ALIGNMENT_VERDICTS: frozenset[str] = frozenset(
+    {
+        "ALIGNED",
+        "ESCALATE_TO_CURIOUS_S2",
+        "ESCALATE_TO_S2B",
+        "VIOLATION",
+        "INTELLIGENCE_UNAVAILABLE",
+    }
+)
+
+
+def _extract_step_parts(step: Any) -> tuple[str, str, dict[str, Any]]:
+    if isinstance(step, dict):
+        step_id = str(step.get("id", ""))
+        step_kind = str(step.get("kind", ""))
+        raw_params = step.get("params")
+    else:
+        step_id = str(getattr(step, "id", ""))
+        step_kind = str(getattr(step, "kind", ""))
+        raw_params = getattr(step, "params", None)
+    params = raw_params if isinstance(raw_params, dict) else {}
+    return step_id, step_kind, params
+
+
+def _normalize_s1_primitive(
+    value: Any,
+) -> Literal["noul", "choice", "score", "box"]:
+    candidate = str(value or "noul")
+    if candidate == "choice":
+        return "choice"
+    if candidate == "score":
+        return "score"
+    if candidate == "box":
+        return "box"
+    return "noul"
+
+
+def _extract_s2_content(raw: dict[str, Any]) -> str:
+    content = raw.get("content")
+    if isinstance(content, str):
+        return content
+    choices = raw.get("choices")
+    if isinstance(choices, list) and choices:
+        first = choices[0]
+        if isinstance(first, dict):
+            message = first.get("message")
+            if isinstance(message, dict) and isinstance(message.get("content"), str):
+                return message["content"]
+    text = raw.get("text")
+    if isinstance(text, str):
+        return text
+    return ""
+
+
+def _is_s1_unavailable(raw: Any) -> bool:
+    if not isinstance(raw, dict):
+        return True
+    return (
+        raw.get("status") == "intelligence_unavailable"
+        or raw.get("ok") is False
+        or ("error" in raw and raw.get("status") != "ok")
+    )
+
+
+def _is_s2_unavailable(raw: Any) -> bool:
+    if not isinstance(raw, dict):
+        return True
+    return raw.get("status") in ("intelligence_unavailable", "error") or (
+        raw.get("ok") is False
+    )
+
+
+def _is_http_unavailable(resp: Any) -> bool:
+    if not isinstance(resp, dict):
+        return True
+    return (
+        resp.get("status") in ("intelligence_unavailable", "error")
+        or resp.get("ok") is False
+        or str(resp.get("verdict", "")).upper() == "INTELLIGENCE_UNAVAILABLE"
+    )
+
+
 def _is_provider_local(provider: ProviderConfig) -> bool:
     if provider.kind == "process":
         return not bool(provider.extra.get("remote", False))
@@ -346,12 +428,22 @@ class CapabilityRouter:
         options: list[str] | None = None,
         **extra: Any,
     ) -> dict[str, Any]:
-        return self.jev_client.evaluate(
-            primitive,
-            prompt,
-            options=options,
-            **extra,
-        )
+        if hasattr(self.jev_client, "evaluate"):
+            return self.jev_client.evaluate(
+                primitive,
+                prompt,
+                options=options,
+                **extra,
+            )
+        if hasattr(self.jev_client, "invoke"):
+            return self.jev_client.invoke(
+                primitive,
+                prompt,
+                options=options,
+                **extra,
+            )
+        msg = "Configured jev_client implements neither 'evaluate' nor 'invoke'"
+        raise RoutingError(msg)
 
     def invoke_process(
         self,
@@ -457,4 +549,239 @@ class CapabilityRouter:
                 "reason": route.reason,
                 "escalated": escalated,
             },
+        }
+
+    def gate_s1(
+        self,
+        *,
+        step: Any,
+        context: dict[str, Any],
+        step_outputs: dict[str, Any],
+    ) -> dict[str, Any]:
+        step_id, _, params = _extract_step_parts(step)
+        primitive = _normalize_s1_primitive(params.get("primitive"))
+        prompt_val = params.get("prompt")
+        prompt = (
+            str(prompt_val)
+            if prompt_val
+            else f"Step {step_id}: context={context!r} outputs={step_outputs!r}"
+        )
+        options = params.get("options")
+        try:
+            raw = self.invoke_s1(primitive, prompt, options=options)
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "ok": False,
+                "verdict": "INTELLIGENCE_UNAVAILABLE",
+                "escalate": True,
+                "provenance": "intelligence_unavailable",
+                "error": str(exc),
+                "step_id": step_id,
+                "raw": {},
+            }
+
+        if _is_s1_unavailable(raw):
+            err = (
+                raw.get("error") or raw.get("status") or "intelligence_unavailable"
+                if isinstance(raw, dict)
+                else "intelligence_unavailable"
+            )
+            return {
+                "ok": False,
+                "verdict": "INTELLIGENCE_UNAVAILABLE",
+                "escalate": True,
+                "provenance": "intelligence_unavailable",
+                "error": str(err),
+                "step_id": step_id,
+                "raw": raw,
+            }
+
+        escalate = (
+            bool(raw.get("escalate"))
+            or _is_high_complexity(raw)
+            or str(raw.get("verdict", "")).upper().startswith("ESCALATE")
+        )
+        raw_verdict = raw.get("verdict")
+        if isinstance(raw_verdict, str) and raw_verdict in _VALID_ALIGNMENT_VERDICTS:
+            mapped_verdict = raw_verdict
+        else:
+            mapped_verdict = "ESCALATE_TO_CURIOUS_S2" if escalate else "ALIGNED"
+        return {
+            "ok": mapped_verdict not in ("VIOLATION", "INTELLIGENCE_UNAVAILABLE"),
+            "verdict": mapped_verdict,
+            "escalate": bool(escalate),
+            "provenance": "s1_gate",
+            "step_id": step_id,
+            "raw": raw,
+        }
+
+    def reason_s2(
+        self,
+        *,
+        step: Any,
+        context: dict[str, Any],
+        step_outputs: dict[str, Any],
+    ) -> dict[str, Any]:
+        step_id, step_kind, params = _extract_step_parts(step)
+        raw_messages = params.get("messages")
+        if isinstance(raw_messages, list) and raw_messages:
+            messages = raw_messages
+        else:
+            prompt_val = params.get("prompt")
+            prompt_text = (
+                str(prompt_val)
+                if prompt_val
+                else (
+                    f"Step {step_id} ({step_kind}): "
+                    f"context={context!r} outputs={step_outputs!r}"
+                )
+            )
+            messages = [{"role": "user", "content": prompt_text}]
+        need = params.get("need") or params.get("ability") or "s2_fast"
+        try:
+            raw = self.invoke_s2(messages, need=need)
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "ok": False,
+                "verdict": "INTELLIGENCE_UNAVAILABLE",
+                "provenance": "intelligence_unavailable",
+                "error": str(exc),
+                "step_id": step_id,
+                "raw": {},
+            }
+
+        if _is_s2_unavailable(raw):
+            err = (
+                raw.get("error") or raw.get("status") or "intelligence_unavailable"
+                if isinstance(raw, dict)
+                else "intelligence_unavailable"
+            )
+            return {
+                "ok": False,
+                "verdict": "INTELLIGENCE_UNAVAILABLE",
+                "provenance": "intelligence_unavailable",
+                "error": str(err),
+                "step_id": step_id,
+                "raw": raw,
+            }
+
+        content = _extract_s2_content(raw)
+        summary_val = raw.get("summary")
+        summary = (
+            str(summary_val)
+            if summary_val
+            else (content or f"Completed {step_kind} step '{step_id}'")
+        )
+        return {
+            "ok": True,
+            "verdict": "ALIGNED",
+            "kind": step_kind,
+            "step_id": step_id,
+            "content": content,
+            "summary": summary,
+            "provenance": "s2_router",
+            "raw": raw,
+        }
+
+    def invoke_http(  # noqa: PLR0913
+        self,
+        *,
+        url: str | None = None,
+        route: str | None = None,
+        payload: Any = None,
+        prompt: str | None = None,
+        idempotent: bool = False,
+        ctx: Any = None,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        _ = (idempotent, ctx)
+        if isinstance(payload, dict) and isinstance(payload.get("messages"), list):
+            messages = payload["messages"]
+        else:
+            if prompt is not None:
+                text = str(prompt)
+            elif payload is None:
+                text = ""
+            else:
+                text = str(payload)
+            messages = [{"role": "user", "content": text}]
+
+        try:
+            if route is not None or url is None:
+                resp = self.invoke_s2(messages, need=route or "s2_fast", **extra)
+            else:
+                call_extra = dict(extra)
+                model = str(call_extra.pop("model", None) or "default")
+                resp = LocalOpenAICompatClient(base_url=url).chat(
+                    model, messages, **call_extra
+                )
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "ok": False,
+                "status": "intelligence_unavailable",
+                "verdict": "INTELLIGENCE_UNAVAILABLE",
+                "error": str(exc),
+            }
+
+        if _is_http_unavailable(resp):
+            base = resp if isinstance(resp, dict) else {}
+            return {
+                **base,
+                "ok": False,
+                "status": "intelligence_unavailable",
+                "verdict": "INTELLIGENCE_UNAVAILABLE",
+            }
+        return {**resp, "ok": True, "verdict": "ALIGNED"}
+
+    def reason(
+        self,
+        *,
+        context: dict[str, Any],
+        s0_out: dict[str, Any],
+        s1_out: dict[str, Any],
+    ) -> dict[str, Any]:
+        prompt_text = (
+            f"Reason over context={context!r}, s0={s0_out!r}, s1={s1_out!r}"
+        )
+        messages = [{"role": "user", "content": prompt_text}]
+        need = context.get("need") or "s2_fast"
+        try:
+            raw = self.invoke_s2(messages, need=need)
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "ok": False,
+                "verdict": "INTELLIGENCE_UNAVAILABLE",
+                "provenance": "intelligence_unavailable",
+                "error": str(exc),
+                "raw": {},
+            }
+
+        if _is_s2_unavailable(raw):
+            err = (
+                raw.get("error") or raw.get("status") or "intelligence_unavailable"
+                if isinstance(raw, dict)
+                else "intelligence_unavailable"
+            )
+            return {
+                "ok": False,
+                "verdict": "INTELLIGENCE_UNAVAILABLE",
+                "provenance": "intelligence_unavailable",
+                "error": str(err),
+                "raw": raw,
+            }
+
+        content = _extract_s2_content(raw)
+        summary_val = raw.get("summary")
+        summary = (
+            str(summary_val)
+            if summary_val
+            else (content or "Completed S2 reasoning")
+        )
+        return {
+            "ok": True,
+            "verdict": "ALIGNED",
+            "content": content,
+            "summary": summary,
+            "provenance": "s2_router",
+            "raw": raw,
         }

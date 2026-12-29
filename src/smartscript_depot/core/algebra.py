@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import concurrent.futures
+import copy
 import hashlib
 import heapq
 import inspect
@@ -31,8 +32,18 @@ Provenance = Literal[
     "live_execution",
     "intelligence_unavailable",
 ]
-EffectRow = Literal["read_only", "fs_write", "net", "process"]
-VALID_EFFECT_ROWS: frozenset[str] = frozenset({"read_only", "fs_write", "net", "process"})
+try:
+    from smartscript_depot.core.effects import (
+        CANONICAL_EFFECTS,
+        VALID_EFFECT_ROWS,
+        EffectRow,
+    )
+except ImportError:
+    CANONICAL_EFFECTS: frozenset[str] = frozenset(
+        {"read_only", "fs_write", "net", "process", "secret_access"}
+    )
+    VALID_EFFECT_ROWS: frozenset[str] = CANONICAL_EFFECTS
+    EffectRow = Literal["read_only", "fs_write", "net", "process", "secret_access"]
 
 _VALID_INVOKE_KINDS: frozenset[str] = frozenset({"http", "process", "local"})
 _VALID_RESOLVE_VARIANTS: frozenset[str] = frozenset({"ability", "context"})
@@ -178,9 +189,18 @@ class MaturityMeta:
     usage_count: int = 0
     expiry: str | None = None
     reason: str = ""
+    created_utc: str = ""
+    expiry_utc: str | None = None
+    gc_policy: str = ""
+
+    def __post_init__(self) -> None:
+        if self.expiry is None and self.expiry_utc is not None:
+            object.__setattr__(self, "expiry", self.expiry_utc)
+        if self.expiry_utc is None and self.expiry is not None:
+            object.__setattr__(self, "expiry_utc", self.expiry)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "stage": self.stage,
             "provenance": self.provenance,
             "fallback_ref": self.fallback_ref,
@@ -188,6 +208,13 @@ class MaturityMeta:
             "expiry": self.expiry,
             "reason": self.reason,
         }
+        if self.created_utc:
+            data["created_utc"] = self.created_utc
+        if self.expiry_utc is not None:
+            data["expiry_utc"] = self.expiry_utc
+        if self.gc_policy:
+            data["gc_policy"] = self.gc_policy
+        return data
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> MaturityMeta:
@@ -204,6 +231,7 @@ class MaturityMeta:
         prov_val: Provenance = raw_prov if raw_prov in valid_provs else "s0_deterministic"  # type: ignore[assignment]
         fallback = data.get("fallback_ref")
         expiry = data.get("expiry")
+        expiry_utc = data.get("expiry_utc")
         return cls(
             stage=stage_val,  # type: ignore[arg-type]
             provenance=prov_val,
@@ -211,6 +239,9 @@ class MaturityMeta:
             usage_count=int(data.get("usage_count", 0)),
             expiry=str(expiry) if expiry is not None else None,
             reason=str(data.get("reason", "")),
+            created_utc=str(data.get("created_utc", "")),
+            expiry_utc=str(expiry_utc) if expiry_utc is not None else None,
+            gc_policy=str(data.get("gc_policy", "")),
         )
 
 
@@ -264,10 +295,22 @@ class Comb(Generic[TIn, TOut]):
         fn: Callable[[TIn, ExecContext], AlgebraicResult[TOut]],
         op: str = "comb",
         meta: MaturityMeta = MaturityMeta(),
+        expr_dict: dict[str, Any] | None = None,
     ) -> None:
         self.fn = fn
         self.op = op
         self.meta = meta
+        self._expr_dict: dict[str, Any] | None = (
+            copy.deepcopy(expr_dict) if expr_dict is not None else None
+        )
+
+    def to_expr(self) -> dict[str, Any]:
+        if self._expr_dict is not None:
+            return copy.deepcopy(self._expr_dict)
+        return {"op": self.op}
+
+    def or_else(self, fallback: Comb[TIn, Any]) -> Comb[TIn, Any]:
+        return Fallback(self, fallback)
 
     def __call__(self, inp: TIn, ctx: ExecContext | None = None) -> AlgebraicResult[TOut]:
         active_ctx = ctx if ctx is not None else ExecContext()
@@ -485,6 +528,27 @@ def Invoke(
                 if isinstance(raw_out, AlgebraicResult):
                     _record_trace(ctx, op_name, raw_out)
                     return raw_out
+                if isinstance(raw_out, Mapping) and (
+                    raw_out.get("ok") is False
+                    or str(raw_out.get("status", "")).lower() == "intelligence_unavailable"
+                    or str(raw_out.get("verdict", "")).upper() == "INTELLIGENCE_UNAVAILABLE"
+                ):
+                    res = AlgebraicResult(
+                        value=raw_out,
+                        ok=False,
+                        provenance="intelligence_unavailable",
+                        verdict="INTELLIGENCE_UNAVAILABLE",
+                        error=str(
+                            raw_out.get("error")
+                            or raw_out.get("reason")
+                            or "HTTP intelligence unavailable"
+                        ),
+                        evidence_refs=(f"invoke:http:{target_url or target_route or 'router'}",),
+                        latency_ms=(time.perf_counter() - start) * 1000.0,
+                        meta=meta,
+                    )
+                    _record_trace(ctx, op_name, res)
+                    return res
                 res = AlgebraicResult(
                     value=raw_out,
                     ok=True,
@@ -509,6 +573,27 @@ def Invoke(
                 if isinstance(raw_out, AlgebraicResult):
                     _record_trace(ctx, op_name, raw_out)
                     return raw_out
+                if isinstance(raw_out, Mapping) and (
+                    raw_out.get("ok") is False
+                    or str(raw_out.get("status", "")).lower() == "intelligence_unavailable"
+                    or str(raw_out.get("verdict", "")).upper() == "INTELLIGENCE_UNAVAILABLE"
+                ):
+                    res = AlgebraicResult(
+                        value=raw_out,
+                        ok=False,
+                        provenance="intelligence_unavailable",
+                        verdict="INTELLIGENCE_UNAVAILABLE",
+                        error=str(
+                            raw_out.get("error")
+                            or raw_out.get("reason")
+                            or "HTTP intelligence unavailable"
+                        ),
+                        evidence_refs=(f"invoke:http:{target_url or target_route or 'router'}",),
+                        latency_ms=(time.perf_counter() - start) * 1000.0,
+                        meta=meta,
+                    )
+                    _record_trace(ctx, op_name, res)
+                    return res
                 res = AlgebraicResult(
                     value=raw_out,
                     ok=True,
@@ -545,7 +630,28 @@ def Invoke(
             _record_trace(ctx, op_name, res)
             return res
 
-    return Comb(_run, op=op_name, meta=meta)
+    invoke_expr: dict[str, Any] = {"op": "invoke", "kind": kind}
+    if normalized_argv is not None:
+        invoke_expr["argv"] = list(normalized_argv)
+    elif argv is not None and isinstance(argv, (list, tuple)):
+        invoke_expr["argv"] = [str(part) for part in argv]
+    if url is not None:
+        invoke_expr["url"] = url
+    if route is not None:
+        invoke_expr["route"] = route
+    if from_route:
+        invoke_expr["from_route"] = True
+    if prompt is not None:
+        invoke_expr["prompt"] = prompt
+    if opaque_s0_leaf:
+        invoke_expr["opaque_s0_leaf"] = True
+    if effect_row is not None:
+        invoke_expr["effect_row"] = effect_row
+    if io_schema is not None:
+        invoke_expr["io_schema"] = io_schema
+    if idempotent:
+        invoke_expr["idempotent"] = True
+    return Comb(_run, op=op_name, meta=meta, expr_dict=invoke_expr)
 
 
 def Resolve(
@@ -629,7 +735,12 @@ def Resolve(
         _record_trace(ctx, op_name, res)
         return res
 
-    return Comb(_run, op=op_name, meta=meta)
+    resolve_expr: dict[str, Any] = {"op": "resolve", "variant": variant}
+    if need is not None:
+        resolve_expr["need"] = need
+    if ref is not None:
+        resolve_expr["ref"] = ref
+    return Comb(_run, op=op_name, meta=meta, expr_dict=resolve_expr)
 
 
 def Encode(
@@ -678,7 +789,10 @@ def Encode(
         _record_trace(ctx, op_name, res)
         return res
 
-    return Comb(_run, op=op_name, meta=meta)
+    encode_expr: dict[str, Any] = {"op": "encode", "codec": codec}
+    if schema is not None:
+        encode_expr["schema"] = schema
+    return Comb(_run, op=op_name, meta=meta, expr_dict=encode_expr)
 
 
 def Decode(
@@ -730,7 +844,10 @@ def Decode(
         _record_trace(ctx, op_name, res)
         return res
 
-    return Comb(_run, op=op_name, meta=meta)
+    decode_expr: dict[str, Any] = {"op": "decode", "codec": codec}
+    if schema is not None:
+        decode_expr["schema"] = schema
+    return Comb(_run, op=op_name, meta=meta, expr_dict=decode_expr)
 
 
 def Judge(
@@ -950,7 +1067,12 @@ def Judge(
         _record_trace(ctx, op_name, res)
         return res
 
-    return Comb(_run, op=op_name, meta=meta)
+    judge_expr: dict[str, Any] = {"op": "judge", "wire_type": wire_type, "prompt": prompt}
+    if opts is not None:
+        judge_expr["options"] = opts
+    if require_intelligence:
+        judge_expr["require_intelligence"] = True
+    return Comb(_run, op=op_name, meta=meta, expr_dict=judge_expr)
 
 
 def _matches_expected_type(val: Any, expected: Any) -> bool:
@@ -1085,7 +1207,10 @@ def Structurize(
         _record_trace(ctx, op_name, res)
         return res
 
-    return Comb(_run, op=op_name, meta=meta)
+    struct_expr: dict[str, Any] = {"op": "structurize", "strict": strict}
+    if schema is not None:
+        struct_expr["schema"] = schema
+    return Comb(_run, op=op_name, meta=meta, expr_dict=struct_expr)
 
 
 def Store(
@@ -1258,7 +1383,12 @@ def Store(
         _record_trace(ctx, op_name, res)
         return res
 
-    return Comb(_run, op=op_name, meta=meta)
+    store_expr: dict[str, Any] = {"op": "store", "store_op": op}
+    if key is not None:
+        store_expr["key"] = key
+    if ttl_s is not None:
+        store_expr["ttl_s"] = ttl_s
+    return Comb(_run, op=op_name, meta=meta, expr_dict=store_expr)
 
 
 def Fence(
@@ -1367,7 +1497,8 @@ def Fence(
         _record_trace(ctx, op_name, res)
         return res
 
-    return Comb(_run, op=op_name, meta=meta)
+    fence_expr: dict[str, Any] = {"op": "fence", "variant": variant, "label": label}
+    return Comb(_run, op=op_name, meta=meta, expr_dict=fence_expr)
 
 
 def Compose(
@@ -1473,7 +1604,12 @@ def Compose(
         _record_trace(ctx, op_name, inner)
         return inner
 
-    return Comb(_run, op=op_name, meta=meta)
+    compose_expr: dict[str, Any] = {"op": "compose", "variant": variant}
+    if ref is not None:
+        compose_expr["ref"] = ref
+    if isinstance(target, Comb):
+        compose_expr["target"] = target.to_expr()
+    return Comb(_run, op=op_name, meta=meta, expr_dict=compose_expr)
 
 
 # ---------------------------------------------------------------------------
@@ -1506,7 +1642,12 @@ def Pipe(
             meta=meta,
         )
 
-    return Comb(_run, op=f"pipe({left.op},{right.op})", meta=meta)
+    return Comb(
+        _run,
+        op=f"pipe({left.op},{right.op})",
+        meta=meta,
+        expr_dict={"op": "pipe", "steps": [left.to_expr(), right.to_expr()]},
+    )
 
 
 def FanOut(
@@ -1533,7 +1674,49 @@ def FanOut(
             meta=meta,
         )
 
-    return Comb(_run, op=f"fanout({left.op},{right.op})", meta=meta)
+    return Comb(
+        _run,
+        op=f"fanout({left.op},{right.op})",
+        meta=meta,
+        expr_dict={"op": "fanout", "branches": [left.to_expr(), right.to_expr()]},
+    )
+
+
+def Fallback(
+    primary: Comb[TIn, TOut],
+    fallback: Comb[TIn, Any],
+    *,
+    meta: MaturityMeta = MaturityMeta(),
+) -> Comb[TIn, Any]:
+    """Try primary; on failure or VIOLATION, run fallback and combine telemetry."""
+
+    def _run(inp: TIn, ctx: ExecContext) -> AlgebraicResult[Any]:
+        p_res = primary(inp, ctx)
+        if p_res.ok and p_res.verdict != "VIOLATION":
+            return p_res
+        f_res = fallback(inp, ctx)
+        return AlgebraicResult(
+            value=f_res.value,
+            ok=f_res.ok,
+            provenance=f_res.provenance,
+            verdict=f_res.verdict,
+            evidence_refs=_merge_evidence(p_res.evidence_refs, f_res.evidence_refs),
+            cost_usd=p_res.cost_usd + f_res.cost_usd,
+            latency_ms=p_res.latency_ms + f_res.latency_ms,
+            error=f_res.error,
+            meta=meta,
+        )
+
+    return Comb(
+        _run,
+        op=f"fallback({primary.op},{fallback.op})",
+        meta=meta,
+        expr_dict={
+            "op": "fallback",
+            "primary": primary.to_expr(),
+            "fallback": fallback.to_expr(),
+        },
+    )
 
 
 def Map(
@@ -1591,7 +1774,10 @@ def Map(
             meta=meta,
         )
 
-    return Comb(_run, op=f"map({inner.op})", meta=meta)
+    map_expr: dict[str, Any] = {"op": "map", "inner": inner.to_expr()}
+    if max_workers is not None:
+        map_expr["max_workers"] = max_workers
+    return Comb(_run, op=f"map({inner.op})", meta=meta, expr_dict=map_expr)
 
 
 def Filter(
@@ -1643,7 +1829,10 @@ def Filter(
             meta=meta,
         )
 
-    return Comb(_run, op="filter", meta=meta)
+    filter_expr: dict[str, Any] = {"op": "filter"}
+    if isinstance(pred, Comb):
+        filter_expr["pred"] = pred.to_expr()
+    return Comb(_run, op="filter", meta=meta, expr_dict=filter_expr)
 
 
 def Branch(
@@ -1698,7 +1887,12 @@ def Branch(
             meta=meta,
         )
 
-    return Comb(_run, op="branch", meta=meta)
+    branch_expr: dict[str, Any] = {"op": "branch", "on_true": on_true.to_expr()}
+    if isinstance(pred, Comb):
+        branch_expr["pred"] = pred.to_expr()
+    if on_false is not None:
+        branch_expr["on_false"] = on_false.to_expr()
+    return Comb(_run, op="branch", meta=meta, expr_dict=branch_expr)
 
 
 def Recurse(
@@ -1862,7 +2056,28 @@ def Recurse(
             meta=meta,
         )
 
-    return Comb(_run, op=f"recurse({step.op})", meta=meta)
+    recurse_expr: dict[str, Any] = {
+        "op": "recurse",
+        "step": step.to_expr(),
+        "max_depth": max_depth,
+    }
+    if max_budget_usd is not None:
+        recurse_expr["max_budget_usd"] = max_budget_usd
+    if deadline_s is not None:
+        recurse_expr["deadline_s"] = deadline_s
+    if isinstance(stop_when, Comb):
+        recurse_expr["stop_when"] = stop_when.to_expr()
+    return Comb(_run, op=f"recurse({step.op})", meta=meta, expr_dict=recurse_expr)
+
+
+def _json_safe_value(val: Any) -> Any:
+    if val is None or isinstance(val, (bool, int, float, str)):
+        return val
+    try:
+        json.dumps(val)
+    except (TypeError, ValueError):
+        return repr(val)
+    return val
 
 
 def Partial(comb: Comb[Any, TOut], **bound: Any) -> Comb[Any, TOut]:
@@ -1872,7 +2087,13 @@ def Partial(comb: Comb[Any, TOut], **bound: Any) -> Comb[Any, TOut]:
         merged = {**bound, **inp} if isinstance(inp, Mapping) else dict(bound)
         return comb(merged, ctx)
 
-    return Comb(_run, op=f"partial({comb.op})", meta=comb.meta)
+    safe_kwargs = {k: _json_safe_value(v) for k, v in bound.items()}
+    return Comb(
+        _run,
+        op=f"partial({comb.op})",
+        meta=comb.meta,
+        expr_dict={"op": "partial", "fn": comb.to_expr(), "kwargs": safe_kwargs},
+    )
 
 
 def Adapt(
@@ -1901,7 +2122,12 @@ def Adapt(
             meta=meta,
         )
 
-    return Comb(_run, op=f"adapt({comb.op})", meta=meta)
+    return Comb(
+        _run,
+        op=f"adapt({comb.op})",
+        meta=meta,
+        expr_dict={"op": "adapt", "inner": comb.to_expr()},
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1945,7 +2171,7 @@ def compile_expr(expr_dict: dict[str, Any]) -> Comb[Any, Any]:
     meta = _compile_meta(expr_dict)
 
     if op == "pipe":
-        steps = expr_dict.get("steps") or expr_dict.get("args")
+        steps = expr_dict.get("steps") or expr_dict.get("children") or expr_dict.get("args")
         if isinstance(steps, list) and steps:
             compiled = compile_expr(steps[0])
             for step_spec in steps[1:]:
@@ -1953,18 +2179,22 @@ def compile_expr(expr_dict: dict[str, Any]) -> Comb[Any, Any]:
             return compiled
         if "left" in expr_dict and "right" in expr_dict:
             return Pipe(compile_expr(expr_dict["left"]), compile_expr(expr_dict["right"]), meta=meta)
-        raise AlgebraCompileError("pipe expression requires 'steps', 'args', or 'left'/'right'")
+        raise AlgebraCompileError(
+            "pipe expression requires 'steps', 'children', 'args', or 'left'/'right'"
+        )
 
     if op == "fanout":
         if "left" in expr_dict and "right" in expr_dict:
             return FanOut(compile_expr(expr_dict["left"]), compile_expr(expr_dict["right"]), meta=meta)
-        branches = expr_dict.get("branches") or expr_dict.get("args")
+        branches = expr_dict.get("branches") or expr_dict.get("children") or expr_dict.get("args")
         if isinstance(branches, list) and len(branches) >= 2:
             compiled = FanOut(compile_expr(branches[0]), compile_expr(branches[1]), meta=meta)
             for branch in branches[2:]:
                 compiled = FanOut(compiled, compile_expr(branch), meta=meta)
             return compiled
-        raise AlgebraCompileError("fanout expression requires 'left'/'right' or >=2 'branches'/'args'")
+        raise AlgebraCompileError(
+            "fanout expression requires 'left'/'right' or >=2 'branches'/'children'/'args'"
+        )
 
     if op == "map":
         inner_spec = expr_dict.get("inner") or expr_dict.get("body")
@@ -2091,9 +2321,84 @@ def compile_expr(expr_dict: dict[str, Any]) -> Comb[Any, Any]:
 
     if op == "fence":
         return Fence(
-            variant=str(expr_dict.get("variant", "airlock")),
+            variant=str(expr_dict.get("variant") or expr_dict.get("guard") or "airlock"),
             label=str(expr_dict.get("label") or expr_dict.get("name") or "untrusted"),
             meta=meta,
+        )
+
+    if op == "call":
+        ref = expr_dict.get("ref") or expr_dict.get("uri")
+        if isinstance(ref, str) and ref.startswith("depot://"):
+            return Compose(variant="call", ref=ref, meta=meta)
+        target_name = expr_dict.get("step_op") or expr_dict.get("target") or ref
+        fn = expr_dict.get("fn")
+        if fn is None and isinstance(target_name, str) and target_name.strip():
+            _target = target_name.strip()
+
+            def _declarative_call(inp: Any, ctx: ExecContext, *, _t: str = _target) -> Any:
+                bound = ctx.bindings.get(_t)
+                if callable(bound):
+                    return _call_with_optional_ctx(bound, inp, ctx)
+                return {"target": _t, "input": inp, "ok": True}
+
+            fn = _declarative_call
+        return Invoke(
+            kind="local",
+            fn=fn,
+            route=expr_dict.get("route"),
+            meta=meta,
+        )
+
+    if op == "fallback":
+        primary_spec = expr_dict.get("primary") or expr_dict.get("left")
+        fallback_spec = expr_dict.get("fallback") or expr_dict.get("right")
+        if not isinstance(primary_spec, Mapping) or not isinstance(fallback_spec, Mapping):
+            raise AlgebraCompileError(
+                "fallback expression requires 'primary'/'left' and 'fallback'/'right' mappings"
+            )
+        return Fallback(
+            compile_expr(dict(primary_spec)),
+            compile_expr(dict(fallback_spec)),
+            meta=meta,
+        )
+
+    if op == "race":
+        try:
+            from smartscript_depot.frontier.speculative import RaceComb
+        except ImportError as exc:
+            raise AlgebraCompileError(
+                f"race expression requires smartscript_depot.frontier.speculative: {exc}"
+            ) from exc
+        arms_spec = expr_dict.get("arms") or expr_dict.get("branches") or expr_dict.get("children")
+        if not isinstance(arms_spec, list) or not arms_spec:
+            raise AlgebraCompileError("race expression requires non-empty 'arms'/'branches'/'children'")
+        compiled_arms = [compile_expr(dict(arm)) for arm in arms_spec]
+        return RaceComb(
+            compiled_arms,
+            quorum=int(expr_dict.get("quorum", 1)),
+            timeout_s=expr_dict.get("timeout_s"),
+            cancel_losers=bool(expr_dict.get("cancel_losers", True)),
+        )
+
+    if op == "speculate":
+        try:
+            from smartscript_depot.frontier.speculative import SpeculateComb
+        except ImportError as exc:
+            raise AlgebraCompileError(
+                f"speculate expression requires smartscript_depot.frontier.speculative: {exc}"
+            ) from exc
+        fast_spec = expr_dict.get("fast_arm") or expr_dict.get("fast")
+        deep_spec = expr_dict.get("deep_arm") or expr_dict.get("deep")
+        if not isinstance(fast_spec, Mapping) or not isinstance(deep_spec, Mapping):
+            raise AlgebraCompileError(
+                "speculate expression requires 'fast_arm'/'fast' and 'deep_arm'/'deep' mappings"
+            )
+        return SpeculateComb(
+            compile_expr(dict(fast_spec)),
+            compile_expr(dict(deep_spec)),
+            confidence_threshold=float(expr_dict.get("confidence_threshold", 0.85)),
+            timeout_s=expr_dict.get("timeout_s"),
+            parallel_launch=bool(expr_dict.get("parallel_launch", False)),
         )
 
     if op == "partial":
@@ -2125,6 +2430,7 @@ def compile_expr(expr_dict: dict[str, Any]) -> Comb[Any, Any]:
 
 
 __all__ = [
+    "CANONICAL_EFFECTS",
     "VALID_EFFECT_ROWS",
     "Adapt",
     "AlgebraCompileError",
@@ -2136,6 +2442,7 @@ __all__ = [
     "EffectRow",
     "Encode",
     "ExecContext",
+    "Fallback",
     "FanOut",
     "Fence",
     "Filter",

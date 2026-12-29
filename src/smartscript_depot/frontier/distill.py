@@ -31,6 +31,13 @@ try:
 except ImportError:
     _AlgebraMaturityMeta = None  # type: ignore[assignment,misc]
 
+try:
+    from smartscript_depot.core.canonical import (
+        sha256_canonical as _core_sha256_canonical,
+    )
+except ImportError:
+    _core_sha256_canonical = None  # type: ignore[assignment]
+
 SCHEMA_VERSION = "smartscript.v2.1"
 
 _SHELL_INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -112,6 +119,8 @@ def _sanitize_param_name(raw_name: str) -> str:
 
 
 def _sha256_hex(payload: Any) -> str:
+    if _core_sha256_canonical is not None:
+        return str(_core_sha256_canonical(payload))
     return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
 
 
@@ -125,20 +134,34 @@ def _build_maturity_meta(created_dt: datetime, expiry_days: int) -> dict[str, An
         expiry_utc=expiry_utc,
         gc_policy="expire_if_unpromoted",
     )
+    fallback_dict = meta.to_dict()
     if _AlgebraMaturityMeta is not None:
         try:
             alg_meta = _AlgebraMaturityMeta(
                 stage=meta.stage,
                 provenance=meta.provenance,
                 created_utc=meta.created_utc,
+                expiry=meta.expiry_utc,
                 expiry_utc=meta.expiry_utc,
                 gc_policy=meta.gc_policy,
             )
-            if hasattr(alg_meta, "to_dict"):
-                return dict(alg_meta.to_dict())
         except TypeError:
-            pass
-    return meta.to_dict()
+            try:
+                alg_meta = _AlgebraMaturityMeta(
+                    stage=meta.stage,
+                    provenance=meta.provenance,
+                    expiry=meta.expiry_utc,
+                )
+            except TypeError:
+                alg_meta = None
+        if alg_meta is not None and hasattr(alg_meta, "to_dict"):
+            merged = dict(fallback_dict)
+            merged.update(dict(alg_meta.to_dict()))
+            for key in ("created_utc", "expiry_utc", "gc_policy"):
+                if not merged.get(key):
+                    merged[key] = fallback_dict[key]
+            return merged
+    return fallback_dict
 
 
 @dataclass(frozen=True)
@@ -647,15 +670,31 @@ def compile_motif_to_manifest(
             sha256_digest=digest,
         )
 
-    step_nodes = [
-        {
-            "op": "call",
-            "step_op": str(step["step_op"]),
-            "args_template": dict(step.get("args_template", {})),
-            "effect_row": sorted(set(step.get("effect_row", ()))),
-        }
-        for step in motif.steps
-    ]
+    step_nodes: list[dict[str, Any]] = []
+    for step in motif.steps:
+        step_op = str(step["step_op"])
+        args_template = dict(step.get("args_template", {}))
+        effect_row = sorted(set(step.get("effect_row", ())))
+        if step_op.startswith("depot://"):
+            step_nodes.append(
+                {
+                    "op": "compose",
+                    "variant": "call",
+                    "ref": step_op,
+                    "args_template": args_template,
+                    "effect_row": effect_row,
+                }
+            )
+        else:
+            step_nodes.append(
+                {
+                    "op": "invoke",
+                    "kind": "local",
+                    "target": step_op,
+                    "args_template": args_template,
+                    "effect_row": effect_row,
+                }
+            )
     maturity_meta = (
         dict(motif.maturity_meta)
         if motif.maturity_meta
@@ -668,14 +707,15 @@ def compile_motif_to_manifest(
         "motif_id": motif.motif_id,
         "expr": {
             "op": "pipe",
-            "children": [
-                {"op": "fence", "guard": "airlock"},
-                {"op": "pipe", "children": step_nodes},
-                {"op": "store", "target": "receipt"},
+            "steps": [
+                {"op": "fence", "variant": "airlock"},
+                {"op": "pipe", "steps": step_nodes},
+                {"op": "store", "store_op": "receipt", "target": "receipt"},
             ],
         },
         "effect_row": sorted(set(motif.effect_row)),
         "io_schema": _build_io_schema(motif),
+        "maturity": maturity_meta,
         "maturity_meta": maturity_meta,
     }
     digest = _sha256_hex(unsigned_manifest)

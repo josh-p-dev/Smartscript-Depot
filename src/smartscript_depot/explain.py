@@ -4,15 +4,67 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
 from smartscript_depot.core.registry import PackRegistry
 
-__all__ = ["explain_dict", "explain_pack", "infer_effects"]
+try:
+    from smartscript_depot.core.effects import (
+        CANONICAL_EFFECTS,
+        EFFECT_ORDER,
+        join_effects,
+        normalize_effect_row,
+        order_effects,
+    )
+except ImportError:  # pragma: no cover - fallback during parallel bootstrap
+    CANONICAL_EFFECTS = frozenset({"read_only", "fs_write", "net", "process", "secret_access"})
+    EFFECT_ORDER = ("read_only", "fs_write", "net", "process", "secret_access")
+    _EFFECT_RANK: dict[str, int] = {name: idx for idx, name in enumerate(EFFECT_ORDER)}
 
-_CANONICAL_EFFECTS: tuple[str, ...] = ("read_only", "fs_write", "net", "process")
-_EFFECT_ORDER: dict[str, int] = {name: idx for idx, name in enumerate(_CANONICAL_EFFECTS)}
+    def normalize_effect_row(
+        effects: str | Iterable[str] | None,
+        *,
+        strict: bool = False,
+    ) -> frozenset[str]:
+        if effects is None:
+            return frozenset({"read_only"})
+        raw_items: Iterable[str] = (effects,) if isinstance(effects, str) else effects
+        tokens: set[str] = set()
+        for item in raw_items:
+            for part in item.split(","):
+                effect_name = part.strip().lower()
+                if not effect_name:
+                    continue
+                if effect_name == "pure":
+                    effect_name = "read_only"
+                if strict and effect_name not in CANONICAL_EFFECTS:
+                    msg = f"Unknown effect row token: {effect_name!r}"
+                    raise ValueError(msg)
+                tokens.add(effect_name)
+        if not tokens:
+            return frozenset({"read_only"})
+        if len(tokens) > 1 and "read_only" in tokens:
+            tokens.discard("read_only")
+        return frozenset(tokens)
+
+    def order_effects(effects: str | Iterable[str] | None) -> tuple[str, ...]:
+        normalized = normalize_effect_row(effects)
+        return tuple(sorted(normalized, key=lambda name: (_EFFECT_RANK.get(name, len(EFFECT_ORDER)), name)))
+
+    def join_effects(*effect_sets: str | Iterable[str] | None) -> frozenset[str]:
+        combined: set[str] = set()
+        for effect_set in effect_sets:
+            combined.update(normalize_effect_row(effect_set))
+        if not combined:
+            return frozenset({"read_only"})
+        if len(combined) > 1 and "read_only" in combined:
+            combined.discard("read_only")
+        return frozenset(combined)
+
+
+__all__ = ["explain_dict", "explain_pack", "infer_effects"]
 
 _EXTRA_NAMESPACES: tuple[str, ...] = ("org", "meta")
 
@@ -25,6 +77,9 @@ _NET_COMPOUNDS: frozenset[str] = frozenset({"jev_s1", "embedded_s2", "http_get",
 _NET_TOKENS: frozenset[str] = frozenset({"llm", "http", "https", "api", "remote", "fetch", "net", "network"})
 
 _PROCESS_TOKENS: frozenset[str] = frozenset({"shell", "exec", "subprocess", "command", "cmd", "proc", "process"})
+
+_SECRET_ACCESS_COMPOUNDS: frozenset[str] = frozenset({"vault_secret", "token_store", "secret_access"})
+_SECRET_ACCESS_TOKENS: frozenset[str] = frozenset({"secret", "credential", "keychain"})
 
 _OP_ALIASES: dict[str, str] = {
     "pipe": "Pipe",
@@ -43,22 +98,9 @@ _OP_ALIASES: dict[str, str] = {
 }
 
 
-def _order_effects(effects: set[str]) -> tuple[str, ...]:
-    """Return a deterministic tuple ordered by canonical effect precedence."""
-    cleaned = {eff.strip().lower() for eff in effects if eff and eff.strip()}
-    if not cleaned:
-        return ("read_only",)
-    side_effects = {eff for eff in cleaned if eff != "read_only"}
-    ordered_pool = side_effects if side_effects else {"read_only"}
-    return tuple(sorted(ordered_pool, key=lambda eff: (_EFFECT_ORDER.get(eff, len(_CANONICAL_EFFECTS)), eff)))
-
-
 def _merge_effects(collected: list[tuple[str, ...]]) -> tuple[str, ...]:
     """Compute the aggregate canonical effect union across node effect tuples."""
-    merged: set[str] = set()
-    for group in collected:
-        merged.update(group)
-    return _order_effects(merged)
+    return order_effects(join_effects(*collected))
 
 
 def _format_effects(effects: tuple[str, ...]) -> str:
@@ -90,26 +132,22 @@ def _collect_strings(value: Any) -> list[str]:
 def infer_effects(node: dict[str, Any]) -> tuple[str, ...]:
     """Infer or normalize canonical side-effect labels for a pack step or expression node.
 
-    Canonical effects are ``"read_only"``, ``"fs_write"``, ``"net"``, and ``"process"``.
-    When *node* declares an ``"effects"`` field (string, list, or tuple), it is normalized
-    and returned directly. Otherwise effects are inferred from ``kind``, ``op``, ``type``,
-    ``ref``, and ``params``.
+    Canonical effects are ``"read_only"``, ``"fs_write"``, ``"net"``, ``"process"``,
+    and ``"secret_access"``. When *node* declares an ``"effect_row"`` or ``"effects"``
+    field (string, list, or tuple), it is normalized and returned directly. Otherwise
+    effects are inferred from ``kind``, ``op``, ``type``, ``ref``, and ``params``.
     """
     if not isinstance(node, dict):
         return ("read_only",)
 
-    if "effects" in node and node["effects"] is not None:
-        raw_effects = node["effects"]
-        declared: set[str] = set()
+    raw_effects = node.get("effect_row") if node.get("effect_row") is not None else node.get("effects")
+    if raw_effects is not None:
         if isinstance(raw_effects, str):
-            for part in raw_effects.split(","):
-                if part.strip():
-                    declared.add(part.strip().lower())
-        elif isinstance(raw_effects, (list, tuple, set)):
-            for item in raw_effects:
-                if isinstance(item, str) and item.strip():
-                    declared.add(item.strip().lower())
-        return _order_effects(declared)
+            return order_effects(normalize_effect_row(raw_effects))
+        if isinstance(raw_effects, (list, tuple, set)):
+            items = [item for item in raw_effects if isinstance(item, str)]
+            return order_effects(normalize_effect_row(items))
+        return ("read_only",)
 
     fragments: list[str] = []
     for field in ("kind", "op", "type", "ref", "uri", "target", "fn", "params"):
@@ -129,10 +167,12 @@ def infer_effects(node: dict[str, Any]) -> tuple[str, ...]:
         found.add("net")
     if tokens & _PROCESS_TOKENS:
         found.add("process")
+    if any(comp in joined for comp in _SECRET_ACCESS_COMPOUNDS) or (tokens & _SECRET_ACCESS_TOKENS):
+        found.add("secret_access")
 
     if not found:
         return ("read_only",)
-    return _order_effects(found)
+    return order_effects(found)
 
 
 def _node_op(node: dict[str, Any]) -> str:
@@ -179,6 +219,111 @@ def _infer_string_expr_effects(expr_text: str) -> tuple[str, ...]:
     return infer_effects({"ref": expr_text})
 
 
+def _render_recurse_node(node: dict[str, Any]) -> tuple[str, list[Any]]:
+    meta: list[str] = []
+    depth = node.get("max_depth") if node.get("max_depth") is not None else node.get("depth")
+    if depth is not None:
+        meta.append(f"max_depth={_format_value(depth)}")
+    if node.get("budget") is not None:
+        meta.append(f"budget={_format_value(node['budget'])}")
+    guard = node.get("cycle_guard") if node.get("cycle_guard") is not None else node.get("visited")
+    if guard is not None:
+        meta.append(f"cycle_guard={_format_value(guard)}")
+    suffix = f" ({', '.join(meta)})" if meta else ""
+    body = node.get("body") or node.get("fn") or node.get("step") or node.get("expr")
+    return f"Recurse{suffix}", [body] if body is not None else []
+
+
+def _render_partial_node(node: dict[str, Any]) -> tuple[str, list[Any]]:
+    target = node.get("fn") or node.get("ref") or node.get("target")
+    target_label = f" {target}" if isinstance(target, str) else ""
+    bindings: list[str] = []
+    for key in ("args", "kwargs", "params"):
+        if node.get(key) is not None:
+            bindings.append(f"{key}={_format_value(node[key])}")
+    suffix = f" ({', '.join(bindings)})" if bindings else ""
+    children = [target] if isinstance(target, dict) else []
+    return f"Partial{target_label}{suffix}", children
+
+
+def _render_fence_node(node: dict[str, Any]) -> tuple[str, list[Any]]:
+    meta = [
+        f"{field}={_format_value(node[field])}"
+        for field in ("variant", "guard", "mode", "policy", "boundary", "name", "label")
+        if node.get(field) is not None
+    ]
+    suffix = f" ({', '.join(meta)})" if meta else ""
+    body = node.get("body") or node.get("expr")
+    return f"Fence{suffix}", [body] if body is not None else []
+
+
+def _render_structurize_node(node: dict[str, Any]) -> tuple[str, list[Any]]:
+    meta: list[str] = []
+    schema = node.get("schema") if node.get("schema") is not None else node.get("output_schema")
+    if schema is not None:
+        meta.append(f"schema={_format_value(schema)}")
+    target = node.get("target")
+    if isinstance(target, str):
+        meta.append(f"target={target}")
+    suffix = f" ({', '.join(meta)})" if meta else ""
+    body = node.get("body") or node.get("expr")
+    if body is not None:
+        children = [body]
+    elif isinstance(target, dict):
+        children = [target]
+    else:
+        children = []
+    return f"Structurize{suffix}", children
+
+
+def _render_pipe_node(node: dict[str, Any]) -> tuple[str, list[Any]]:
+    return "Pipe (>>)", _extract_children(node, ("steps", "children", "nodes", "args"))
+
+
+def _render_fanout_node(node: dict[str, Any]) -> tuple[str, list[Any]]:
+    return "FanOut (|)", _extract_children(node, ("branches", "children", "nodes", "args"))
+
+
+def _render_map_node(node: dict[str, Any]) -> tuple[str, list[Any]]:
+    target = node.get("fn") or node.get("body") or node.get("expr") or node.get("target")
+    return "Map", [target] if target is not None else []
+
+
+def _render_filter_node(node: dict[str, Any]) -> tuple[str, list[Any]]:
+    target = node.get("predicate") or node.get("fn") or node.get("body") or node.get("expr")
+    return "Filter", [target] if target is not None else []
+
+
+_OP_DESCRIBERS = {
+    "Pipe": _render_pipe_node,
+    "FanOut": _render_fanout_node,
+    "Map": _render_map_node,
+    "Filter": _render_filter_node,
+    "Recurse": _render_recurse_node,
+    "Partial": _render_partial_node,
+    "Fence": _render_fence_node,
+    "Structurize": _render_structurize_node,
+}
+
+
+def _describe_expr_node(op: str, node: dict[str, Any]) -> tuple[str, list[Any]]:
+    """Return the header label and child expression nodes for a dict expression node."""
+    describer = _OP_DESCRIBERS.get(op)
+    if describer is not None:
+        return describer(node)
+    if op in ("Ref", "Call"):
+        target = node.get("ref") or node.get("uri") or node.get("target") or "unknown"
+        return f"{op}({target})", []
+
+    ref = node.get("ref") or node.get("uri")
+    label = f"{op}({ref})" if ref else op
+    children = _extract_children(node, ("steps", "children", "nodes", "branches", "args"))
+    for single_key in ("body", "fn", "expr"):
+        if single_key in node and node[single_key] is not None:
+            children.append(node[single_key])
+    return label, children
+
+
 def _render_expr_node(
     node: Any,
     indent: int,
@@ -202,101 +347,21 @@ def _render_expr_node(
 
     op = _node_op(node)
     own_eff = infer_effects(node)
+    header, children = _describe_expr_node(op, node)
+
     child_effects: list[tuple[str, ...]] = []
     child_lines: list[str] = []
+    for child in children:
+        child_effects.append(_render_expr_node(child, indent + 1, child_lines, all_effects))
 
-    header_parts: list[str] = []
-    if op == "Pipe":
-        header_parts.append("Pipe (>>)")
-        children = _extract_children(node, ("steps", "nodes", "args"))
-        for child in children:
-            child_effects.append(_render_expr_node(child, indent + 1, child_lines, all_effects))
-    elif op == "FanOut":
-        header_parts.append("FanOut (|)")
-        children = _extract_children(node, ("branches", "nodes", "args"))
-        for child in children:
-            child_effects.append(_render_expr_node(child, indent + 1, child_lines, all_effects))
-    elif op == "Map":
-        header_parts.append("Map")
-        target = node.get("fn") or node.get("body") or node.get("expr") or node.get("target")
-        if target is not None:
-            child_effects.append(_render_expr_node(target, indent + 1, child_lines, all_effects))
-    elif op == "Filter":
-        header_parts.append("Filter")
-        target = node.get("predicate") or node.get("fn") or node.get("body") or node.get("expr")
-        if target is not None:
-            child_effects.append(_render_expr_node(target, indent + 1, child_lines, all_effects))
-    elif op == "Recurse":
-        meta: list[str] = []
-        depth = node.get("max_depth") if node.get("max_depth") is not None else node.get("depth")
-        if depth is not None:
-            meta.append(f"max_depth={_format_value(depth)}")
-        if node.get("budget") is not None:
-            meta.append(f"budget={_format_value(node['budget'])}")
-        guard = node.get("cycle_guard") if node.get("cycle_guard") is not None else node.get("visited")
-        if guard is not None:
-            meta.append(f"cycle_guard={_format_value(guard)}")
-        suffix = f" ({', '.join(meta)})" if meta else ""
-        header_parts.append(f"Recurse{suffix}")
-        body = node.get("body") or node.get("fn") or node.get("step") or node.get("expr")
-        if body is not None:
-            child_effects.append(_render_expr_node(body, indent + 1, child_lines, all_effects))
-    elif op == "Partial":
-        target = node.get("fn") or node.get("ref") or node.get("target")
-        target_label = f" {target}" if isinstance(target, str) else ""
-        bindings: list[str] = []
-        if node.get("args") is not None:
-            bindings.append(f"args={_format_value(node['args'])}")
-        if node.get("kwargs") is not None:
-            bindings.append(f"kwargs={_format_value(node['kwargs'])}")
-        if node.get("params") is not None:
-            bindings.append(f"params={_format_value(node['params'])}")
-        suffix = f" ({', '.join(bindings)})" if bindings else ""
-        header_parts.append(f"Partial{target_label}{suffix}")
-        if isinstance(target, dict):
-            child_effects.append(_render_expr_node(target, indent + 1, child_lines, all_effects))
-    elif op == "Fence":
-        meta = []
-        for field in ("mode", "policy", "boundary", "name"):
-            if node.get(field) is not None:
-                meta.append(f"{field}={_format_value(node[field])}")
-        suffix = f" ({', '.join(meta)})" if meta else ""
-        header_parts.append(f"Fence{suffix}")
-        body = node.get("body") or node.get("expr")
-        if body is not None:
-            child_effects.append(_render_expr_node(body, indent + 1, child_lines, all_effects))
-    elif op == "Structurize":
-        meta = []
-        schema = node.get("schema") if node.get("schema") is not None else node.get("output_schema")
-        if schema is not None:
-            meta.append(f"schema={_format_value(schema)}")
-        target = node.get("target")
-        if isinstance(target, str):
-            meta.append(f"target={target}")
-        suffix = f" ({', '.join(meta)})" if meta else ""
-        header_parts.append(f"Structurize{suffix}")
-        body = node.get("body") or node.get("expr")
-        if body is not None:
-            child_effects.append(_render_expr_node(body, indent + 1, child_lines, all_effects))
-        elif isinstance(target, dict):
-            child_effects.append(_render_expr_node(target, indent + 1, child_lines, all_effects))
-    elif op in ("Ref", "Call"):
-        target = node.get("ref") or node.get("uri") or node.get("target") or "unknown"
-        header_parts.append(f"{op}({target})")
-    else:
-        ref = node.get("ref") or node.get("uri")
-        label = f"{op}({ref})" if ref else op
-        header_parts.append(label)
-        for child in _extract_children(node, ("steps", "nodes", "branches", "args")):
-            child_effects.append(_render_expr_node(child, indent + 1, child_lines, all_effects))
-        for single_key in ("body", "fn", "expr"):
-            if single_key in node and node[single_key] is not None:
-                child_effects.append(_render_expr_node(node[single_key], indent + 1, child_lines, all_effects))
-
-    node_eff = own_eff if "effects" in node and node["effects"] is not None else _merge_effects([own_eff, *child_effects])
+    has_declared_effects = (
+        ("effect_row" in node and node["effect_row"] is not None)
+        or ("effects" in node and node["effects"] is not None)
+    )
+    node_eff = own_eff if has_declared_effects else _merge_effects([own_eff, *child_effects])
     all_effects.append(node_eff)
 
-    lines.append(f"{pad}- {''.join(header_parts)} {_format_effects(node_eff)}")
+    lines.append(f"{pad}- {header} {_format_effects(node_eff)}")
     lines.extend(child_lines)
     return node_eff
 
@@ -347,16 +412,27 @@ def explain_dict(data: dict[str, Any]) -> str:
         f"  schema_version: {schema_version}",
     ]
 
-    maturity = data.get("maturity")
+    maturity = data.get("maturity") if data.get("maturity") is not None else data.get("maturity_meta")
     if isinstance(maturity, dict):
         lines.append("Maturity:")
-        for field in ("stage", "provenance", "fallback_ref", "usage_count", "expiry", "reason"):
+        for field in (
+            "stage",
+            "provenance",
+            "fallback_ref",
+            "usage_count",
+            "expiry",
+            "created_utc",
+            "expiry_utc",
+            "gc_policy",
+            "reason",
+        ):
             if field in maturity and maturity[field] is not None:
                 lines.append(f"  {field}: {maturity[field]}")
 
     all_effects: list[tuple[str, ...]] = []
-    if "effects" in data and data["effects"] is not None:
-        all_effects.append(infer_effects({"effects": data["effects"]}))
+    root_effects = data.get("effect_row") if data.get("effect_row") is not None else data.get("effects")
+    if root_effects is not None:
+        all_effects.append(infer_effects({"effect_row": root_effects}))
 
     has_expr = "expr" in data and data["expr"] is not None
     if has_expr:
@@ -391,5 +467,6 @@ def explain_pack(pack_uri_or_path: str | Path, registry: PackRegistry | None = N
     path = active_registry.resolve_uri(str(pack_uri_or_path))
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
-        raise TypeError(f"Expected JSON object in pack manifest: {pack_uri_or_path!r}")
+        msg = f"Expected JSON object in pack manifest: {pack_uri_or_path!r}"
+        raise TypeError(msg)
     return explain_dict(data)
