@@ -97,10 +97,10 @@ def test_no_fractalpus_runtime_imports_in_src() -> None:
     assert not offenders, f"Forbidden fractalpus runtime imports found: {offenders}"
 
 
-def test_version_is_0_2_3() -> None:
-    assert smartscript_depot.__version__ == "0.2.3"
+def test_version_is_0_3_0() -> None:
+    assert smartscript_depot.__version__ == "0.3.0"
     pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.2.3"' in pyproject_text
+    assert 'version = "0.3.0"' in pyproject_text
 
 
 def test_philosophy_and_extending_document_abilities_and_providers() -> None:

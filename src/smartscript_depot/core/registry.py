@@ -12,7 +12,6 @@ from smartscript_depot.core.dag import (
 )
 
 _DEFAULT_PACKS_DIR = Path(__file__).resolve().parent.parent / "packs"
-_DEFAULT_NAMESPACES = ("bases", "library", "constitution")
 
 
 class PackNotFoundError(FileNotFoundError):
@@ -22,13 +21,15 @@ class PackNotFoundError(FileNotFoundError):
 class PackRegistry:
     """Registry resolving `depot://` URIs, entry points, and filesystem SmartScript manifests."""
 
-    def __init__(self, include_defaults: bool = True) -> None:
+    def __init__(self, include_defaults: bool = True, *, discover_plugins: bool = True) -> None:
         self._roots: dict[str, list[Path]] = {}
-        if include_defaults and _DEFAULT_PACKS_DIR.is_dir():
-            for ns in _DEFAULT_NAMESPACES:
-                ns_dir = _DEFAULT_PACKS_DIR / ns
-                if ns_dir.is_dir():
-                    self.register_root(ns, ns_dir)
+        if include_defaults:
+            if _DEFAULT_PACKS_DIR.is_dir():
+                for ns_dir in sorted(_DEFAULT_PACKS_DIR.iterdir()):
+                    if ns_dir.is_dir() and not ns_dir.name.startswith(("_", ".")):
+                        self.register_root(ns_dir.name, ns_dir)
+            if discover_plugins:
+                self.discover_entry_points()
 
     def register_root(self, namespace: str, root_dir: Path | str) -> None:
         """Register a filesystem directory under *namespace*."""
@@ -41,7 +42,10 @@ class PackRegistry:
     def discover_entry_points(self, group: str = "smartscript_depot.packs") -> dict[str, Any]:
         """Discover installed SmartScript pack plugins via importlib.metadata entry points."""
         discovered: dict[str, Any] = {}
-        eps = importlib.metadata.entry_points(group=group)
+        try:
+            eps = importlib.metadata.entry_points(group=group)
+        except Exception as exc:  # noqa: BLE001  # pragma: no cover - defensive for metadata lookup
+            return {"_error": str(exc)}
         for ep in eps:
             try:
                 loaded = ep.load()
@@ -69,37 +73,45 @@ class PackRegistry:
             root / clean / "manifest.smartscript.json",
         ]
 
+    def _find_in_roots(self, roots: list[Path], name: str) -> Path | None:
+        for root in roots:
+            for candidate in self._candidate_paths(root, name):
+                if candidate.is_file():
+                    return candidate
+        return None
+
+    def _resolve_depot_uri(self, uri_or_path: str, remainder: str) -> Path:
+        if not remainder:
+            msg = f"Invalid pack URI: {uri_or_path!r}"
+            raise PackNotFoundError(msg)
+        if "/" in remainder:
+            ns, name = remainder.split("/", 1)
+            found = self._find_in_roots(self._roots.get(ns, []), name)
+            if found is not None:
+                return found
+            # Also check fallback roots if namespace contains nested path
+            for roots in self._roots.values():
+                found = self._find_in_roots(roots, remainder)
+                if found is not None:
+                    return found
+        else:
+            for roots in self._roots.values():
+                found = self._find_in_roots(roots, remainder)
+                if found is not None:
+                    return found
+        msg = f"Pack not found for URI: {uri_or_path!r}"
+        raise PackNotFoundError(msg)
+
     def resolve_uri(self, uri_or_path: str) -> Path:
         """Resolve `depot://<namespace>/<name>`, `depot://<name>`, or a filesystem path."""
         raw = str(uri_or_path).strip()
         if not raw:
-            raise PackNotFoundError("Empty SmartScript pack URI or path")
+            msg = "Empty SmartScript pack URI or path"
+            raise PackNotFoundError(msg)
 
         if raw.startswith("depot://"):
             remainder = raw[len("depot://") :].strip("/")
-            if not remainder:
-                raise PackNotFoundError(f"Invalid pack URI: {uri_or_path!r}")
-            parts = remainder.split("/", 1)
-            if len(parts) == 2:
-                ns, name = parts
-                for root in self._roots.get(ns, []):
-                    for candidate in self._candidate_paths(root, name):
-                        if candidate.is_file():
-                            return candidate
-                # Also check fallback roots if namespace contains nested path
-                for roots in self._roots.values():
-                    for root in roots:
-                        for candidate in self._candidate_paths(root, remainder):
-                            if candidate.is_file():
-                                return candidate
-            else:
-                name = parts[0]
-                for roots in self._roots.values():
-                    for root in roots:
-                        for candidate in self._candidate_paths(root, name):
-                            if candidate.is_file():
-                                return candidate
-            raise PackNotFoundError(f"Pack not found for URI: {uri_or_path!r}")
+            return self._resolve_depot_uri(uri_or_path, remainder)
 
         direct = Path(raw)
         if direct.is_file():
@@ -111,7 +123,8 @@ class PackRegistry:
             with_json = Path(f"{raw}.json")
             if with_json.is_file():
                 return with_json
-        raise PackNotFoundError(f"Pack file not found: {uri_or_path!r}")
+        msg = f"Pack file not found: {uri_or_path!r}"
+        raise PackNotFoundError(msg)
 
     def load_manifest(
         self,

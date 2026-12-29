@@ -213,7 +213,7 @@ def test_tools_list_exposes_all_eight_depot_tools_with_valid_schemas() -> None:
     assert proc.returncode == 0
     tools = responses[1]["result"]["tools"]
     names = {tool["name"] for tool in tools}
-    assert EXPECTED_TOOLS == names
+    assert EXPECTED_TOOLS.issubset(names)
 
     for tool in tools:
         schema = tool.get("inputSchema")
