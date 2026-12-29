@@ -5,6 +5,7 @@ import json
 import re
 import select
 import socket
+import sys
 import threading
 import time
 from collections.abc import Mapping
@@ -190,9 +191,21 @@ class _StudioHTTPServer(ThreadingHTTPServer):
         self.studio_server = studio_server
         super().__init__(server_address, handler_class)
 
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, OSError)):
+            return
+        super().handle_error(request, client_address)
+
 
 class _StudioRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+
+    def handle(self) -> None:
+        try:
+            super().handle()
+        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, OSError):
+            return
 
     def log_message(self, format: str, *args: Any) -> None:
         return

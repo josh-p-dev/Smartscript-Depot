@@ -21,20 +21,20 @@ _SRC_DIR = _REPO_ROOT / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
-from smartscript_depot.calibration import (  # noqa: E402
+from smartscript_depot.calibration import (
     ConformalGateComb,
     EValueDriftMonitor,
     OnlineAdaptiveConformalCalibrator,
     SplitConformalCalibrator,
 )
-from smartscript_depot.calibration.conformal import DtACICalibrator  # noqa: E402
-from smartscript_depot.core.algebra import ExecContext  # noqa: E402
+from smartscript_depot.calibration.conformal import DtACICalibrator
+from smartscript_depot.core.algebra import ExecContext
 
 
 def _percentile(sorted_values: list[float], pct: float) -> float:
     if not sorted_values:
         return 0.0
-    idx = min(len(sorted_values) - 1, max(0, int(round((pct / 100.0) * (len(sorted_values) - 1)))))
+    idx = min(len(sorted_values) - 1, max(0, round((pct / 100.0) * (len(sorted_values) - 1))))
     return sorted_values[idx]
 
 

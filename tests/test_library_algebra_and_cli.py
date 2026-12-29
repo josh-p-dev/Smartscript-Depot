@@ -478,7 +478,24 @@ class TestCliVerbs:
         file_payload = json.loads(out_manifest.read_text(encoding="utf-8"))
         assert file_payload["schema_version"] == "smartscript.v2.1"
         assert file_payload["id"] == "depot://distilled/note-linker"
-        assert file_payload == stdout_payload
+
+        def _strip_volatile_timestamps(payload: dict[str, Any]) -> dict[str, Any]:
+            normalized = json.loads(json.dumps(payload))
+            for meta_key in ("maturity", "maturity_meta"):
+                meta = normalized.get(meta_key)
+                if isinstance(meta, dict):
+                    created = datetime.fromisoformat(meta["created_utc"])
+                    expiry = datetime.fromisoformat(meta["expiry_utc"])
+                    assert created.tzinfo == UTC
+                    assert expiry.tzinfo == UTC
+                    assert expiry > created
+                    if "expiry" in meta:
+                        assert meta["expiry"] == meta["expiry_utc"]
+                    for ts_key in ("created_utc", "expiry", "expiry_utc"):
+                        meta.pop(ts_key, None)
+            return normalized
+
+        assert _strip_volatile_timestamps(file_payload) == _strip_volatile_timestamps(stdout_payload)
 
     def test_mcp_help_exits_zero_without_importing_mcp_server(
         self,
@@ -489,3 +506,15 @@ class TestCliVerbs:
             cli_main(["mcp", "--help"])
         assert exc_info.value.code == 0
         assert "smartscript_depot.bridge.mcp_server" not in sys.modules
+
+    def test_version_flag_exits_zero_and_prints_version(
+        self,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        import smartscript_depot
+
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main(["--version"])
+        assert exc_info.value.code == 0
+        captured = capsys.readouterr()
+        assert captured.out.strip() == f"smartscript-depot {smartscript_depot.__version__}"

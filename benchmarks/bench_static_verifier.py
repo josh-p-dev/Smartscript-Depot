@@ -24,7 +24,7 @@ _SRC_DIR = _REPO_ROOT / "src"
 if _SRC_DIR.is_dir() and str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
-from smartscript_depot.verification import VerificationPolicy, verify_manifest_static  # noqa: E402
+from smartscript_depot.verification import VerificationPolicy, verify_manifest_static
 
 SCHEMA_VERSION = "ssdepot_static_verifier_bench.v1"
 TARGET_P95_MS = 2.0

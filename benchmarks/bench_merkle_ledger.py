@@ -25,11 +25,11 @@ _SRC_DIR = _REPO_ROOT / "src"
 if _SRC_DIR.is_dir() and str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
-from smartscript_depot.ledger.merkle import (  # noqa: E402
+from smartscript_depot.ledger.merkle import (
     ExecutionMerkleDAG,
     verify_inclusion_proof,
 )
-from smartscript_depot.ledger.store import MerkleLedgerStore  # noqa: E402
+from smartscript_depot.ledger.store import MerkleLedgerStore
 
 SCHEMA_VERSION = "ssdepot_merkle_ledger_bench.v1"
 MEMO_TARGET_US = 100.0

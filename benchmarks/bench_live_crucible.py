@@ -30,10 +30,10 @@ _SRC_DIR = _REPO_ROOT / "src"
 if _SRC_DIR.is_dir() and str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
-from smartscript_depot.constitution.kernel import check_airlock  # noqa: E402
-from smartscript_depot.context.knowledge_graph import VaultKnowledgeGraph  # noqa: E402
-from smartscript_depot.context.wikilink_engine import AutoWikilinkEngine  # noqa: E402
-from smartscript_depot.frontier.live_crucible import (  # noqa: E402
+from smartscript_depot.constitution.kernel import check_airlock
+from smartscript_depot.context.knowledge_graph import VaultKnowledgeGraph
+from smartscript_depot.context.wikilink_engine import AutoWikilinkEngine
+from smartscript_depot.frontier.live_crucible import (
     LiveCrucibleRunner,
     sanitize_crucible_value,
 )

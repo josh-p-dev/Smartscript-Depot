@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "smartscript-depot"
-version = "0.3.0"
+version = "0.3.1"
 description = "Composable 3-gear SmartScript runtime, nested DAG composer, and agentic engine"
 license = {text = "LicenseRef-MITNC-1.0"}
 requires-python = ">=3.11"
@@ -25,6 +25,7 @@ smartscript_depot = ["packs/**/*.json"]
 [tool.ruff]
 line-length = 120
 target-version = "py311"
+extend-exclude = [".codex"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
