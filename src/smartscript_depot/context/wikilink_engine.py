@@ -30,12 +30,12 @@ if TYPE_CHECKING:
 
 __all__ = [
     "SCHEMA_VERSION",
-    "WikilinkProposal",
-    "WikilinkDiffPreview",
+    "AutoWikilinkEngine",
     "RollbackEntry",
     "WikilinkApplyReceiptV1",
+    "WikilinkDiffPreview",
+    "WikilinkProposal",
     "find_protected_spans",
-    "AutoWikilinkEngine",
 ]
 
 SCHEMA_VERSION = "wikilink_apply_receipt.v1"
@@ -368,9 +368,7 @@ def _overlaps_any(
     idx = bisect.bisect_right(span_starts, start)
     if idx > 0 and spans[idx - 1][1] > start:
         return True
-    if idx < len(spans) and spans[idx][0] < end:
-        return True
-    return False
+    return idx < len(spans) and spans[idx][0] < end
 
 
 class AutoWikilinkEngine:

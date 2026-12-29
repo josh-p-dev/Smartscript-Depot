@@ -1088,7 +1088,7 @@ class VaultKnowledgeGraph:
                 try:
                     raw_s1 = s1_salience_fn(query, node, self._raw_bodies.get(nid, ""))
                     s1_val = _extract_s1_score(raw_s1)
-                except Exception:
+                except Exception:  # noqa: BLE001
                     s1_val = None
 
             if s1_val is not None:
