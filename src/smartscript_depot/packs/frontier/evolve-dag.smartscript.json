@@ -1,0 +1,175 @@
+{
+  "schema_version": "smartscript.v2.1",
+  "id": "frontier/evolve-dag",
+  "uri": "depot://frontier/evolve-dag",
+  "name": "Evolutionary DAG Compiler & Bandit Router",
+  "version": "1.0.0",
+  "description": "MAP-Elites evolutionary DAG compiler paired with a contextual bandit router (LinUCB / Thompson Sampling) producing tamper-evident EvolutionReceiptV1 receipts.",
+  "expr": {
+    "op": "pipe",
+    "steps": [
+      {
+        "op": "fence",
+        "variant": "airlock",
+        "label": "evolution_input"
+      },
+      {
+        "op": "invoke",
+        "kind": "local",
+        "target": "map_elites_evolve",
+        "effect_row": "read_only"
+      },
+      {
+        "op": "judge",
+        "wire_type": "score",
+        "prompt": "pareto_safety_gate",
+        "schema": "evolution_gate"
+      },
+      {
+        "op": "invoke",
+        "kind": "local",
+        "target": "bandit_route",
+        "effect_row": "read_only"
+      },
+      {
+        "op": "store",
+        "store_op": "receipt",
+        "key": "evolution_receipt"
+      }
+    ]
+  },
+  "effect_row": [
+    "read_only",
+    "map_elites_evolution",
+    "contextual_bandit_route",
+    "receipt_digest"
+  ],
+  "io_schema": {
+    "input": {
+      "type": "object",
+      "required": [
+        "seed_genomes"
+      ],
+      "properties": {
+        "seed_genomes": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          },
+          "description": "Initial DAG genomes to seed the MAP-Elites archive."
+        },
+        "generations": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 20
+        },
+        "offspring_per_gen": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 4
+        },
+        "seed": {
+          "type": "integer",
+          "default": 42
+        },
+        "bandit_policy": {
+          "type": "string",
+          "enum": [
+            "linucb",
+            "thompson"
+          ],
+          "default": "linucb"
+        },
+        "context_features": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "description": "Optional context vector for post-evolution bandit routing."
+        }
+      }
+    },
+    "output": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "seed",
+        "generations",
+        "population_evaluated",
+        "archive_size",
+        "archive_coverage",
+        "qd_score",
+        "rejected_invariants",
+        "pareto_frontier",
+        "best_genome_id",
+        "bandit_summary",
+        "generation_history",
+        "sha256_digest"
+      ],
+      "properties": {
+        "schema_version": {
+          "type": "string",
+          "const": "evolution_receipt.v1"
+        },
+        "seed": {
+          "type": "integer"
+        },
+        "generations": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "population_evaluated": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "archive_size": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "archive_coverage": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "qd_score": {
+          "type": "number"
+        },
+        "rejected_invariants": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pareto_frontier": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "best_genome_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bandit_summary": {
+          "type": "object"
+        },
+        "generation_history": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "sha256_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    }
+  },
+  "maturity_meta": {
+    "tier": "frontier",
+    "stability": "experimental",
+    "determinism": "receipt_sha256"
+  },
+  "fallback_ref": "depot://bases/3gear-core"
+}
