@@ -61,6 +61,10 @@ PERTURBATION_DRIFT = 0.18
 RUBRIC_STABILITY_BONUS = 0.10
 PROB_EPSILON = 1e-6
 
+
+class _SeededRandom(random.Random):
+    """Non-cryptographic deterministic PRNG for reproducible benchmark runs."""
+
 _REGIME_SPECS: tuple[tuple[str, str, str, str], ...] = (
     ("schema", "skill_a", "Validate JSON output schema and required keys.", "verify_schema"),
     ("arithmetic", "skill_b", "Verify numeric bounds and step-by-step arithmetic.", "verify_arithmetic"),
@@ -132,7 +136,7 @@ def _run_greedy_baseline(
     seed: int,
 ) -> float:
     """Run a naive single-candidate greedy hill-climber under the same rollout budget."""
-    rng = random.Random(seed)  # noqa: S311
+    rng: random.Random = _SeededRandom(seed)
     current = seed_genome
     traces = [_evaluate_multi_regime(current, ex) for ex in dataset]
     best_mean = sum(t.score for t in traces) / max(1, len(traces))

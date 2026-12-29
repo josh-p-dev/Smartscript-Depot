@@ -1,4 +1,3 @@
-# ruff: noqa: S101
 """Behavioral & statistical proof suite for smartscript_depot.prompt_compiler (GEPA v0.3.0+)."""
 
 from __future__ import annotations
@@ -273,8 +272,8 @@ def test_seeded_sampling_proportional_and_lineage_dag_and_validation() -> None:
     pool.add(child, {"i1": 0.2, "i2": 0.2, "i3": 0.2, "i4": 0.2})
 
     # Deterministic seeded sampling & proportional to dominance frequency (3 vs 1)
-    rng_a = random.Random(123)  # noqa: S311
-    rng_b = random.Random(123)  # noqa: S311
+    rng_a = random.Random(123)
+    rng_b = random.Random(123)
     seq_a = [pool.sample_parent(rng_a, include_multi_objective=False).candidate_id for _ in range(SAMPLE_TRIALS)]
     seq_b = [pool.sample_parent(rng_b, include_multi_objective=False).candidate_id for _ in range(SAMPLE_TRIALS)]
     assert seq_a == seq_b
@@ -282,7 +281,7 @@ def test_seeded_sampling_proportional_and_lineage_dag_and_validation() -> None:
     light_count = seq_a.count("light")
     assert heavy_count > light_count * MIN_PROPORTIONAL_RATIO
 
-    pair = pool.sample_crossover_pair(random.Random(99))  # noqa: S311
+    pair = pool.sample_crossover_pair(random.Random(99))
     assert pair is not None
     assert pair[0].candidate_id != pair[1].candidate_id
 

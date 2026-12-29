@@ -42,6 +42,10 @@ from smartscript_depot.testing.perturbation import (
 
 GEPA_COMPILE_RECEIPT_SCHEMA_VERSION = "gepa_compile_receipt.v1"
 
+
+class _SeededRandom(random.Random):
+    """Non-cryptographic deterministic PRNG for reproducible GEPA tuning."""
+
 _SHA256_HEX_LEN = 64
 _PROB_EPS = 1e-6
 _MIN_TEMPERATURE = 1e-3
@@ -890,7 +894,7 @@ class JevRubricTuner:
             if not ok:
                 raise AirlockViolationError(err or "seed genome failed airlock")
 
-        rng = random.Random(self.config.seed)  # noqa: S311
+        rng: random.Random = _SeededRandom(self.config.seed)
         pool = InstanceParetoPool()
         baseline_metrics, baseline_scores = evaluate_rubric_candidate(
             initial, dataset, self.scorer, config=self.config

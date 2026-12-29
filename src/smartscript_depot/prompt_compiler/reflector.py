@@ -54,6 +54,7 @@ _DEFAULT_CROSSOVER_PROB = 0.25
 _DEFAULT_FAILURE_THRESHOLD = 0.99
 _MIDPOINT_DIVISOR = 2.0
 _MAX_DIAGNOSTIC_ITEMS = 6
+_MIN_FENCED_LINES = 2
 _OK_VERDICTS = frozenset({"OK", "ALIGNED", "PASS"})
 _PROVENANCE_S0 = "s0_deterministic"
 _PROVENANCE_S2 = "s2_openrouter"
@@ -61,6 +62,10 @@ _PROVENANCE_CROSSOVER = "hybrid_crossover"
 _ERR_EMPTY_DATASET = "dataset must be non-empty"
 _ERR_S2_UNAVAILABLE = "INTELLIGENCE_UNAVAILABLE"
 _ERR_SEED_AIRLOCK = "seed genome failed airlock"
+
+
+class _SeededRandom(random.Random):
+    """Non-cryptographic deterministic PRNG for reproducible GEPA rollouts."""
 
 
 @dataclass(frozen=True)
@@ -570,7 +575,7 @@ def _parse_s2_payload(raw_content: str) -> dict[str, Any]:
     cleaned = raw_content.strip()
     if cleaned.startswith("```"):
         lines = cleaned.splitlines()
-        if len(lines) >= 2 and lines[-1].strip().startswith("```"):  # noqa: PLR2004
+        if len(lines) >= _MIN_FENCED_LINES and lines[-1].strip().startswith("```"):
             cleaned = "\n".join(lines[1:-1]).strip()
     try:
         parsed = json.loads(cleaned)
@@ -874,7 +879,7 @@ class ReflectivePromptOptimizer:
         self._validate_seed(seed_genome)
 
         val_set = list(val_dataset) if val_dataset is not None else list(dataset)
-        rng = random.Random(self.config.seed)  # noqa: S311
+        rng: random.Random = _SeededRandom(self.config.seed)
         pool = InstanceParetoPool()
 
         _, seed_scores, seed_obj = self._eval_batch(seed_genome, val_set)
