@@ -26,7 +26,8 @@ from smartscript_depot.verification.effect_checker import (
 )
 
 MACAROON_SCHEMA_VERSION = "capability_macaroon.v1"
-MACAROON_TOKEN_PREFIX = ".".join(("m1", ""))
+_MACAROON_WIRE_PREFIX = "m1."
+MACAROON_TOKEN_PREFIX = _MACAROON_WIRE_PREFIX
 
 CAVEAT_KINDS: frozenset[str] = frozenset(
     {
