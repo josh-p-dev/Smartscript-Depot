@@ -1,0 +1,225 @@
+{
+  "schema_version": "smartscript.v2.1",
+  "id": "frontier/gepa-compile",
+  "uri": "depot://frontier/gepa-compile",
+  "name": "GEPA Reflective Prompt & JEV Rubric Compiler",
+  "version": "1.0.0",
+  "description": "Instance-level Pareto reflective prompt compiler and JEV rubric calibration tuner with airlock enforcement, perturbation resilience auditing, and signed GepaCompileReceiptV1 receipts.",
+  "expr": {
+    "op": "pipe",
+    "steps": [
+      {
+        "op": "fence",
+        "variant": "airlock",
+        "label": "gepa_input"
+      },
+      {
+        "op": "invoke",
+        "kind": "local",
+        "target": "gepa_compile",
+        "effect_row": "read_only"
+      },
+      {
+        "op": "judge",
+        "wire_type": "score",
+        "prompt": "gepa_calibration_gate",
+        "schema": "gepa_calibration_gate"
+      },
+      {
+        "op": "store",
+        "store_op": "receipt",
+        "key": "gepa_compile_receipt.v1"
+      }
+    ]
+  },
+  "effect_row": [
+    "read_only",
+    "gepa_prompt_compile",
+    "receipt_digest"
+  ],
+  "io_schema": {
+    "input": {
+      "type": "object",
+      "properties": {
+        "initial_rubric": {
+          "type": "object",
+          "description": "Optional initial JevRubricCandidate payload to tune."
+        },
+        "dataset": {
+          "type": "array",
+          "description": "Optional list of JevLabeledExample dicts for calibration tuning.",
+          "items": {
+            "type": "object",
+            "required": [
+              "input_text",
+              "y_true"
+            ],
+            "properties": {
+              "example_id": {
+                "type": "string"
+              },
+              "input_text": {
+                "type": "string"
+              },
+              "y_true": {
+                "type": "integer",
+                "enum": [
+                  0,
+                  1
+                ]
+              },
+              "perturbations": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "metadata": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "examples": {
+          "type": "array",
+          "description": "Alias for dataset."
+        },
+        "generations": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 8
+        },
+        "seed": {
+          "type": "integer",
+          "default": 42
+        },
+        "compile_id": {
+          "type": "string",
+          "default": "gepa-compile"
+        }
+      }
+    },
+    "output": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "compile_id",
+        "primitive",
+        "provenance",
+        "seed",
+        "generations",
+        "total_rollouts",
+        "pool_size",
+        "pareto_frontier_ids",
+        "best_candidate_id",
+        "initial_rubric",
+        "compiled_rubric",
+        "baseline_metrics",
+        "compiled_metrics",
+        "brier_delta",
+        "ece_delta",
+        "perturbation_invariance_delta",
+        "airlock_verified",
+        "airlock_rejections",
+        "monotone_loss_trace",
+        "lineage",
+        "metadata",
+        "sha256_digest"
+      ],
+      "properties": {
+        "schema_version": {
+          "type": "string",
+          "const": "gepa_compile_receipt.v1"
+        },
+        "compile_id": {
+          "type": "string"
+        },
+        "primitive": {
+          "type": "string",
+          "enum": [
+            "noul",
+            "choice",
+            "score"
+          ]
+        },
+        "provenance": {
+          "type": "string"
+        },
+        "seed": {
+          "type": "integer"
+        },
+        "generations": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "total_rollouts": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pool_size": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pareto_frontier_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "best_candidate_id": {
+          "type": "string"
+        },
+        "initial_rubric": {
+          "type": "object"
+        },
+        "compiled_rubric": {
+          "type": "object"
+        },
+        "baseline_metrics": {
+          "type": "object"
+        },
+        "compiled_metrics": {
+          "type": "object"
+        },
+        "brier_delta": {
+          "type": "number"
+        },
+        "ece_delta": {
+          "type": "number"
+        },
+        "perturbation_invariance_delta": {
+          "type": "number"
+        },
+        "airlock_verified": {
+          "type": "boolean"
+        },
+        "airlock_rejections": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "monotone_loss_trace": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        },
+        "lineage": {
+          "type": "object"
+        },
+        "metadata": {
+          "type": "object"
+        },
+        "sha256_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    }
+  },
+  "maturity_meta": {
+    "tier": "frontier",
+    "stability": "experimental",
+    "determinism": "receipt_sha256"
+  },
+  "fallback_ref": "depot://bases/3gear-core"
+}
