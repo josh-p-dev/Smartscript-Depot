@@ -606,7 +606,7 @@ class TestPersistentNdjsonWorkerAndPool:
 
     def test_security_validation_rejects_bare_string_command(self) -> None:
         pw = _import_persistent_worker()
-        with pytest.raises(ValueError):
+        with pytest.raises(TypeError):
             pw.PersistentS0Worker(command="echo hi")
 
 

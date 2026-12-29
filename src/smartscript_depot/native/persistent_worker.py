@@ -18,7 +18,8 @@ import time
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from types import TracebackType
+from typing import Any, Self
 
 from smartscript_depot.native.capability import (
     NativeCapabilityReportV1,
@@ -28,10 +29,10 @@ from smartscript_depot.native.compiler import eval_s0_python
 
 __all__ = [
     "WORKER_PROTOCOL_VERSION",
-    "WorkerCallReceiptV1",
-    "WorkerHealthV1",
     "PersistentS0Worker",
     "PersistentS0WorkerPool",
+    "WorkerCallReceiptV1",
+    "WorkerHealthV1",
 ]
 
 WORKER_PROTOCOL_VERSION = "ndjson-rpc.v1"
@@ -103,9 +104,9 @@ def _validate_timeout(value: float, *, name: str = "timeout_seconds") -> float:
 
 def _validate_command(command: Sequence[str]) -> tuple[str, ...]:
     if isinstance(command, (str, bytes)):
-        raise ValueError("command must be a sequence of argv strings, not str or bytes")
+        raise TypeError("command must be a sequence of argv strings, not str or bytes")
     if not isinstance(command, Sequence):
-        raise ValueError("command must be a non-empty sequence of non-empty strings")
+        raise TypeError("command must be a non-empty sequence of non-empty strings")
     items = tuple(command)
     if not items:
         raise ValueError("command must not be empty")
@@ -449,7 +450,7 @@ class PersistentS0Worker:
         if not isinstance(op, str) or not op.strip():
             raise ValueError("op must be a non-empty string")
         if not isinstance(payload, Mapping):
-            raise ValueError("payload must be a Mapping")
+            raise TypeError("payload must be a Mapping")
         effective_timeout = (
             _validate_timeout(timeout_seconds) if timeout_seconds is not None else self._timeout_seconds
         )
@@ -566,10 +567,15 @@ class PersistentS0Worker:
         with self._lock:
             self._terminate_process_locked()
 
-    def __enter__(self) -> PersistentS0Worker:
+    def __enter__(self) -> Self:
         return self
 
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         self.close()
 
 
@@ -648,8 +654,13 @@ class PersistentS0WorkerPool:
         for worker in self._workers:
             worker.close()
 
-    def __enter__(self) -> PersistentS0WorkerPool:
+    def __enter__(self) -> Self:
         return self
 
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         self.close()

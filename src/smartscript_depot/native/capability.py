@@ -25,8 +25,8 @@ from typing import Any, Literal
 from smartscript_depot.constitution.kernel import (
     canonical_json_bytes,
     sign_receipt,
-    verify_receipt as verify_hmac_receipt,
 )
+from smartscript_depot.constitution.kernel import verify_receipt as verify_hmac_receipt
 
 __all__ = [
     "CAPABILITY_SCHEMA_VERSION",

@@ -287,7 +287,7 @@ def _normalize_node_spec(node_spec: Mapping[str, Any] | DagNode) -> tuple[str, s
     elif isinstance(node_spec, Mapping):
         raw = dict(node_spec)
     else:
-        raise ValueError("node_spec must be a Mapping or DagNode")
+        raise TypeError("node_spec must be a Mapping or DagNode")
 
     op = _resolve_op(raw)
     if op not in PURE_S0_OPS:
@@ -411,7 +411,11 @@ def _emit_blood_source(op: str, fn_name: str, spec_sha256: str, params: Mapping[
         if mode not in _VALID_REGEX_MODES:
             mode = "deny"
         raw_patterns = params.get("patterns")
-        patterns = sorted(str(p) for p in raw_patterns) if isinstance(raw_patterns, Sequence) and not isinstance(raw_patterns, (str, bytes)) else []
+        patterns = (
+            sorted(str(p) for p in raw_patterns)
+            if isinstance(raw_patterns, Sequence) and not isinstance(raw_patterns, (str, bytes))
+            else []
+        )
         esc_mode = _escape_blood_str(mode)
         lines = [
             f"pub fn {fn_name}(text: str) -> bool {{",
@@ -553,13 +557,17 @@ def compile_manifest_s0_leaves(
     elif isinstance(manifest, Mapping):
         manifest_dict = dict(manifest)
     else:
-        raise ValueError("manifest must be a Mapping or DagManifest")
+        raise TypeError("manifest must be a Mapping or DagManifest")
 
     artifacts: list[CompiledS0ArtifactV1] = []
     raw_steps = manifest_dict.get("steps") or []
     if isinstance(raw_steps, Sequence) and not isinstance(raw_steps, (str, bytes)):
         for step in raw_steps:
-            step_dict = step.to_dict() if isinstance(step, DagNode) else (dict(step) if isinstance(step, Mapping) else None)
+            step_dict = (
+                step.to_dict()
+                if isinstance(step, DagNode)
+                else (dict(step) if isinstance(step, Mapping) else None)
+            )
             if step_dict is None:
                 continue
             kind = str(step_dict.get("kind", "det")).strip().lower()
@@ -603,7 +611,7 @@ def eval_s0_python(op: str, payload: Mapping[str, Any]) -> dict[str, Any]:
     if op not in PURE_S0_OPS:
         raise ValueError(f"Unknown S0 op {op!r}; expected one of {PURE_S0_OPS}")
     if not isinstance(payload, Mapping):
-        raise ValueError("payload must be a Mapping")
+        raise TypeError("payload must be a Mapping")
 
     if op == "airlock":
         has_text = "text" in payload and payload["text"] is not None
@@ -722,7 +730,11 @@ def eval_s0_python(op: str, payload: Mapping[str, Any]) -> dict[str, Any]:
         text = str(payload.get("text", ""))
         mode = str(payload.get("mode", "deny")).strip().lower()
         raw_patterns = payload.get("patterns", [])
-        patterns = list(raw_patterns) if isinstance(raw_patterns, Sequence) and not isinstance(raw_patterns, (str, bytes)) else []
+        patterns = (
+            list(raw_patterns)
+            if isinstance(raw_patterns, Sequence) and not isinstance(raw_patterns, (str, bytes))
+            else []
+        )
         matched: list[str] = []
         for pat in patterns:
             pat_str = str(pat)
@@ -758,9 +770,8 @@ def eval_s0_python(op: str, payload: Mapping[str, Any]) -> dict[str, Any]:
         if eff not in VALID_EFFECT_ROWS:
             if eff not in unknown_effects:
                 unknown_effects.append(eff)
-        elif eff not in allowed_set:
-            if eff not in denied_effects:
-                denied_effects.append(eff)
+        elif eff not in allowed_set and eff not in denied_effects:
+            denied_effects.append(eff)
 
     return {
         "ok": True,
@@ -776,7 +787,7 @@ def eval_compiled_ir(artifact: CompiledS0ArtifactV1, payload: Mapping[str, Any])
     if artifact.op not in PURE_S0_OPS:
         raise ValueError(f"Unsupported artifact op {artifact.op!r}; expected one of {PURE_S0_OPS}")
     if not isinstance(payload, Mapping):
-        raise ValueError("payload must be a Mapping")
+        raise TypeError("payload must be a Mapping")
 
     baked_params = artifact.ir_dict.get("params")
     merged: dict[str, Any] = copy.deepcopy(dict(baked_params)) if isinstance(baked_params, Mapping) else {}
