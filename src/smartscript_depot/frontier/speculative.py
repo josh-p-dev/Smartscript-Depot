@@ -29,6 +29,11 @@ except ImportError:
     _core_algebra = None  # type: ignore[assignment]
     HAS_CORE_ALGEBRA = False
 
+try:
+    from smartscript_depot.core.canonical import sha256_canonical as _sha256_canonical
+except ImportError:
+    _sha256_canonical = None  # type: ignore[assignment]
+
 VERDICT_RANK: dict[str, int] = {
     "VERIFIED": 90,
     "PASS": 80,
@@ -63,7 +68,16 @@ def _canonical_json(value: Any) -> str:
 def compute_receipt_digest(data: dict[str, Any]) -> str:
     """Compute a canonical SHA-256 hex digest over ``data``, excluding ``sha256_digest``."""
     filtered = {k: v for k, v in data.items() if k != "sha256_digest"}
-    canonical = _canonical_json(filtered)
+    if _sha256_canonical is not None:
+        return _sha256_canonical(filtered)
+    canonical = json.dumps(
+        filtered,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+        default=str,
+    )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -165,6 +179,8 @@ def _invoke_arm(
     cancel_event: threading.Event,
 ) -> Any:
     """Invoke ``arm`` using signature inspection for payload, ctx, and cancel_event."""
+    if HAS_CORE_ALGEBRA and isinstance(arm, _core_algebra.Comb):
+        return arm(payload, ctx)
     try:
         sig = inspect.signature(arm)
     except (ValueError, TypeError):
@@ -209,6 +225,18 @@ def _invoke_arm(
 
 
 def _normalize_outcome(arm_id: str, raw: Any, elapsed_ms: float) -> ArmOutcome:
+    if HAS_CORE_ALGEBRA and isinstance(raw, _core_algebra.AlgebraicResult):
+        return ArmOutcome(
+            arm_id=arm_id,
+            ok=bool(raw.ok),
+            value=raw.value,
+            verdict=str(raw.verdict).upper(),
+            confidence=1.0 if raw.ok else 0.0,
+            latency_ms=float(raw.latency_ms) if raw.latency_ms > 0.0 else elapsed_ms,
+            cost_usd=float(raw.cost_usd),
+            error=raw.error,
+        )
+
     if isinstance(raw, ArmOutcome):
         return ArmOutcome(
             arm_id=raw.arm_id or arm_id,
@@ -343,6 +371,9 @@ class _CombinatorMixin:
 
     def __or__(self, other: Callable[..., Any]) -> _FallbackCombinator:
         return _FallbackCombinator(self, other)
+
+    def or_else(self, fallback: Callable[..., Any]) -> _FallbackCombinator:
+        return _FallbackCombinator(self, fallback)
 
 
 class _PipedCombinator(_CombinatorMixin):
@@ -598,6 +629,38 @@ class Race(_CombinatorMixin):
             disagreement_details=disagreement_details,
             arms=[o.to_dict() for o in final_outcomes],
         )
+
+    def to_comb(self, *, meta: Any = None) -> Any:
+        """Lift this ``Race`` into a ``smartscript_depot.core.algebra.Comb``."""
+        if not HAS_CORE_ALGEBRA:
+            msg = "smartscript_depot.core.algebra is required for Race.to_comb()"
+            raise ImportError(msg)
+
+        race_self = self
+
+        def _fn(inp: Any, ctx: Any) -> Any:
+            receipt = race_self.run(inp, ctx)
+            return _core_algebra.AlgebraicResult(
+                value=receipt.winner_value,
+                ok=receipt.ok,
+                verdict="ALIGNED" if receipt.ok else "VIOLATION",
+                cost_usd=receipt.cost_usd,
+                latency_ms=receipt.latency_ms,
+                evidence_refs=(
+                    f"{receipt.combinator.lower()}:{receipt.winner_id or 'none'}:{receipt.sha256_digest[:12]}",
+                ),
+                error=None if receipt.ok else f"{receipt.combinator} failed: {receipt.verdict}",
+            )
+
+        comb = _core_algebra.Comb(_fn, meta=meta)
+        comb._expr_dict = {
+            "op": "race",
+            "quorum": self.quorum,
+            "timeout_s": self.timeout_s,
+            "cancel_losers": self.cancel_losers,
+            "arms": [arm_id for arm_id, _ in self._arms],
+        }
+        return comb
 
 
 class Speculate(_CombinatorMixin):
@@ -872,13 +935,99 @@ class Speculate(_CombinatorMixin):
             arms=[o.to_dict() for o in final_outcomes],
         )
 
+    def to_comb(self, *, meta: Any = None) -> Any:
+        """Lift this ``Speculate`` into a ``smartscript_depot.core.algebra.Comb``."""
+        if not HAS_CORE_ALGEBRA:
+            msg = "smartscript_depot.core.algebra is required for Speculate.to_comb()"
+            raise ImportError(msg)
+
+        spec_self = self
+
+        def _fn(inp: Any, ctx: Any) -> Any:
+            receipt = spec_self.run(inp, ctx)
+            return _core_algebra.AlgebraicResult(
+                value=receipt.winner_value,
+                ok=receipt.ok,
+                verdict="ALIGNED" if receipt.ok else "VIOLATION",
+                cost_usd=receipt.cost_usd,
+                latency_ms=receipt.latency_ms,
+                evidence_refs=(
+                    f"{receipt.combinator.lower()}:{receipt.winner_id or 'none'}:{receipt.sha256_digest[:12]}",
+                ),
+                error=None if receipt.ok else f"{receipt.combinator} failed: {receipt.verdict}",
+            )
+
+        comb = _core_algebra.Comb(_fn, meta=meta)
+        comb._expr_dict = {
+            "op": "speculate",
+            "confidence_threshold": self.confidence_threshold,
+            "timeout_s": self.timeout_s,
+            "parallel_launch": self.parallel_launch,
+        }
+        return comb
+
+
+def RaceComb(
+    arms: Mapping[str, ArmFn] | Sequence[ArmFn],
+    *,
+    judge: JudgeFn | None = None,
+    quorum: int = 1,
+    timeout_s: float | None = None,
+    cancel_losers: bool = True,
+    meta: Any = None,
+) -> Any:
+    """Construct a ``Race`` and lift it into a ``Comb``."""
+    return Race(
+        arms,
+        judge=judge,
+        quorum=quorum,
+        timeout_s=timeout_s,
+        cancel_losers=cancel_losers,
+    ).to_comb(meta=meta)
+
+
+def SpeculateComb(
+    fast_arm: ArmFn,
+    deep_arm: ArmFn,
+    *,
+    confidence_threshold: float = 0.85,
+    judge: JudgeFn | None = None,
+    timeout_s: float | None = None,
+    parallel_launch: bool = True,
+    meta: Any = None,
+) -> Any:
+    """Construct a ``Speculate`` and lift it into a ``Comb``."""
+    return Speculate(
+        fast_arm,
+        deep_arm,
+        confidence_threshold=confidence_threshold,
+        judge=judge,
+        timeout_s=timeout_s,
+        parallel_launch=parallel_launch,
+    ).to_comb(meta=meta)
+
+
+def Fallback(primary: Callable[..., Any], fallback: Callable[..., Any]) -> Any:
+    """Return a fallback combinator, delegating to ``core.algebra.Fallback`` for ``Comb`` operands."""
+    if (
+        HAS_CORE_ALGEBRA
+        and hasattr(_core_algebra, "Fallback")
+        and isinstance(primary, _core_algebra.Comb)
+        and isinstance(fallback, _core_algebra.Comb)
+    ):
+        return _core_algebra.Fallback(primary, fallback)
+    return _FallbackCombinator(primary, fallback)
+
 
 __all__ = [
     "HAS_CORE_ALGEBRA",
     "VERDICT_RANK",
     "ArmOutcome",
+    "Fallback",
     "Race",
+    "RaceComb",
     "Speculate",
+    "SpeculateComb",
     "TournamentReceiptV1",
     "compute_receipt_digest",
     "verdict_rank",

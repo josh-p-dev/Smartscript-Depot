@@ -46,7 +46,8 @@ class DagNode:
     def from_dict(cls, data: dict[str, Any]) -> DagNode:
         node_id = str(data.get("id", "")).strip()
         if not node_id:
-            raise DagValidationError("DAG step node is missing required non-empty 'id'")
+            msg = "DAG step node is missing required non-empty 'id'"
+            raise DagValidationError(msg)
         deps = data.get("depends_on") or []
         if isinstance(deps, str):
             deps = [deps]
@@ -78,6 +79,10 @@ class DagManifest:
     maturity: dict[str, Any] | None = None
     expr: dict[str, Any] | None = None
 
+    @property
+    def maturity_meta(self) -> dict[str, Any] | None:
+        return self.maturity
+
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
             "schema_version": self.schema_version,
@@ -101,7 +106,8 @@ class DagManifest:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> DagManifest:
         if not isinstance(data, dict):
-            raise DagValidationError("Manifest root must be a JSON object")
+            msg = "Manifest root must be a JSON object"
+            raise DagValidationError(msg)
         raw_extends = data.get("extends")
         if isinstance(raw_extends, list):
             extends: str | list[str] | None = [str(item) for item in raw_extends]
@@ -112,7 +118,8 @@ class DagManifest:
 
         raw_steps = data.get("steps") or []
         if not isinstance(raw_steps, list):
-            raise DagValidationError("Manifest 'steps' must be a list")
+            msg = "Manifest 'steps' must be a list"
+            raise DagValidationError(msg)
         steps = [
             step if isinstance(step, DagNode) else DagNode.from_dict(step)
             for step in raw_steps
@@ -125,7 +132,11 @@ class DagManifest:
         if isinstance(raw_mixins, str):
             raw_mixins = [raw_mixins]
 
-        raw_maturity = data.get("maturity")
+        raw_maturity = (
+            data.get("maturity")
+            if "maturity" in data and data.get("maturity") is not None
+            else data.get("maturity_meta")
+        )
         if isinstance(raw_maturity, str):
             maturity: dict[str, Any] | None = (
                 {"stage": raw_maturity.strip()} if raw_maturity.strip() else None
@@ -135,10 +146,12 @@ class DagManifest:
         elif raw_maturity is None:
             maturity = None
         else:
-            raise DagValidationError("Manifest 'maturity' must be an object, string, or null")
+            msg = "Manifest 'maturity' must be an object, string, or null"
+            raise DagValidationError(msg)
         raw_expr = data.get("expr")
         if raw_expr is not None and not isinstance(raw_expr, dict):
-            raise DagValidationError("Manifest 'expr' must be an object or null")
+            msg = "Manifest 'expr' must be an object or null"
+            raise DagValidationError(msg)
 
         manifest_id = str(data.get("id", ""))
         manifest_name = str(data.get("name", manifest_id))
@@ -233,7 +246,8 @@ def resolve_manifest_inheritance(
     current_id = manifest.id or manifest.name
     if current_id and current_id in stack:
         cycle = " -> ".join((*stack, current_id))
-        raise InheritanceCycleError(f"Inheritance cycle detected: {cycle}")
+        msg = f"Inheritance cycle detected: {cycle}"
+        raise InheritanceCycleError(msg)
 
     if not manifest.extends:
         return DagManifest.from_dict(manifest.to_dict())
@@ -245,7 +259,8 @@ def resolve_manifest_inheritance(
     for parent_ref in parents:
         if parent_ref in next_stack:
             cycle = " -> ".join((*next_stack, parent_ref))
-            raise InheritanceCycleError(f"Inheritance cycle detected: {cycle}")
+            msg = f"Inheritance cycle detected: {cycle}"
+            raise InheritanceCycleError(msg)
         parent_manifest = loader(parent_ref)
         if not parent_manifest.id:
             parent_manifest.id = parent_ref
@@ -269,7 +284,8 @@ def resolve_nested_uses(
     current_id = manifest.id or manifest.name
     if current_id and current_id in stack:
         cycle = " -> ".join((*stack, current_id))
-        raise NestedUseCycleError(f"Nested use cycle detected: {cycle}")
+        msg = f"Nested use cycle detected: {cycle}"
+        raise NestedUseCycleError(msg)
 
     next_stack = (*stack, current_id) if current_id else stack
     refs: list[str] = list(manifest.uses)
@@ -281,7 +297,8 @@ def resolve_nested_uses(
     for ref in refs:
         if ref in next_stack:
             cycle = " -> ".join((*next_stack, ref))
-            raise NestedUseCycleError(f"Nested use cycle detected: {cycle}")
+            msg = f"Nested use cycle detected: {cycle}"
+            raise NestedUseCycleError(msg)
         child = loader(ref)
         if not child.id:
             child.id = ref
@@ -297,20 +314,23 @@ def topological_sort_steps(steps: list[DagNode]) -> list[DagNode]:
     by_id: dict[str, DagNode] = {}
     for step in steps:
         if step.id in by_id:
-            raise DagValidationError(f"Duplicate DAG step id: {step.id!r}")
+            msg = f"Duplicate DAG step id: {step.id!r}"
+            raise DagValidationError(msg)
         by_id[step.id] = step
 
     sorter: graphlib.TopologicalSorter[str] = graphlib.TopologicalSorter()
     for step in steps:
         for dep in step.depends_on:
             if dep not in by_id:
-                raise DagValidationError(f"Step {step.id!r} depends on unknown step {dep!r}")
+                msg = f"Step {step.id!r} depends on unknown step {dep!r}"
+                raise DagValidationError(msg)
         sorter.add(step.id, *step.depends_on)
 
     try:
         ordered_ids = list(sorter.static_order())
     except graphlib.CycleError as exc:
-        raise DagValidationError(f"Cycle detected in DAG steps: {exc}") from exc
+        msg = f"Cycle detected in DAG steps: {exc}"
+        raise DagValidationError(msg) from exc
 
     return [by_id[step_id] for step_id in ordered_ids]
 

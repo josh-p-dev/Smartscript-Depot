@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import dataclass, field
 from typing import Any
 
 from smartscript_depot.core.algebra import ExecContext, compile_expr
@@ -30,6 +31,61 @@ def _try_create_default_router() -> Any:
         return CapabilityRouter()
     except Exception:  # noqa: BLE001
         return None
+
+
+def _s1_unavailable(step_id: str, error: str) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "verdict": AlignmentVerdict.INTELLIGENCE_UNAVAILABLE.value,
+        "escalate": True,
+        "provenance": "intelligence_unavailable",
+        "error": error,
+        "step_id": step_id,
+    }
+
+
+def _s2_unavailable(step: DagNode, error: str) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "verdict": AlignmentVerdict.INTELLIGENCE_UNAVAILABLE.value,
+        "kind": step.kind,
+        "step_id": step.id,
+        "provenance": "intelligence_unavailable",
+        "error": error,
+    }
+
+
+def _step_receipt_status(result: dict[str, Any]) -> str:
+    if result.get("verdict") == AlignmentVerdict.INTELLIGENCE_UNAVAILABLE.value:
+        return "degraded"
+    if result.get("ok") is False:
+        return "error"
+    return "ok"
+
+
+def _g8_action_for_verdict(raw_verdict: str) -> str:
+    if raw_verdict == AlignmentVerdict.VIOLATION.value:
+        return "halt"
+    if raw_verdict == AlignmentVerdict.INTELLIGENCE_UNAVAILABLE.value or raw_verdict.startswith(
+        "ESCALATE"
+    ):
+        return "escalate"
+    return "proceed"
+
+
+@dataclass
+class _RunState:
+    script_id: str
+    run_id: str
+    ctx: dict[str, Any]
+    active_router: Any
+    explicit_router: Any
+    has_explicit_router: bool
+    next_seen: tuple[str, ...]
+    step_receipts: list[dict[str, Any]] = field(default_factory=list)
+    outputs: dict[str, Any] = field(default_factory=dict)
+    final_verdict: ConstitutionalVerdictV1 | None = None
+    last_provenance: str = "s0_deterministic"
 
 
 class DagExecutor:
@@ -76,18 +132,65 @@ class DagExecutor:
         context: dict[str, Any],
         step_outputs: dict[str, Any],
         active_router: Any,
+        *,
+        has_explicit_router: bool = True,
     ) -> dict[str, Any]:
-        if active_router is not None and hasattr(active_router, "gate_s1"):
-            out = active_router.gate_s1(step=step, context=context, step_outputs=step_outputs)
-            if isinstance(out, dict):
-                return out
-        return {
-            "ok": True,
-            "verdict": AlignmentVerdict.ALIGNED.value,
-            "escalate": False,
-            "provenance": "s1_deterministic_fallback",
-            "step_id": step.id,
-        }
+        require_intel = bool(step.params.get("require_intelligence", False))
+        if not (has_explicit_router or require_intel):
+            return {
+                "ok": True,
+                "verdict": AlignmentVerdict.ALIGNED.value,
+                "escalate": False,
+                "provenance": "s1_deterministic_fallback",
+                "step_id": step.id,
+            }
+        if active_router is None:
+            return _s1_unavailable(step.id, "No intelligence router attached")
+
+        out, used_invoke, err = self._call_s1_router(step, context, step_outputs, active_router)
+        if err is not None:
+            return _s1_unavailable(step.id, err)
+        if not isinstance(out, dict):
+            return _s1_unavailable(step.id, f"Invalid S1 response type: {type(out).__name__}")
+        if (
+            out.get("ok") is False
+            or str(out.get("status", "")).lower() == "intelligence_unavailable"
+            or str(out.get("verdict", "")).upper()
+            == AlignmentVerdict.INTELLIGENCE_UNAVAILABLE.value
+        ):
+            err_msg = str(out.get("error") or out.get("reason") or "S1 intelligence unavailable")
+            return _s1_unavailable(step.id, err_msg)
+
+        if used_invoke:
+            out = dict(out)
+            out.setdefault("ok", True)
+            out.setdefault("verdict", AlignmentVerdict.ALIGNED.value)
+            out.setdefault("escalate", False)
+            out.setdefault("provenance", "s1_invoke")
+            out.setdefault("step_id", step.id)
+        return out
+
+    def _call_s1_router(
+        self,
+        step: DagNode,
+        context: dict[str, Any],
+        step_outputs: dict[str, Any],
+        active_router: Any,
+    ) -> tuple[Any, bool, str | None]:
+        try:
+            if hasattr(active_router, "gate_s1"):
+                out = active_router.gate_s1(step=step, context=context, step_outputs=step_outputs)
+                return out, False, None
+            if hasattr(active_router, "invoke_s1"):
+                primitive = str(step.params.get("primitive") or step.params.get("action") or step.id)
+                prompt = str(step.params.get("prompt") or step.params.get("text") or "")
+                raw_options = step.params.get("options")
+                options = raw_options if isinstance(raw_options, dict) else None
+                out = active_router.invoke_s1(primitive, prompt, options=options)
+                return out, True, None
+        except Exception as err:  # noqa: BLE001
+            return None, False, str(err)
+        return None, False, "Router does not implement gate_s1 or invoke_s1"
 
     def _run_s2(
         self,
@@ -95,18 +198,235 @@ class DagExecutor:
         context: dict[str, Any],
         step_outputs: dict[str, Any],
         active_router: Any,
+        *,
+        has_explicit_router: bool = True,
     ) -> dict[str, Any]:
-        if active_router is not None and hasattr(active_router, "reason_s2"):
-            out = active_router.reason_s2(step=step, context=context, step_outputs=step_outputs)
-            if isinstance(out, dict):
-                return out
-        return {
-            "ok": True,
-            "kind": step.kind,
-            "step_id": step.id,
-            "summary": f"Completed {step.kind} step '{step.id}'",
-            "provenance": "s2_deterministic_fallback",
-        }
+        require_intel = bool(step.params.get("require_intelligence", False))
+        if not (has_explicit_router or require_intel):
+            return {
+                "ok": True,
+                "kind": step.kind,
+                "step_id": step.id,
+                "summary": f"Completed {step.kind} step '{step.id}'",
+                "provenance": "s2_deterministic_fallback",
+            }
+        if active_router is None:
+            return _s2_unavailable(step, "No intelligence router attached")
+
+        out, err = self._call_s2_router(step, context, step_outputs, active_router)
+        if err is not None:
+            return _s2_unavailable(step, err)
+        if not isinstance(out, dict):
+            return _s2_unavailable(step, f"Invalid S2 response type: {type(out).__name__}")
+        if (
+            out.get("ok") is False
+            or str(out.get("status", "")).lower() in ("intelligence_unavailable", "error")
+            or str(out.get("verdict", "")).upper()
+            == AlignmentVerdict.INTELLIGENCE_UNAVAILABLE.value
+        ):
+            err_msg = str(out.get("error") or out.get("reason") or "S2 intelligence unavailable")
+            return _s2_unavailable(step, err_msg)
+        return out
+
+    def _call_s2_router(
+        self,
+        step: DagNode,
+        context: dict[str, Any],
+        step_outputs: dict[str, Any],
+        active_router: Any,
+    ) -> tuple[Any, str | None]:
+        try:
+            if hasattr(active_router, "reason_s2"):
+                return active_router.reason_s2(
+                    step=step, context=context, step_outputs=step_outputs
+                ), None
+            if hasattr(active_router, "invoke_s2"):
+                raw_messages = step.params.get("messages")
+                if isinstance(raw_messages, list):
+                    messages = raw_messages
+                else:
+                    prompt = str(step.params.get("prompt") or step.params.get("task") or step.id)
+                    messages = [{"role": "user", "content": prompt}]
+                need = str(step.params.get("need") or "reasoning")
+                return active_router.invoke_s2(messages, need=need), None
+        except Exception as err:  # noqa: BLE001
+            return None, str(err)
+        return None, "Router does not implement reason_s2 or invoke_s2"
+
+    def _execute_expr(
+        self,
+        manifest: DagManifest,
+        state: _RunState,
+    ) -> SmartScriptRunReceipt:
+        assert manifest.expr is not None
+        comb = compile_expr(manifest.expr)
+        exec_ctx = ExecContext(
+            inputs=dict(state.ctx),
+            bindings=dict(manifest.params),
+            budget_remaining_usd=state.ctx.get("budget_remaining_usd"),
+            router=state.active_router,
+            registry=self.registry,
+        )
+        res = comb(state.ctx, exec_ctx)
+        raw_verdict = (
+            res.verdict if res.verdict in ALIGNMENT_VERDICTS else AlignmentVerdict.ALIGNED.value
+        )
+        if raw_verdict == AlignmentVerdict.VIOLATION.value:
+            status = "violation"
+            g8_action = "halt"
+        elif raw_verdict == AlignmentVerdict.INTELLIGENCE_UNAVAILABLE.value:
+            status = "degraded"
+            g8_action = "escalate"
+        elif raw_verdict.startswith("ESCALATE"):
+            status = "ok" if res.ok else "error"
+            g8_action = "escalate"
+        elif not res.ok:
+            status = "error"
+            g8_action = "proceed"
+        else:
+            status = "ok"
+            g8_action = "proceed"
+
+        final_verdict = ConstitutionalVerdictV1(
+            verdict=raw_verdict,
+            g8_action=g8_action,
+            provenance=res.provenance,
+            evidence_refs=list(res.evidence_refs),
+        )
+        state.step_receipts.append(
+            {
+                "step": "expr",
+                "kind": "expr",
+                "op": manifest.expr.get("op"),
+                "status": status,
+                "ok": res.ok,
+                "verdict": raw_verdict,
+                "provenance": res.provenance,
+                "cost_usd": res.cost_usd,
+                "latency_ms": res.latency_ms,
+                "evidence_refs": list(res.evidence_refs),
+                "error": res.error,
+                "trace": list(exec_ctx.trace),
+            }
+        )
+        state.outputs["value"] = res.value
+        state.outputs["error"] = res.error
+        receipt = SmartScriptRunReceipt(
+            script_id=state.script_id,
+            run_id=state.run_id,
+            status=status,
+            provenance=res.provenance,
+            verdict=final_verdict,
+            step_receipts=state.step_receipts,
+            outputs=state.outputs,
+        )
+        receipt.sign()
+        return receipt
+
+    def _execute_step(self, step: DagNode, state: _RunState) -> None:
+        kind = step.kind.lower()
+        if kind in {"det", "s0"}:
+            result = self._run_s0(step, state.ctx, state.outputs)
+            state.last_provenance = str(result.get("backend") or "s0_deterministic")
+            state.step_receipts.append(
+                {"step": step.id, "kind": step.kind, "status": "ok", "output": result}
+            )
+            state.outputs[step.id] = result
+            return
+        if kind in {"jev_s1", "s1"}:
+            result = self._run_s1(
+                step,
+                state.ctx,
+                state.outputs,
+                state.active_router,
+                has_explicit_router=state.has_explicit_router,
+            )
+            state.last_provenance = str(result.get("provenance") or "s1_gate")
+            raw_verdict = result.get("verdict")
+            if isinstance(raw_verdict, ConstitutionalVerdictV1):
+                state.final_verdict = raw_verdict
+            elif isinstance(raw_verdict, str) and raw_verdict in ALIGNMENT_VERDICTS:
+                state.final_verdict = ConstitutionalVerdictV1(
+                    verdict=raw_verdict,
+                    g8_action=_g8_action_for_verdict(raw_verdict),
+                    provenance=state.last_provenance,
+                )
+            state.step_receipts.append(
+                {
+                    "step": step.id,
+                    "kind": step.kind,
+                    "status": _step_receipt_status(result),
+                    "output": result,
+                }
+            )
+            state.outputs[step.id] = result
+            return
+        if kind in {"embedded_s2", "agentic_explore", "escalate_s2", "s2"}:
+            result = self._run_s2(
+                step,
+                state.ctx,
+                state.outputs,
+                state.active_router,
+                has_explicit_router=state.has_explicit_router,
+            )
+            state.last_provenance = str(result.get("provenance") or "s2_deterministic_fallback")
+            raw_verdict = result.get("verdict")
+            if raw_verdict == AlignmentVerdict.INTELLIGENCE_UNAVAILABLE.value:
+                state.final_verdict = ConstitutionalVerdictV1(
+                    verdict=AlignmentVerdict.INTELLIGENCE_UNAVAILABLE.value,
+                    g8_action="escalate",
+                    provenance=state.last_provenance,
+                )
+            elif raw_verdict == AlignmentVerdict.VIOLATION.value:
+                state.final_verdict = ConstitutionalVerdictV1(
+                    verdict=AlignmentVerdict.VIOLATION.value,
+                    g8_action="halt",
+                    provenance=state.last_provenance,
+                )
+            state.step_receipts.append(
+                {
+                    "step": step.id,
+                    "kind": step.kind,
+                    "status": _step_receipt_status(result),
+                    "output": result,
+                }
+            )
+            state.outputs[step.id] = result
+            return
+        if kind == "call":
+            if not step.ref:
+                msg = f"Step {step.id!r} with kind='call' requires 'ref'"
+                raise ValueError(msg)
+            if step.ref in state.next_seen:
+                cycle = " -> ".join((*state.next_seen, step.ref))
+                msg = f"Nested call cycle detected: {cycle}"
+                raise NestedUseCycleError(msg)
+            sub_ctx = dict(state.ctx)
+            sub_ctx.update(step.params)
+            sub_receipt = self.execute(
+                step.ref,
+                context=sub_ctx,
+                router=state.explicit_router,
+                _seen=state.next_seen,
+            )
+            state.last_provenance = sub_receipt.provenance
+            state.step_receipts.append(
+                {
+                    "step": step.id,
+                    "kind": step.kind,
+                    "ref": step.ref,
+                    "status": sub_receipt.status,
+                    "sub_receipt": sub_receipt.to_dict(),
+                }
+            )
+            state.outputs[step.id] = sub_receipt.outputs
+            return
+
+        result = self._run_s0(step, state.ctx, state.outputs)
+        state.step_receipts.append(
+            {"step": step.id, "kind": step.kind, "status": "ok", "output": result}
+        )
+        state.outputs[step.id] = result
 
     def execute(
         self,
@@ -121,27 +441,34 @@ class DagExecutor:
         seen = _seen if _seen is not None else ()
         if script_id in seen:
             cycle = " -> ".join((*seen, script_id))
-            raise NestedUseCycleError(f"Nested execution cycle detected: {cycle}")
-        next_seen = (*seen, script_id)
+            msg = f"Nested execution cycle detected: {cycle}"
+            raise NestedUseCycleError(msg)
 
-        active_router = router if router is not None else self.router
-        if active_router is None:
-            active_router = _try_create_default_router()
-
+        explicit_router = router if router is not None else self.router
+        active_router = (
+            explicit_router if explicit_router is not None else _try_create_default_router()
+        )
         ctx: dict[str, Any] = dict(context) if context is not None else {}
-        run_id = str(ctx.get("run_id") or uuid.uuid4().hex)
-        step_receipts: list[dict[str, Any]] = []
-        outputs: dict[str, Any] = {}
-        final_verdict: ConstitutionalVerdictV1 | None = None
-        last_provenance = "s0_deterministic"
+        state = _RunState(
+            script_id=script_id,
+            run_id=str(ctx.get("run_id") or uuid.uuid4().hex),
+            ctx=ctx,
+            active_router=active_router,
+            explicit_router=explicit_router,
+            has_explicit_router=explicit_router is not None,
+            next_seen=(*seen, script_id),
+        )
 
         # Execute manifest-level nested `uses` first
         for use_ref in manifest.uses:
-            if use_ref in next_seen:
-                cycle = " -> ".join((*next_seen, use_ref))
-                raise NestedUseCycleError(f"Nested use cycle detected: {cycle}")
-            sub_receipt = self.execute(use_ref, context=ctx, router=active_router, _seen=next_seen)
-            step_receipts.append(
+            if use_ref in state.next_seen:
+                cycle = " -> ".join((*state.next_seen, use_ref))
+                msg = f"Nested use cycle detected: {cycle}"
+                raise NestedUseCycleError(msg)
+            sub_receipt = self.execute(
+                use_ref, context=state.ctx, router=state.explicit_router, _seen=state.next_seen
+            )
+            state.step_receipts.append(
                 {
                     "step": f"use:{use_ref}",
                     "kind": "use",
@@ -150,175 +477,50 @@ class DagExecutor:
                     "sub_receipt": sub_receipt.to_dict(),
                 }
             )
-            outputs[f"use:{use_ref}"] = sub_receipt.outputs
-            last_provenance = sub_receipt.provenance
+            state.outputs[f"use:{use_ref}"] = sub_receipt.outputs
+            state.last_provenance = sub_receipt.provenance
 
         # Execute v2.1 algebraic expression when present
         if manifest.expr is not None:
-            comb = compile_expr(manifest.expr)
-            exec_ctx = ExecContext(
-                inputs=dict(ctx),
-                bindings=dict(manifest.params),
-                budget_remaining_usd=ctx.get("budget_remaining_usd"),
-                router=active_router,
-                registry=self.registry,
-            )
-            res = comb(ctx, exec_ctx)
-            raw_verdict = (
-                res.verdict if res.verdict in ALIGNMENT_VERDICTS else AlignmentVerdict.ALIGNED.value
-            )
-            if raw_verdict == AlignmentVerdict.VIOLATION.value:
-                status = "violation"
-                g8_action = "halt"
-            elif raw_verdict == AlignmentVerdict.INTELLIGENCE_UNAVAILABLE.value:
-                status = "degraded"
-                g8_action = "escalate"
-            elif raw_verdict.startswith("ESCALATE"):
-                status = "ok" if res.ok else "error"
-                g8_action = "escalate"
-            elif not res.ok:
-                status = "error"
-                g8_action = "proceed"
-            else:
-                status = "ok"
-                g8_action = "proceed"
-
-            final_verdict = ConstitutionalVerdictV1(
-                verdict=raw_verdict,
-                g8_action=g8_action,
-                provenance=res.provenance,
-                evidence_refs=list(res.evidence_refs),
-            )
-            step_receipts.append(
-                {
-                    "step": "expr",
-                    "kind": "expr",
-                    "op": manifest.expr.get("op"),
-                    "status": status,
-                    "ok": res.ok,
-                    "verdict": raw_verdict,
-                    "provenance": res.provenance,
-                    "cost_usd": res.cost_usd,
-                    "latency_ms": res.latency_ms,
-                    "evidence_refs": list(res.evidence_refs),
-                    "error": res.error,
-                    "trace": list(exec_ctx.trace),
-                }
-            )
-            outputs["value"] = res.value
-            outputs["error"] = res.error
-            receipt = SmartScriptRunReceipt(
-                script_id=script_id,
-                run_id=run_id,
-                status=status,
-                provenance=res.provenance,
-                verdict=final_verdict,
-                step_receipts=step_receipts,
-                outputs=outputs,
-            )
-            receipt.sign()
-            return receipt
+            return self._execute_expr(manifest, state)
 
         # Execute DAG steps in topological order
-        ordered_steps = topological_sort_steps(manifest.steps)
-        for step in ordered_steps:
-            kind = step.kind.lower()
+        for step in topological_sort_steps(manifest.steps):
             try:
-                if kind in {"det", "s0"}:
-                    result = self._run_s0(step, ctx, outputs)
-                    last_provenance = str(result.get("backend") or "s0_deterministic")
-                    step_receipts.append(
-                        {"step": step.id, "kind": step.kind, "status": "ok", "output": result}
-                    )
-                elif kind in {"jev_s1", "s1"}:
-                    result = self._run_s1(step, ctx, outputs, active_router)
-                    last_provenance = str(result.get("provenance") or "s1_gate")
-                    raw_verdict = result.get("verdict")
-                    if isinstance(raw_verdict, ConstitutionalVerdictV1):
-                        final_verdict = raw_verdict
-                    elif isinstance(raw_verdict, str) and raw_verdict in ALIGNMENT_VERDICTS:
-                        final_verdict = ConstitutionalVerdictV1(
-                            verdict=raw_verdict,
-                            g8_action=(
-                                "halt"
-                                if raw_verdict == AlignmentVerdict.VIOLATION.value
-                                else ("escalate" if raw_verdict.startswith("ESCALATE") else "proceed")
-                            ),
-                            provenance=last_provenance,
-                        )
-                    step_receipts.append(
-                        {"step": step.id, "kind": step.kind, "status": "ok", "output": result}
-                    )
-                elif kind in {"embedded_s2", "agentic_explore", "escalate_s2", "s2"}:
-                    result = self._run_s2(step, ctx, outputs, active_router)
-                    last_provenance = str(result.get("provenance") or "s2_deterministic_fallback")
-                    step_receipts.append(
-                        {"step": step.id, "kind": step.kind, "status": "ok", "output": result}
-                    )
-                elif kind == "call":
-                    if not step.ref:
-                        raise ValueError(f"Step {step.id!r} with kind='call' requires 'ref'")
-                    if step.ref in next_seen:
-                        cycle = " -> ".join((*next_seen, step.ref))
-                        raise NestedUseCycleError(f"Nested call cycle detected: {cycle}")
-                    sub_ctx = dict(ctx)
-                    sub_ctx.update(step.params)
-                    sub_receipt = self.execute(
-                        step.ref,
-                        context=sub_ctx,
-                        router=active_router,
-                        _seen=next_seen,
-                    )
-                    result = sub_receipt.outputs
-                    last_provenance = sub_receipt.provenance
-                    step_receipts.append(
-                        {
-                            "step": step.id,
-                            "kind": step.kind,
-                            "ref": step.ref,
-                            "status": sub_receipt.status,
-                            "sub_receipt": sub_receipt.to_dict(),
-                        }
-                    )
-                else:
-                    result = self._run_s0(step, ctx, outputs)
-                    step_receipts.append(
-                        {"step": step.id, "kind": step.kind, "status": "ok", "output": result}
-                    )
-                outputs[step.id] = result
+                self._execute_step(step, state)
             except NestedUseCycleError:
                 raise
             except Exception as exc:
                 if step.on_error == "continue":
                     err_out = {"ok": False, "error": str(exc)}
-                    outputs[step.id] = err_out
-                    step_receipts.append(
+                    state.outputs[step.id] = err_out
+                    state.step_receipts.append(
                         {"step": step.id, "kind": step.kind, "status": "error", "error": str(exc)}
                     )
                 else:
                     raise
 
-        if final_verdict is None:
-            final_verdict = ConstitutionalVerdictV1(
+        if state.final_verdict is None:
+            state.final_verdict = ConstitutionalVerdictV1(
                 verdict=AlignmentVerdict.ALIGNED.value,
                 g8_action="proceed",
-                provenance=last_provenance,
+                provenance=state.last_provenance,
             )
 
         status = "ok"
-        if final_verdict.verdict == AlignmentVerdict.VIOLATION.value:
+        if state.final_verdict.verdict == AlignmentVerdict.VIOLATION.value:
             status = "violation"
-        elif final_verdict.verdict == AlignmentVerdict.INTELLIGENCE_UNAVAILABLE.value:
+        elif state.final_verdict.verdict == AlignmentVerdict.INTELLIGENCE_UNAVAILABLE.value:
             status = "degraded"
 
         receipt = SmartScriptRunReceipt(
-            script_id=script_id,
-            run_id=run_id,
+            script_id=state.script_id,
+            run_id=state.run_id,
             status=status,
-            provenance=last_provenance,
-            verdict=final_verdict,
-            step_receipts=step_receipts,
-            outputs=outputs,
+            provenance=state.last_provenance,
+            verdict=state.final_verdict,
+            step_receipts=state.step_receipts,
+            outputs=state.outputs,
         )
         receipt.sign()
         return receipt

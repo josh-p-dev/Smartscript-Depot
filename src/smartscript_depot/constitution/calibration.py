@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -84,6 +85,7 @@ class ConformalGate:
         min_samples: int = 10,
         widened_act_threshold: float = 0.95,
         widened_hold_threshold: float = 0.15,
+        min_label_coverage: float | None = None,
     ) -> None:
         self.ledger = ledger
         self.act_threshold = float(act_threshold)
@@ -93,6 +95,30 @@ class ConformalGate:
         self.min_samples = int(min_samples)
         self.widened_act_threshold = float(widened_act_threshold)
         self.widened_hold_threshold = float(widened_hold_threshold)
+        self.min_label_coverage = float(min_label_coverage) if min_label_coverage is not None else None
+        self.n_decisions: int = 0
+
+    def label_coverage_rate(self) -> float:
+        """Return ratio of recorded labels to routing decisions (1.0 before any decisions)."""
+        if self.n_decisions == 0:
+            return 1.0
+        if self.ledger is not None and self.n_decisions > 0:
+            return len(self.ledger) / self.n_decisions
+        return 0.0
+
+    def to_drift_summary(self) -> dict[str, Any]:
+        """Return a JSON-serializable summary of current calibration and coverage drift."""
+        effective = self.effective_thresholds()
+        return {
+            "n_samples": len(self.ledger) if self.ledger is not None else 0,
+            "n_decisions": self.n_decisions,
+            "label_coverage_rate": self.label_coverage_rate(),
+            "ece": self.ledger.ece() if self.ledger is not None else 0.0,
+            "brier_score": self.ledger.brier_score() if self.ledger is not None else 0.0,
+            "effective_thresholds": list(effective),
+            "widened": effective != (self.act_threshold, self.hold_threshold),
+            "min_label_coverage": self.min_label_coverage,
+        }
 
     def effective_thresholds(self) -> tuple[float, float]:
         """Return (act_threshold, hold_threshold), widened if calibration exceeds limits."""
@@ -109,6 +135,13 @@ class ConformalGate:
         prob = float(p_hat)
         if not 0.0 <= prob <= 1.0:
             raise ValueError(f"p_hat must be in [0.0, 1.0], got {p_hat!r}")
+        self.n_decisions += 1
+        if (
+            self.min_label_coverage is not None
+            and self.n_decisions >= self.min_samples
+            and self.label_coverage_rate() < self.min_label_coverage
+        ):
+            return "ESCALATE_TO_CURIOUS_S2"
         act_t, hold_t = self.effective_thresholds()
         if prob >= act_t:
             return "ALIGNED"
