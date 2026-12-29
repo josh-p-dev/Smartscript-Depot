@@ -1,0 +1,239 @@
+"""Static verification facade for SmartScript Depot v0.3.0+.
+
+Combines effect-row inference and subtyping, information-flow taint analysis,
+termination/acyclicity/cost bounds checking, and canonical SHA-256/HMAC-SHA256
+proof certificate sealing into a single pure-stdlib entry point.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+from smartscript_depot.core.dag import DagManifest
+from smartscript_depot.meta.do_router import DoCostLedger
+from smartscript_depot.verification.bounds_checker import (
+    BoundsCheckResult,
+    BoundsViolation,
+    CostModel,
+    check_manifest_bounds,
+)
+from smartscript_depot.verification.certificate import (
+    CERTIFICATE_SCHEMA_VERSION,
+    StaticProofCertificateV1,
+    compute_manifest_sha256,
+    compute_policy_digest,
+    seal_proof_certificate,
+    verify_proof_certificate,
+)
+from smartscript_depot.verification.effect_checker import (
+    CANONICAL_EFFECTS,
+    EFFECT_PRIVILEGE_RANK,
+    EffectCheckResult,
+    EffectViolation,
+    check_manifest_effects,
+    infer_expr_effects,
+    is_effect_subtype,
+    join_effects,
+    normalize_effect_row,
+    normalize_effect_tag,
+)
+from smartscript_depot.verification.taint_analyzer import (
+    IFC_CONFIDENTIALITY_PUBLIC,
+    IFC_CONFIDENTIALITY_SECRET,
+    IFC_INTEGRITY_TRUSTED,
+    IFC_INTEGRITY_UNTRUSTED,
+    SANITIZING_FENCE_VARIANTS,
+    TAINT_PII_SECRET,
+    TAINT_SANITIZED,
+    TAINT_UNTRUSTED_EXTERNAL,
+    VALID_TAINT_LABELS,
+    IFCLabel,
+    TaintAnalysisResult,
+    TaintViolation,
+    analyze_manifest_taint,
+)
+
+
+@dataclass(frozen=True)
+class VerificationPolicy:
+    """Configuration policy for static verification of a SmartScript manifest."""
+
+    allowed_effects: tuple[str, ...] | None = None
+    initial_taint: tuple[str, ...] = (TAINT_UNTRUSTED_EXTERNAL,)
+    max_depth: int = 32
+    max_cost_usd: float | None = None
+    max_s2_calls: int | None = None
+    require_explicit_recurse_bounds: bool = False
+    strict_unknown_effects: bool = False
+    cost_model: CostModel | None = None
+    hmac_key: str | bytes | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize policy parameters for canonical digesting (excluding hmac_key)."""
+        return {
+            "allowed_effects": list(self.allowed_effects) if self.allowed_effects is not None else None,
+            "initial_taint": list(self.initial_taint),
+            "max_depth": self.max_depth,
+            "max_cost_usd": self.max_cost_usd,
+            "max_s2_calls": self.max_s2_calls,
+            "require_explicit_recurse_bounds": self.require_explicit_recurse_bounds,
+            "strict_unknown_effects": self.strict_unknown_effects,
+            "cost_model": asdict(self.cost_model) if self.cost_model is not None else None,
+        }
+
+
+@dataclass(frozen=True)
+class StaticVerificationReport:
+    """Unified report emitted by :func:`verify_manifest_static`."""
+
+    ok: bool
+    manifest_id: str
+    effect_result: EffectCheckResult
+    taint_result: TaintAnalysisResult
+    bounds_result: BoundsCheckResult
+    certificate: StaticProofCertificateV1
+    elapsed_ms: float
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert the verification report into a JSON-serializable dictionary."""
+        return {
+            "ok": self.ok,
+            "manifest_id": self.manifest_id,
+            "effect_result": self.effect_result.to_dict(),
+            "taint_result": self.taint_result.to_dict(),
+            "bounds_result": self.bounds_result.to_dict(),
+            "certificate": self.certificate.to_dict(),
+            "elapsed_ms": self.elapsed_ms,
+        }
+
+
+def _coerce_manifest(
+    manifest: Mapping[str, Any] | DagManifest | Path | str,
+) -> tuple[Mapping[str, Any], str | None]:
+    """Normalize a manifest input into a read-only mapping plus optional file stem."""
+    if isinstance(manifest, (Path, str)):
+        path = Path(manifest)
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, Mapping):
+            raise TypeError(f"Expected JSON object in manifest file: {path}")
+        return raw, path.stem
+    if isinstance(manifest, DagManifest):
+        return manifest.to_dict(), None
+    if isinstance(manifest, Mapping):
+        return manifest, None
+    raise TypeError(f"Unsupported manifest type: {type(manifest).__name__}")
+
+
+def _resolve_manifest_id(manifest_dict: Mapping[str, Any], file_stem: str | None) -> str:
+    """Resolve a human-readable manifest identifier."""
+    for key in ("id", "uri", "name"):
+        val = manifest_dict.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    if file_stem:
+        return file_stem
+    return "anonymous"
+
+
+def verify_manifest_static(
+    manifest: Mapping[str, Any] | DagManifest | Path | str,
+    *,
+    policy: VerificationPolicy | None = None,
+    ledger: DoCostLedger | None = None,
+    manifest_loader: Callable[[str], Mapping[str, Any] | DagManifest] | None = None,
+    issued_at_utc: str | None = None,
+) -> StaticVerificationReport:
+    """Run all static verification passes and seal a ``StaticProofCertificateV1``."""
+    start = time.perf_counter()
+    manifest_dict, file_stem = _coerce_manifest(manifest)
+    manifest_id = _resolve_manifest_id(manifest_dict, file_stem)
+    pol = policy or VerificationPolicy()
+
+    effect_result = check_manifest_effects(
+        manifest_dict,
+        allowed_effects=pol.allowed_effects,
+        strict_unknown_effects=pol.strict_unknown_effects,
+    )
+    taint_result = analyze_manifest_taint(
+        manifest_dict,
+        initial_taint=pol.initial_taint,
+    )
+    bounds_result = check_manifest_bounds(
+        manifest_dict,
+        ledger=ledger,
+        max_depth=pol.max_depth,
+        max_cost_usd=pol.max_cost_usd,
+        max_s2_calls=pol.max_s2_calls,
+        require_explicit_recurse_bounds=pol.require_explicit_recurse_bounds,
+        cost_model=pol.cost_model,
+        manifest_loader=manifest_loader,
+    )
+
+    elapsed_ms = (time.perf_counter() - start) * 1000.0
+    certificate = seal_proof_certificate(
+        manifest=manifest_dict,
+        manifest_id=manifest_id,
+        effect_result=effect_result,
+        taint_result=taint_result,
+        bounds_result=bounds_result,
+        policy_dict=pol.to_dict(),
+        verification_ms=elapsed_ms,
+        key=pol.hmac_key,
+        issued_at_utc=issued_at_utc,
+    )
+    ok = bool(effect_result.ok and taint_result.ok and bounds_result.ok and certificate.verified)
+
+    return StaticVerificationReport(
+        ok=ok,
+        manifest_id=manifest_id,
+        effect_result=effect_result,
+        taint_result=taint_result,
+        bounds_result=bounds_result,
+        certificate=certificate,
+        elapsed_ms=elapsed_ms,
+    )
+
+
+__all__ = [
+    "CANONICAL_EFFECTS",
+    "CERTIFICATE_SCHEMA_VERSION",
+    "EFFECT_PRIVILEGE_RANK",
+    "IFC_CONFIDENTIALITY_PUBLIC",
+    "IFC_CONFIDENTIALITY_SECRET",
+    "IFC_INTEGRITY_TRUSTED",
+    "IFC_INTEGRITY_UNTRUSTED",
+    "SANITIZING_FENCE_VARIANTS",
+    "TAINT_PII_SECRET",
+    "TAINT_SANITIZED",
+    "TAINT_UNTRUSTED_EXTERNAL",
+    "VALID_TAINT_LABELS",
+    "BoundsCheckResult",
+    "BoundsViolation",
+    "CostModel",
+    "EffectCheckResult",
+    "EffectViolation",
+    "IFCLabel",
+    "StaticProofCertificateV1",
+    "StaticVerificationReport",
+    "TaintAnalysisResult",
+    "TaintViolation",
+    "VerificationPolicy",
+    "analyze_manifest_taint",
+    "check_manifest_bounds",
+    "check_manifest_effects",
+    "compute_manifest_sha256",
+    "compute_policy_digest",
+    "infer_expr_effects",
+    "is_effect_subtype",
+    "join_effects",
+    "normalize_effect_row",
+    "normalize_effect_tag",
+    "seal_proof_certificate",
+    "verify_manifest_static",
+    "verify_proof_certificate",
+]

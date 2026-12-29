@@ -1,0 +1,716 @@
+"""Sound bottom-up algebraic effect-row inference and subtyping for SmartScript manifests.
+
+Pure Python 3.11+ stdlib implementation designed for sub-millisecond compile-time
+static verification of ``smartscript.v2`` and ``smartscript.v2.1`` manifests.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from smartscript_depot.core.dag import DagManifest
+
+CANONICAL_EFFECTS: frozenset[str] = frozenset(
+    {"read_only", "fs_write", "net", "process", "secret_access"}
+)
+
+EFFECT_PRIVILEGE_RANK: dict[str, int] = {
+    "read_only": 0,
+    "fs_write": 1,
+    "net": 2,
+    "process": 3,
+    "secret_access": 4,
+}
+
+_DESCRIPTIVE_READ_ONLY_EXACT: frozenset[str] = frozenset(
+    {"store:receipt", "parallel_race", "cooperative_cancel", "receipt_digest"}
+)
+_DESCRIPTIVE_READ_ONLY_PREFIXES: tuple[str, ...] = ("security:", "emit:")
+
+_LATTICE_READ_ONLY_EXACT: frozenset[str] = frozenset({"read_only", "pure", "read", "io:read"})
+_LATTICE_READ_ONLY_PREFIXES: tuple[str, ...] = ("read:",)
+
+_FS_WRITE_EXACT: frozenset[str] = frozenset(
+    {"fs_write", "write", "io:write", "file:write", "disk:write"}
+)
+_FS_WRITE_PREFIXES: tuple[str, ...] = ("fs:",)
+
+_NET_EXACT: frozenset[str] = frozenset({"net", "http", "https", "network", "api", "cloud"})
+_NET_PREFIXES: tuple[str, ...] = ("net:",)
+
+_PROCESS_EXACT: frozenset[str] = frozenset({"process", "exec", "shell", "subprocess"})
+_PROCESS_PREFIXES: tuple[str, ...] = ("proc:",)
+
+_SECRET_EXACT: frozenset[str] = frozenset(
+    {"secret_access", "secret", "secrets", "pii", "pii_secret", "credential", "credentials"}
+)
+_SECRET_PREFIXES: tuple[str, ...] = ("secret:",)
+
+_COMBINATOR_OPS: frozenset[str] = frozenset(
+    {
+        "pipe",
+        "fanout",
+        "race",
+        "speculate",
+        "map",
+        "filter",
+        "branch",
+        "recurse",
+        "partial",
+        "adapt",
+        "compose",
+    }
+)
+
+_CHILD_LIST_KEYS: tuple[str, ...] = ("steps", "args", "children", "branches", "arms", "candidates")
+_CHILD_MAPPING_KEYS: tuple[str, ...] = (
+    "left",
+    "right",
+    "body",
+    "inner",
+    "step",
+    "fast_arm",
+    "deep_arm",
+    "then",
+    "else",
+    "on_true",
+    "on_false",
+    "pred",
+    "predicate",
+    "target",
+)
+
+_REMOTE_TIERS: frozenset[str] = frozenset({"s1_gate", "s2_deep", "s2_fast", "remote", "cloud"})
+_STEP_NET_KINDS: frozenset[str] = frozenset(
+    {"http", "net", "jev_s1", "s1", "embedded_s2", "s2", "s2_fast", "s2_deep"}
+)
+_STEP_PROCESS_KINDS: frozenset[str] = frozenset({"process", "shell", "exec"})
+_STEP_FS_WRITE_KINDS: frozenset[str] = frozenset({"fs_write", "write_file"})
+_STEP_SECRET_KINDS: frozenset[str] = frozenset({"secret", "secret_access"})
+
+_ACTION_FS_WRITE_TOKENS: tuple[str, ...] = (
+    "write_file",
+    "fs_write",
+    "delete_file",
+    "unlink",
+    "rm_file",
+    "mkdir",
+    "rmdir",
+    "append_file",
+    "overwrite_file",
+)
+_ACTION_PROCESS_TOKENS: tuple[str, ...] = (
+    "exec_cmd",
+    "subprocess",
+    "shell",
+    "run_cmd",
+    "spawn_process",
+    "popen",
+)
+_ACTION_NET_TOKENS: tuple[str, ...] = (
+    "http_post",
+    "http_get",
+    "http_put",
+    "http_delete",
+    "http_request",
+    "fetch_url",
+    "webhook",
+)
+_ACTION_SECRET_TOKENS: tuple[str, ...] = (
+    "read_secret",
+    "get_secret",
+    "load_credentials",
+    "vault_secret",
+    "api_key",
+    "credential",
+    "secrets",
+)
+
+
+@dataclass(frozen=True)
+class EffectViolation:
+    """Single algebraic effect violation detected during static analysis."""
+
+    code: str
+    node_path: str
+    inferred_effects: tuple[str, ...]
+    allowed_effects: tuple[str, ...]
+    escalated_effects: tuple[str, ...]
+    message: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "code": self.code,
+            "node_path": self.node_path,
+            "inferred_effects": list(self.inferred_effects),
+            "allowed_effects": list(self.allowed_effects),
+            "escalated_effects": list(self.escalated_effects),
+            "message": self.message,
+        }
+
+
+@dataclass(frozen=True)
+class EffectCheckResult:
+    """Result of static algebraic effect-row inference and subtyping check."""
+
+    ok: bool
+    inferred_effects: tuple[str, ...]
+    declared_effects: tuple[str, ...] | None
+    allowed_effects: tuple[str, ...]
+    node_effects: dict[str, tuple[str, ...]]
+    violations: tuple[EffectViolation, ...]
+    elapsed_ms: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "inferred_effects": list(self.inferred_effects),
+            "declared_effects": (
+                list(self.declared_effects) if self.declared_effects is not None else None
+            ),
+            "allowed_effects": list(self.allowed_effects),
+            "node_effects": {k: list(v) for k, v in self.node_effects.items()},
+            "violations": [v.to_dict() for v in self.violations],
+            "elapsed_ms": self.elapsed_ms,
+        }
+
+
+def _sorted_effects(effects: Iterable[str]) -> tuple[str, ...]:
+    return tuple(sorted(effects))
+
+
+def _is_explicit_lattice_tag(tag: str) -> bool:
+    """Return True if *tag* is an explicit canonical/domain lattice token (not descriptive metadata)."""
+    if not isinstance(tag, str):
+        return False
+    norm = tag.strip().lower()
+    if not norm:
+        return False
+    if norm in _LATTICE_READ_ONLY_EXACT or norm.startswith(_LATTICE_READ_ONLY_PREFIXES):
+        return True
+    if norm in _FS_WRITE_EXACT or norm.startswith(_FS_WRITE_PREFIXES):
+        return True
+    if norm in _NET_EXACT or norm.startswith(_NET_PREFIXES):
+        return True
+    if norm in _PROCESS_EXACT or norm.startswith(_PROCESS_PREFIXES):
+        return True
+    return norm in _SECRET_EXACT or norm.startswith(_SECRET_PREFIXES)
+
+
+def normalize_effect_tag(tag: str) -> str | None:
+    """Normalize a single effect tag into one of ``CANONICAL_EFFECTS`` or ``None``."""
+    if not isinstance(tag, str):
+        return None
+    norm = tag.strip().lower()
+    if not norm:
+        return None
+    if (
+        norm in _LATTICE_READ_ONLY_EXACT
+        or norm.startswith(_LATTICE_READ_ONLY_PREFIXES)
+        or norm in _DESCRIPTIVE_READ_ONLY_EXACT
+        or norm.startswith(_DESCRIPTIVE_READ_ONLY_PREFIXES)
+    ):
+        return "read_only"
+    if norm in _FS_WRITE_EXACT or norm.startswith(_FS_WRITE_PREFIXES):
+        return "fs_write"
+    if norm in _NET_EXACT or norm.startswith(_NET_PREFIXES):
+        return "net"
+    if norm in _PROCESS_EXACT or norm.startswith(_PROCESS_PREFIXES):
+        return "process"
+    if norm in _SECRET_EXACT or norm.startswith(_SECRET_PREFIXES):
+        return "secret_access"
+    return None
+
+
+def _iter_raw_tags(effects: Iterable[str] | str | None) -> list[str]:
+    if effects is None:
+        return []
+    if isinstance(effects, str):
+        return [effects]
+    return [item for item in effects if isinstance(item, str)]
+
+
+def normalize_effect_row(effects: Iterable[str] | str | None) -> frozenset[str]:
+    """Normalize a string or iterable of effect tags into a canonical effect row."""
+    canonical: set[str] = set()
+    for raw in _iter_raw_tags(effects):
+        mapped = normalize_effect_tag(raw)
+        if mapped is not None:
+            canonical.add(mapped)
+    non_read = canonical - {"read_only"}
+    if non_read:
+        return frozenset(non_read)
+    return frozenset({"read_only"})
+
+
+def join_effects(*rows: Iterable[str]) -> frozenset[str]:
+    """Lattice join over one or more effect rows."""
+    acc: set[str] = set()
+    for row in rows:
+        if row is None:
+            continue
+        if isinstance(row, str):
+            mapped = normalize_effect_tag(row)
+            if mapped is not None:
+                acc.add(mapped)
+        else:
+            for tag in row:
+                mapped = normalize_effect_tag(tag)
+                if mapped is not None:
+                    acc.add(mapped)
+    non_read = acc - {"read_only"}
+    if non_read:
+        return frozenset(non_read)
+    return frozenset({"read_only"})
+
+
+def is_effect_subtype(inferred: Iterable[str], allowed: Iterable[str]) -> bool:
+    """Return True iff *inferred* is a sound subtype of *allowed* in the effect lattice."""
+    inferred_row = normalize_effect_row(inferred)
+    allowed_row = normalize_effect_row(allowed)
+    return (inferred_row - {"read_only"}) <= allowed_row
+
+
+def _escalated_effects(inferred: frozenset[str], allowed: frozenset[str]) -> tuple[str, ...]:
+    return _sorted_effects((inferred - {"read_only"}) - allowed)
+
+
+def _extract_raw_declared_tags(node: Mapping[str, Any]) -> list[str]:
+    raw_val = node.get("effect_row")
+    if raw_val is None:
+        raw_val = node.get("effects")
+    return _iter_raw_tags(raw_val)
+
+
+def _extract_lattice_declared_row(
+    node: Mapping[str, Any],
+    *,
+    path: str,
+    strict_unknown_effects: bool,
+    violations: list[EffectViolation],
+) -> tuple[frozenset[str] | None, frozenset[str]]:
+    """Inspect explicit ``effect_row``/``effects`` on *node*.
+
+    Returns ``(lattice_declared_row_or_none, normalized_declared_for_union)``.
+    ``lattice_declared_row_or_none`` is non-None only when at least one explicit
+    canonical/domain lattice token is present (so descriptive metadata tags like
+    ``parallel_race`` never restrict a node to ``read_only``).
+    """
+    raw_tags = _extract_raw_declared_tags(node)
+    if not raw_tags:
+        return None, frozenset()
+
+    has_lattice_token = False
+    recognized: set[str] = set()
+    unknown: list[str] = []
+
+    for tag in raw_tags:
+        mapped = normalize_effect_tag(tag)
+        if mapped is None:
+            unknown.append(tag)
+        else:
+            recognized.add(mapped)
+            if _is_explicit_lattice_tag(tag):
+                has_lattice_token = True
+
+    if strict_unknown_effects and unknown:
+        violations.append(
+            EffectViolation(
+                code="UNKNOWN_EFFECT",
+                node_path=path,
+                inferred_effects=_sorted_effects(unknown),
+                allowed_effects=_sorted_effects(CANONICAL_EFFECTS),
+                escalated_effects=_sorted_effects(unknown),
+                message=f"Unknown effect tag(s) at {path}: {', '.join(unknown)}",
+            )
+        )
+
+    if not recognized:
+        return None, frozenset()
+
+    normalized = normalize_effect_row(recognized)
+    return (normalized if has_lattice_token else None), normalized
+
+
+def _infer_action_heuristics(*values: Any) -> frozenset[str]:
+    effects: set[str] = set()
+    for val in values:
+        if not isinstance(val, str) or not val.strip():
+            continue
+        lower = val.strip().lower()
+        if any(tok in lower for tok in _ACTION_FS_WRITE_TOKENS):
+            effects.add("fs_write")
+        if any(tok in lower for tok in _ACTION_PROCESS_TOKENS):
+            effects.add("process")
+        if any(tok in lower for tok in _ACTION_NET_TOKENS):
+            effects.add("net")
+        if any(tok in lower for tok in _ACTION_SECRET_TOKENS):
+            effects.add("secret_access")
+    return frozenset(effects)
+
+
+def _get_op_name(node: Mapping[str, Any]) -> str:
+    raw = node.get("op") or node.get("combinator") or node.get("operator") or ""
+    return str(raw).strip().lower() if isinstance(raw, str) else ""
+
+
+def _infer_arm_descriptor_effects(
+    arm: Mapping[str, Any],
+    *,
+    path: str,
+    strict_unknown_effects: bool,
+    node_effects: dict[str, tuple[str, ...]],
+    violations: list[EffectViolation],
+) -> frozenset[str]:
+    if _get_op_name(arm):
+        return _infer_expr_node(
+            arm,
+            path=path,
+            strict_unknown_effects=strict_unknown_effects,
+            node_effects=node_effects,
+            violations=violations,
+        )
+    effects: set[str] = {"read_only"}
+    tier = str(arm.get("tier", "")).strip().lower()
+    if tier in _REMOTE_TIERS:
+        effects.add("net")
+    _, declared_union = _extract_lattice_declared_row(
+        arm,
+        path=path,
+        strict_unknown_effects=strict_unknown_effects,
+        violations=violations,
+    )
+    row = join_effects(effects, declared_union)
+    node_effects[path] = _sorted_effects(row)
+    return row
+
+
+def _infer_expr_node(
+    node: Mapping[str, Any],
+    *,
+    path: str,
+    strict_unknown_effects: bool,
+    node_effects: dict[str, tuple[str, ...]],
+    violations: list[EffectViolation],
+) -> frozenset[str]:
+    op = _get_op_name(node)
+    lattice_declared, declared_union = _extract_lattice_declared_row(
+        node,
+        path=path,
+        strict_unknown_effects=strict_unknown_effects,
+        violations=violations,
+    )
+
+    if not op:
+        # Non-algebraic predicate dict (e.g. smartscript.expr.v1) or plain descriptor
+        row = join_effects({"read_only"}, declared_union)
+        node_effects[path] = _sorted_effects(row)
+        return row
+
+    if op in _COMBINATOR_OPS:
+        child_rows: list[frozenset[str]] = []
+        for list_key in _CHILD_LIST_KEYS:
+            items = node.get(list_key)
+            if isinstance(items, list):
+                for idx, item in enumerate(items):
+                    if isinstance(item, Mapping):
+                        child_path = f"{path}.{list_key}[{idx}]"
+                        if list_key == "arms" and op in ("race", "speculate"):
+                            child_rows.append(
+                                _infer_arm_descriptor_effects(
+                                    item,
+                                    path=child_path,
+                                    strict_unknown_effects=strict_unknown_effects,
+                                    node_effects=node_effects,
+                                    violations=violations,
+                                )
+                            )
+                        else:
+                            child_rows.append(
+                                _infer_expr_node(
+                                    item,
+                                    path=child_path,
+                                    strict_unknown_effects=strict_unknown_effects,
+                                    node_effects=node_effects,
+                                    violations=violations,
+                                )
+                            )
+        for map_key in _CHILD_MAPPING_KEYS:
+            sub = node.get(map_key)
+            if isinstance(sub, Mapping):
+                child_path = f"{path}.{map_key}"
+                child_rows.append(
+                    _infer_expr_node(
+                        sub,
+                        path=child_path,
+                        strict_unknown_effects=strict_unknown_effects,
+                        node_effects=node_effects,
+                        violations=violations,
+                    )
+                )
+
+        inferred_children = join_effects(*child_rows) if child_rows else frozenset({"read_only"})
+        if lattice_declared is not None and not is_effect_subtype(
+            inferred_children, lattice_declared
+        ):
+            esc = _escalated_effects(inferred_children, lattice_declared)
+            violations.append(
+                EffectViolation(
+                    code="UNDECLARED_EFFECT_ESCALATION",
+                    node_path=path,
+                    inferred_effects=_sorted_effects(inferred_children),
+                    allowed_effects=_sorted_effects(lattice_declared),
+                    escalated_effects=esc,
+                    message=(
+                        f"Composite node '{op}' at {path} inferred effects "
+                        f"{list(_sorted_effects(inferred_children))} exceeding declared "
+                        f"{list(_sorted_effects(lattice_declared))}"
+                    ),
+                )
+            )
+        # Always propagate the true sound union bottom-up
+        sound_row = join_effects(inferred_children, declared_union)
+        node_effects[path] = _sorted_effects(sound_row)
+        return sound_row
+
+    # Leaf and primitive ops
+    leaf_effects: set[str] = {"read_only"}
+
+    if op == "invoke":
+        kind = str(node.get("kind", "")).strip().lower()
+        if kind == "process" or node.get("argv") or node.get("shell") is True:
+            leaf_effects.add("process")
+        if kind == "http" or node.get("url"):
+            leaf_effects.add("net")
+        leaf_effects.update(
+            _infer_action_heuristics(
+                node.get("target"),
+                node.get("route"),
+                node.get("ref"),
+            )
+        )
+        if node.get("opaque_s0_leaf") and not declared_union:
+            violations.append(
+                EffectViolation(
+                    code="OPAQUE_LEAF_MISSING_EFFECT",
+                    node_path=path,
+                    inferred_effects=_sorted_effects(join_effects(leaf_effects)),
+                    allowed_effects=(),
+                    escalated_effects=(),
+                    message=(
+                        f"Opaque S0 leaf Invoke at {path} must explicitly declare "
+                        "effect_row or effects"
+                    ),
+                )
+            )
+    elif op == "judge":
+        tier = str(node.get("tier", "")).strip().lower()
+        mode = str(node.get("mode", "")).strip().lower()
+        if (
+            node.get("require_intelligence") is True
+            or tier in _REMOTE_TIERS
+            or mode == "remote"
+            or node.get("url")
+        ):
+            leaf_effects.add("net")
+    elif op == "store":
+        backend = str(node.get("backend", "")).strip().lower()
+        store_op = str(node.get("store_op", "")).strip().lower()
+        if (
+            backend in ("fs", "file", "disk")
+            or node.get("path")
+            or node.get("file_path")
+            or node.get("persist") is True
+            or store_op == "fs_write"
+        ):
+            leaf_effects.add("fs_write")
+        if node.get("secret_key") or node.get("secret_ref") or node.get("secret") is True:
+            leaf_effects.add("secret_access")
+    elif op == "resolve":
+        leaf_effects.update(_infer_action_heuristics(node.get("ref"), node.get("need")))
+    elif op in ("fence", "encode", "decode", "structurize", "ref", "directleafsearch", "call"):
+        if node.get("secret_access") is True or node.get("secret") is True:
+            leaf_effects.add("secret_access")
+        leaf_effects.update(_infer_action_heuristics(node.get("target"), node.get("ref")))
+
+    sound_row = join_effects(leaf_effects, declared_union)
+    node_effects[path] = _sorted_effects(sound_row)
+    return sound_row
+
+
+def infer_expr_effects(
+    expr: Mapping[str, Any],
+    *,
+    path: str = "expr",
+    strict_unknown_effects: bool = False,
+) -> tuple[frozenset[str], dict[str, tuple[str, ...]], list[EffectViolation]]:
+    """Bottom-up effect inference over a ``smartscript.v2.1`` expression AST."""
+    node_effects: dict[str, tuple[str, ...]] = {}
+    violations: list[EffectViolation] = []
+    if not isinstance(expr, Mapping):
+        return frozenset({"read_only"}), node_effects, violations
+    inferred = _infer_expr_node(
+        expr,
+        path=path,
+        strict_unknown_effects=strict_unknown_effects,
+        node_effects=node_effects,
+        violations=violations,
+    )
+    return inferred, node_effects, violations
+
+
+def _infer_step_effects(
+    step: Mapping[str, Any],
+    *,
+    path: str,
+    strict_unknown_effects: bool,
+    node_effects: dict[str, tuple[str, ...]],
+    violations: list[EffectViolation],
+) -> frozenset[str]:
+    kind = str(step.get("kind", "det")).strip().lower()
+    params = step.get("params") if isinstance(step.get("params"), Mapping) else {}
+    local_only = (
+        params.get("local_only") is True
+        or str(params.get("processing", "")).strip().lower() == "local_only"
+    )
+
+    step_effects: set[str] = {"read_only"}
+    if kind in _STEP_NET_KINDS:
+        if not local_only:
+            step_effects.add("net")
+    elif kind in _STEP_PROCESS_KINDS:
+        step_effects.add("process")
+    elif kind in _STEP_FS_WRITE_KINDS:
+        step_effects.add("fs_write")
+    elif kind in _STEP_SECRET_KINDS:
+        step_effects.add("secret_access")
+    else:
+        # det / fanout / recurse / call / unknown
+        step_effects.update(
+            _infer_action_heuristics(
+                step.get("ref"),
+                params.get("action"),
+                params.get("target"),
+                params.get("command"),
+            )
+        )
+        if params.get("shell") is True or params.get("argv"):
+            step_effects.add("process")
+        if params.get("url") and not local_only:
+            step_effects.add("net")
+        if params.get("secret_key") or params.get("secret_ref") or params.get("secret") is True:
+            step_effects.add("secret_access")
+
+    _, declared_union = _extract_lattice_declared_row(
+        step,
+        path=path,
+        strict_unknown_effects=strict_unknown_effects,
+        violations=violations,
+    )
+    row = join_effects(step_effects, declared_union)
+    node_effects[path] = _sorted_effects(row)
+    return row
+
+
+def check_manifest_effects(
+    manifest: Mapping[str, Any] | DagManifest,
+    *,
+    allowed_effects: Iterable[str] | None = None,
+    strict_unknown_effects: bool = False,
+) -> EffectCheckResult:
+    """Infer and subtype-check algebraic effects for a SmartScript manifest."""
+    start = time.perf_counter()
+    data: Mapping[str, Any] = manifest.to_dict() if isinstance(manifest, DagManifest) else manifest
+
+    node_effects: dict[str, tuple[str, ...]] = {}
+    violations: list[EffectViolation] = []
+    inferred_parts: list[frozenset[str]] = []
+
+    expr = data.get("expr")
+    if isinstance(expr, Mapping):
+        expr_row, expr_nodes, expr_violations = infer_expr_effects(
+            expr,
+            path="expr",
+            strict_unknown_effects=strict_unknown_effects,
+        )
+        inferred_parts.append(expr_row)
+        node_effects.update(expr_nodes)
+        violations.extend(expr_violations)
+
+    steps = data.get("steps")
+    if isinstance(steps, list):
+        for idx, step in enumerate(steps):
+            if isinstance(step, Mapping):
+                step_id = str(step.get("id") or idx)
+                step_path = f"steps[{step_id}]"
+                step_row = _infer_step_effects(
+                    step,
+                    path=step_path,
+                    strict_unknown_effects=strict_unknown_effects,
+                    node_effects=node_effects,
+                    violations=violations,
+                )
+                inferred_parts.append(step_row)
+
+    inferred_row = join_effects(*inferred_parts) if inferred_parts else frozenset({"read_only"})
+
+    lattice_declared, _ = _extract_lattice_declared_row(
+        data,
+        path="manifest",
+        strict_unknown_effects=strict_unknown_effects,
+        violations=violations,
+    )
+    declared_tuple = _sorted_effects(lattice_declared) if lattice_declared is not None else None
+
+    if lattice_declared is not None and not is_effect_subtype(inferred_row, lattice_declared):
+        esc = _escalated_effects(inferred_row, lattice_declared)
+        violations.append(
+            EffectViolation(
+                code="UNDECLARED_EFFECT_ESCALATION",
+                node_path="manifest",
+                inferred_effects=_sorted_effects(inferred_row),
+                allowed_effects=declared_tuple or (),
+                escalated_effects=esc,
+                message=(
+                    f"Manifest inferred effects {list(_sorted_effects(inferred_row))} "
+                    f"exceed declared effects {list(declared_tuple or ())}"
+                ),
+            )
+        )
+
+    if allowed_effects is not None:
+        policy_allowed = normalize_effect_row(allowed_effects)
+        effective_allowed = _sorted_effects(policy_allowed)
+        if not is_effect_subtype(inferred_row, policy_allowed):
+            esc = _escalated_effects(inferred_row, policy_allowed)
+            violations.append(
+                EffectViolation(
+                    code="POLICY_EFFECT_FORBIDDEN",
+                    node_path="manifest",
+                    inferred_effects=_sorted_effects(inferred_row),
+                    allowed_effects=effective_allowed,
+                    escalated_effects=esc,
+                    message=(
+                        f"Manifest inferred effects {list(_sorted_effects(inferred_row))} "
+                        f"forbidden by policy allowed_effects {list(effective_allowed)}"
+                    ),
+                )
+            )
+    elif declared_tuple is not None:
+        effective_allowed = declared_tuple
+    else:
+        effective_allowed = _sorted_effects(CANONICAL_EFFECTS)
+
+    elapsed_ms = (time.perf_counter() - start) * 1000.0
+    return EffectCheckResult(
+        ok=len(violations) == 0,
+        inferred_effects=_sorted_effects(inferred_row),
+        declared_effects=declared_tuple,
+        allowed_effects=effective_allowed,
+        node_effects=node_effects,
+        violations=tuple(violations),
+        elapsed_ms=elapsed_ms,
+    )
