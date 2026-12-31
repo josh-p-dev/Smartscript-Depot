@@ -27,6 +27,7 @@ from smartscript_depot.constitution.kernel import (
     sign_receipt,
 )
 from smartscript_depot.constitution.kernel import verify_receipt as verify_hmac_receipt
+from smartscript_depot.native._subprocess import _silent_subprocess_kwargs
 
 __all__ = [
     "CAPABILITY_SCHEMA_VERSION",
@@ -306,14 +307,22 @@ def probe_native_capabilities(
         supported_opcodes: tuple[str, ...] = ()
 
         try:
-            ver_proc = exec_runner(
-                [resolved_binary, "--version"],
-                capture_output=True,
-                text=True,
-                timeout=timeout_seconds,
-                check=False,
-                shell=False,
-            )
+            ver_kwargs: dict[str, Any] = {
+                "capture_output": True,
+                "text": True,
+                "timeout": timeout_seconds,
+                "check": False,
+                "shell": False,
+            }
+            if exec_runner is subprocess.run:
+                ver_kwargs.update(
+                    {
+                        "encoding": "utf-8",
+                        "errors": "replace",
+                        **_silent_subprocess_kwargs(),
+                    }
+                )
+            ver_proc = exec_runner([resolved_binary, "--version"], **ver_kwargs)
             if getattr(ver_proc, "returncode", 1) != 0:
                 stderr_line = _first_nonempty_line(getattr(ver_proc, "stderr", None))
                 probe_error = f"version probe exited with code {getattr(ver_proc, 'returncode', 1)}"
@@ -330,21 +339,29 @@ def probe_native_capabilities(
         if blood_available:
             protocol_version = "oneshot-cli.v1"
             try:
-                cap_proc = exec_runner(
-                    [resolved_binary, "s0", "--capabilities"],
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_seconds,
-                    check=False,
-                    shell=False,
-                )
+                cap_kwargs: dict[str, Any] = {
+                    "capture_output": True,
+                    "text": True,
+                    "timeout": timeout_seconds,
+                    "check": False,
+                    "shell": False,
+                }
+                if exec_runner is subprocess.run:
+                    cap_kwargs.update(
+                        {
+                            "encoding": "utf-8",
+                            "errors": "strict",
+                            **_silent_subprocess_kwargs(),
+                        }
+                    )
+                cap_proc = exec_runner([resolved_binary, "s0", "--capabilities"], **cap_kwargs)
                 if getattr(cap_proc, "returncode", 1) != 0:
                     stderr_line = _first_nonempty_line(getattr(cap_proc, "stderr", None))
                     probe_error = f"s0 capabilities probe exited with code {getattr(cap_proc, 'returncode', 1)}"
                     if stderr_line:
                         probe_error = f"{probe_error}: {stderr_line}"
                 else:
-                    raw_stdout = getattr(cap_proc, "stdout", "") or ""
+                    raw_stdout = (getattr(cap_proc, "stdout", "") or "").lstrip("\ufeff")
                     payload = json.loads(raw_stdout)
                     if not isinstance(payload, dict):
                         probe_error = "s0 capabilities probe returned non-object JSON"
