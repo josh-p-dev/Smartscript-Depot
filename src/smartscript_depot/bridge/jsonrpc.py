@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from typing import Any, TextIO
 
+from smartscript_depot import __version__
 from smartscript_depot.agentic.engine import SmartScriptAgenticEngine
 from smartscript_depot.core.executor import DagExecutor
 from smartscript_depot.core.registry import PackRegistry
@@ -122,7 +123,7 @@ class JsonRpcServer:
         if method == "initialize":
             return {
                 "protocolVersion": "2024-11-05",
-                "serverInfo": {"name": "smartscript-depot", "version": "0.1.0"},
+                "serverInfo": {"name": "smartscript-depot", "version": __version__},
                 "capabilities": {
                     "packs": True,
                     "engine": True,

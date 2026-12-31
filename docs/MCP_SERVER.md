@@ -282,6 +282,6 @@ Run static effect-row, taint, and bounds verification over a SmartScript pack UR
 
 ## 5. Related Documentation
 
-- [Extending SmartScript Depot](EXTENDING.md) — Author custom SmartScripts, Fractal Algebra combinators, `v2.1` packs, and Obsidian context stores.
+- [Extending SmartScript Depot](EXTENDING.md) — Author custom SmartScripts, Fractal Algebra combinators, and `v2.1` packs.
 - [Architecture (`v0.4.0` lean core)](ARCHITECTURE_V030.md) — Lean core runtime, static verifier, async streaming, and bridges.
 - [Philosophy](PHILOSOPHY.md) — Core design principles, Honesty Ladder, and constitutional framing.

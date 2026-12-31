@@ -233,14 +233,18 @@ class ReadOnlyCuriosityToolset(Toolset):
         """Return recent git commits using a safe argv list (no shell)."""
         count = max(1, min(100, int(limit)))
         cmd = ["git", "-C", str(self.root), "log", "-n", str(count), "--oneline"]
+        kwargs: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": 10,
+        }
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if os.name == "nt" and creationflags:
+            kwargs["creationflags"] = creationflags
         try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
+            proc = subprocess.run(cmd, check=False, **kwargs)
         except (OSError, subprocess.SubprocessError) as exc:
             return {"ok": False, "commits": [], "error": str(exc)}
 
