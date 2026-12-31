@@ -36,7 +36,7 @@ _BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/-]+=*", re.IGNORECASE)
 _JEV_SECRET_PAT = r"jev_(?:(?:live|test|sk)_[a-z0-9_-]+|[a-z0-9_]{12,})"
 _SECRET_RE = re.compile(rf"\b(?:sk-proj-|sk-or-|sk-|{_JEV_SECRET_PAT}|github_pat_|gh[pousr]_|aiza|akia|xox[bpa]-)[^\s\"'`,;)}}\]]*", re.IGNORECASE)
 _SECRET_PREFIX_RES = tuple((p, re.compile(rf"\b{_JEV_SECRET_PAT}" if p == "jev_" else rf"\b{re.escape(p)}", re.IGNORECASE)) for p in AIRLOCK_SECRET_PREFIXES)
-_HOME_RE = re.compile(r"(?:[a-z]:[\\/]+users[\\/]+|/(?:users|home)/)[^\\/\s\"'`,;)}\]]*", re.IGNORECASE)
+_HOME_RE = re.compile(r"(?:[a-z]:[\\/]users[\\/]|/(?:users|home)/)[^\\/\s\"'`,;)}\]]*", re.IGNORECASE)
 _AGENT_NAME_TOKENS = ("agent", "bot", "auto", "llm", "model", "ai", "claude", "gemini", "gpt", "codex")
 _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("ignore_instructions", re.compile(r"ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions", re.IGNORECASE)),
