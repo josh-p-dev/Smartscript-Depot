@@ -426,6 +426,52 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
             },
         },
     },
+    {
+        "name": "depot_verify_attestation",
+        "description": (
+            "Verify an offline bundle attestation (and optional manifest binding "
+            "or HMAC signature) without making any network calls."
+        ),
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "openWorldHint": False,
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "attestation": {
+                    "type": "object",
+                    "description": "Inline bundle attestation JSON object.",
+                },
+                "attestation_path": {
+                    "type": "string",
+                    "description": "Path to a bundle attestation JSON file.",
+                },
+                "manifest": {
+                    "type": "object",
+                    "description": "Optional inline manifest JSON object to verify against.",
+                },
+                "manifest_path": {
+                    "type": "string",
+                    "description": "Optional path to a manifest JSON file to verify against.",
+                },
+                "hmac_key": {
+                    "type": "string",
+                    "description": "Optional HMAC signing key (never echoed in output).",
+                },
+                "require_signature": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Fail closed if the attestation lacks a valid signature.",
+                },
+                "now_utc": {
+                    "type": "string",
+                    "description": "Optional ISO-8601 UTC timestamp override.",
+                },
+            },
+        },
+    },
 )
 
 
@@ -513,6 +559,7 @@ class McpServer:
             "depot_video_judge": self._tool_depot_video_judge,
             "depot_doctor": self._tool_depot_doctor,
             "depot_verify": self._tool_depot_verify,
+            "depot_verify_attestation": self._tool_depot_verify_attestation,
         }
 
     def _dispatch_to_response(
@@ -819,6 +866,48 @@ class McpServer:
             raise
         except (ValueError, TypeError, OSError) as exc:
             return {"ok": False, "error": _safe_error_text(exc)}
+        return report.to_dict()
+
+    def _tool_depot_verify_attestation(self, args: dict[str, Any]) -> dict[str, Any]:
+        from smartscript_depot.feed.attestation import verify_bundle_attestation
+
+        raw_attestation = args.get("attestation")
+        attestation_path = args.get("attestation_path")
+        if isinstance(raw_attestation, dict):
+            attestation: dict[str, Any] = raw_attestation
+        elif isinstance(attestation_path, str) and attestation_path.strip():
+            loaded_att = json.loads(Path(attestation_path.strip()).read_text(encoding="utf-8-sig"))
+            if not isinstance(loaded_att, dict):
+                msg = "Attestation file must contain a JSON object"
+                raise TypeError(msg)
+            attestation = loaded_att
+        else:
+            msg = "Tool argument 'attestation' (object) or 'attestation_path' (non-empty string) is required"
+            raise ValueError(msg)
+
+        manifest: dict[str, Any] | None = None
+        raw_manifest = args.get("manifest")
+        manifest_path = args.get("manifest_path")
+        if isinstance(raw_manifest, dict):
+            manifest = raw_manifest
+        elif isinstance(manifest_path, str) and manifest_path.strip():
+            loaded_manifest = json.loads(Path(manifest_path.strip()).read_text(encoding="utf-8-sig"))
+            if not isinstance(loaded_manifest, dict):
+                msg = "Manifest file must contain a JSON object"
+                raise TypeError(msg)
+            manifest = loaded_manifest
+
+        hmac_key = args.get("hmac_key")
+        require_signature = bool(args.get("require_signature", False))
+        now_utc = args.get("now_utc")
+
+        report = verify_bundle_attestation(
+            attestation,
+            manifest=manifest,
+            hmac_key=hmac_key,
+            require_signature=require_signature,
+            now_utc=now_utc,
+        )
         return report.to_dict()
 
 
