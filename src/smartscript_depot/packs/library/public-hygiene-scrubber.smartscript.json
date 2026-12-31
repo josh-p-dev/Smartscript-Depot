@@ -1,0 +1,206 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "schema_version": "smartscript.v2.1",
+  "id": "library/public-hygiene-scrubber",
+  "extends": "depot://bases/3gear-core",
+  "uri": "depot://library/public-hygiene-scrubber",
+  "name": "Public Hygiene Scrubber",
+  "version": "1.0.0",
+  "description": "Fail-closed detection and redaction check for secrets, API tokens, private keys, and machine-local host paths prior to public commits, logs, or egress.",
+  "maturity": {
+    "stage": 0,
+    "provenance": "s0_deterministic",
+    "fallback_ref": "depot://library/public-hygiene-scrubber",
+    "effect_row": [
+      "read_only"
+    ],
+    "usage_count": 0,
+    "reason": "Deterministic S0 pattern and entropy scanning with fail-closed redaction and optional S1 ambiguity review"
+  },
+  "effect_row": [
+    "read_only"
+  ],
+  "expr": {
+    "op": "pipe",
+    "label": "public_hygiene_scrubber_pipeline",
+    "steps": [
+      {
+        "op": "fence",
+        "mode": "airlock",
+        "label": "airlock_input_payload",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ],
+        "body": {
+          "op": "ref",
+          "ref": "public_hygiene_scrubber:scan_patterns_s0",
+          "label": "scan_patterns_s0",
+          "stage": "S0",
+          "effect_row": [
+            "read_only"
+          ]
+        }
+      },
+      {
+        "op": "fanout",
+        "label": "detect_and_redact",
+        "branches": [
+          {
+            "op": "ref",
+            "ref": "public_hygiene_scrubber:detect_host_paths",
+            "label": "detect_host_paths",
+            "stage": "S0",
+            "effect_row": [
+              "read_only"
+            ]
+          },
+          {
+            "op": "ref",
+            "ref": "public_hygiene_scrubber:score_ambiguity",
+            "label": "score_ambiguity_s1",
+            "stage": "S1",
+            "fallback_ref": "depot://library/public-hygiene-scrubber",
+            "effect_row": [
+              "read_only"
+            ]
+          }
+        ]
+      },
+      {
+        "op": "store",
+        "label": "receipt_store",
+        "key": "public_hygiene_scrubber:last_report",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ]
+      }
+    ]
+  },
+  "abilities": [
+    "s0_local",
+    "s1_gate",
+    "s2_fast"
+  ],
+  "gears": {
+    "s0": {
+      "ability": "s0_local",
+      "purpose": "Deterministically detect potential secrets, bearer tokens, private key headers, and machine-local filesystem paths and produce a redacted preview.",
+      "max_latency_ms": 15,
+      "steps": [
+        "scan_secret_and_token_patterns",
+        "scan_private_key_blocks",
+        "scan_machine_local_path_prefixes",
+        "emit_redacted_text_and_locations"
+      ],
+      "fallback_behavior": "fail_closed"
+    },
+    "s1": {
+      "ability": "s1_gate",
+      "purpose": "Review borderline high-entropy strings to distinguish synthetic test placeholders from plausible live credentials.",
+      "max_latency_ms": 180,
+      "confidence_threshold": 0.85,
+      "escalation_triggers": [
+        "borderline_entropy_match",
+        "unrecognized_token_prefix"
+      ]
+    },
+    "s2": {
+      "ability": "s2_fast",
+      "purpose": "Summarize remediation steps and safe placeholder replacements without echoing any suspected secret value.",
+      "max_latency_ms": 1200,
+      "rules": [
+        "never_echo_raw_secret_values",
+        "preserve_fail_closed_verdict"
+      ]
+    }
+  },
+  "input_schema": {
+    "type": "object",
+    "required": [
+      "content"
+    ],
+    "properties": {
+      "content": {
+        "type": "string",
+        "description": "Text payload, diff, or log excerpt to inspect for public hygiene leaks."
+      },
+      "source_label": {
+        "type": "string",
+        "description": "Optional relative path or logical label for findings."
+      },
+      "redact": {
+        "type": "boolean",
+        "default": true,
+        "description": "Whether to return a redacted copy of the inspected content."
+      }
+    }
+  },
+  "output_schema": {
+    "type": "object",
+    "required": [
+      "clean",
+      "finding_count",
+      "findings",
+      "gear_used"
+    ],
+    "properties": {
+      "clean": {
+        "type": "boolean"
+      },
+      "finding_count": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "findings": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": [
+            "kind",
+            "line"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "secret",
+                "token",
+                "private_key",
+                "host_path",
+                "unknown"
+              ]
+            },
+            "line": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "rule_id": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "redacted_content": {
+        "type": "string"
+      },
+      "gear_used": {
+        "type": "string",
+        "enum": [
+          "s0_local",
+          "s1_gate",
+          "s2_fast"
+        ]
+      }
+    }
+  },
+  "tags": [
+    "library",
+    "security",
+    "hygiene",
+    "redaction",
+    "airlock",
+    "3gear"
+  ]
+}

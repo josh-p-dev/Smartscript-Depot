@@ -1,0 +1,208 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "schema_version": "smartscript.v2.1",
+  "id": "library/ci-failure-triage",
+  "extends": "depot://bases/3gear-core",
+  "uri": "depot://library/ci-failure-triage",
+  "name": "CI Failure Triage",
+  "version": "1.0.0",
+  "description": "Structured CI log classification, failure signature deduplication, and minimal reproducer command extraction across deterministic S0, fast S1 gating, and S2 root-cause synthesis.",
+  "maturity": {
+    "stage": 0,
+    "provenance": "s0_deterministic",
+    "fallback_ref": "depot://library/ci-failure-triage",
+    "effect_row": [
+      "read_only"
+    ],
+    "usage_count": 0,
+    "reason": "Deterministic S0 log parsing and failure signature extraction with optional S1/S2 root-cause escalation"
+  },
+  "effect_row": [
+    "read_only"
+  ],
+  "expr": {
+    "op": "pipe",
+    "label": "ci_failure_triage_pipeline",
+    "steps": [
+      {
+        "op": "fence",
+        "mode": "airlock",
+        "label": "airlock_ci_log",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ],
+        "body": {
+          "op": "ref",
+          "ref": "ci_failure_triage:normalize_log_s0",
+          "label": "normalize_log_s0",
+          "stage": "S0",
+          "effect_row": [
+            "read_only"
+          ]
+        }
+      },
+      {
+        "op": "fanout",
+        "label": "classify_and_extract_repro",
+        "branches": [
+          {
+            "op": "ref",
+            "ref": "ci_failure_triage:extract_signatures",
+            "label": "extract_signatures",
+            "stage": "S0",
+            "effect_row": [
+              "read_only"
+            ]
+          },
+          {
+            "op": "ref",
+            "ref": "ci_failure_triage:classify_failure",
+            "label": "classify_failure_s1_s2",
+            "stage": "S1",
+            "fallback_ref": "depot://library/ci-failure-triage",
+            "effect_row": [
+              "read_only"
+            ]
+          }
+        ]
+      },
+      {
+        "op": "store",
+        "label": "receipt_store",
+        "key": "ci_failure_triage:last_report",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ]
+      }
+    ]
+  },
+  "abilities": [
+    "s0_local",
+    "s1_gate",
+    "s2_fast"
+  ],
+  "gears": {
+    "s0": {
+      "ability": "s0_local",
+      "purpose": "Strip ANSI codes, split CI output into job/step spans, extract exact error lines and stack frames, and derive a minimal local reproducer command.",
+      "max_latency_ms": 25,
+      "steps": [
+        "strip_ansi_sequences",
+        "segment_job_and_step_spans",
+        "extract_exit_codes_and_error_lines",
+        "hash_normalized_failure_signature",
+        "synthesize_minimal_repro_command"
+      ],
+      "fallback_behavior": "pass_to_s1"
+    },
+    "s1": {
+      "ability": "s1_gate",
+      "purpose": "Classify failure category (test, lint, build, dependency, flake, infra) and estimate confidence whether S2 root-cause synthesis is warranted.",
+      "max_latency_ms": 180,
+      "confidence_threshold": 0.78,
+      "escalation_triggers": [
+        "ambiguous_multi_job_failure",
+        "low_classification_confidence",
+        "suspected_intermittent_flake"
+      ]
+    },
+    "s2": {
+      "ability": "s2_fast",
+      "purpose": "Synthesize a concise root-cause hypothesis and minimal patch checklist from the redacted failure spans without inventing log lines.",
+      "max_latency_ms": 1800,
+      "rules": [
+        "cite_only_observed_log_lines",
+        "prefer_single_minimal_reproducer",
+        "flag_possible_flaky_tests"
+      ]
+    }
+  },
+  "input_schema": {
+    "type": "object",
+    "required": [
+      "log_text"
+    ],
+    "properties": {
+      "log_text": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Raw CI job or test-runner log output."
+      },
+      "job_name": {
+        "type": "string",
+        "description": "Optional CI job identifier."
+      },
+      "runner_os": {
+        "type": "string",
+        "enum": [
+          "linux",
+          "macos",
+          "windows",
+          "unknown"
+        ]
+      }
+    }
+  },
+  "output_schema": {
+    "type": "object",
+    "required": [
+      "category",
+      "signature_sha256",
+      "error_lines",
+      "reproducer_command",
+      "gear_used"
+    ],
+    "properties": {
+      "category": {
+        "type": "string",
+        "enum": [
+          "test",
+          "lint",
+          "typecheck",
+          "build",
+          "dependency",
+          "flake",
+          "infra",
+          "unknown"
+        ]
+      },
+      "signature_sha256": {
+        "type": "string"
+      },
+      "error_lines": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "reproducer_command": {
+        "type": "string"
+      },
+      "gear_used": {
+        "type": "string",
+        "enum": [
+          "s0_local",
+          "s1_gate",
+          "s2_fast"
+        ]
+      },
+      "suspected_flake": {
+        "type": "boolean",
+        "default": false
+      },
+      "root_cause_summary": {
+        "type": "string"
+      }
+    }
+  },
+  "tags": [
+    "library",
+    "ci",
+    "triage",
+    "reproducer",
+    "logs",
+    "3gear"
+  ]
+}
