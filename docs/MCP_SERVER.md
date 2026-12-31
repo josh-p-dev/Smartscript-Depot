@@ -76,9 +76,9 @@ args = ["mcp"]
 
 ---
 
-## 3. Complete Tool Reference (All 6 `depot_*` Tools)
+## 3. Complete Tool Reference (All 7 `depot_*` Tools)
 
-All 6 tools are exposed via `tools/list` and `tools/call` and follow the Honesty Ladder: deterministic S0 work runs fully offline with zero API calls, and tools that optionally invoke hosted providers report `INTELLIGENCE_UNAVAILABLE` honestly when offline or unconfigured.
+All 7 tools are exposed via `tools/list` and `tools/call` and follow the Honesty Ladder: deterministic S0 work runs fully offline with zero API calls, and tools that optionally invoke hosted providers report `INTELLIGENCE_UNAVAILABLE` honestly when offline or unconfigured.
 
 | Tool | Required Parameters | Summary |
 |---|---|---|
@@ -88,6 +88,7 @@ All 6 tools are exposed via `tools/list` and `tools/call` and follow the Honesty
 | `depot_video_judge` | *(none)* | Evaluate a video reference using a video-capable HTTP or local process backend. Returns INTELLIGENCE_UNAVAILABLE honestly when offline or credentials/CLI are absent. |
 | `depot_doctor` | *(none)* | Inspect SmartScript Depot provider, ability, and pack-directory health without ever exposing secret values. |
 | `depot_verify` | *(none)* | Run static effect-row, taint, and bounds verification over a SmartScript pack URI or inline manifest and return a signed StaticVerificationReport. |
+| `depot_verify_attestation` | *(none)* | Verify an offline bundle attestation (and optional manifest binding or HMAC signature) without making any network calls. |
 
 ### 1. `depot_do`
 
@@ -264,6 +265,37 @@ Run static effect-row, taint, and bounds verification over a SmartScript pack UR
     "arguments": {
       "uri": "depot://bases/3gear-core",
       "manifest": {}
+    }
+  }
+}
+```
+
+### 7. `depot_verify_attestation`
+
+Verify an offline bundle attestation (and optional manifest binding or HMAC signature) without making any network calls.
+
+| Parameter | Type | Required | Default / Enum | Description |
+|---|---|---|---|---|
+| `attestation` | `object` | No | — | Inline bundle attestation JSON object. |
+| `attestation_path` | `string` | No | — | Path to a bundle attestation JSON file. |
+| `manifest` | `object` | No | — | Optional inline manifest JSON object to verify against. |
+| `manifest_path` | `string` | No | — | Optional path to a manifest JSON file to verify against. |
+| `hmac_key` | `string` | No | — | Optional HMAC signing key (never echoed in output). |
+| `require_signature` | `boolean` | No | default: `false` | Fail closed if the attestation lacks a valid signature. |
+| `now_utc` | `string` | No | — | Optional ISO-8601 UTC timestamp override. |
+
+**Example JSON-RPC 2.0 request:**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "method": "tools/call",
+  "params": {
+    "name": "depot_verify_attestation",
+    "arguments": {
+      "attestation": {},
+      "attestation_path": "example-attestation_path"
     }
   }
 }
