@@ -238,6 +238,17 @@ Any client (TypeScript, Obsidian plugins, Rust CLIs, desktop apps, or MCP hosts)
 - **Local+Depot recombination** (`smartscript_depot.library.recombiner`) — composes local and depot-indexed SmartScripts into verified executable pipelines.
 - **Inbound PR anti-slop & provenance-consent CI gate** (`smartscript_depot.verification.contribution_gate`, `.github/workflows/contribution-gate.yml`) — checks community contributions for anti-slop quality and verbatim provenance-consent requirements in CI.
 
+## Ecosystem Hardening (`v0.7.0`)
+
+`v0.7.0` expands offline verification, differential benchmarking, and ready-to-use community SmartScripts with zero third-party runtime dependencies:
+
+- **Offline `attestation.v1` bundle verifier (CLI & MCP)** — verifies attestation bundles offline with deterministic integrity checks.
+- **Differential recombination benchmark & quality scorer** — compares candidate local+depot recombinations and scores pipeline quality reproducibly.
+- **3 new universal community packs** (`src/smartscript_depot/packs/library/`):
+  - `depot://library/ci-failure-triage` — structured CI log classification and minimal reproducer extraction.
+  - `depot://library/public-hygiene-scrubber` — secret, token, and machine-local host-path leak detection/redaction check.
+  - `depot://library/release-asset-verifier` — wheel, sdist, and `SHA256SUMS` manifest integrity verification.
+
 ---
 
 ## Documentation

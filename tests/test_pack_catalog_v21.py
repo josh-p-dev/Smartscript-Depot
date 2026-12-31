@@ -55,7 +55,7 @@ def _collect_depot_uris(obj: Any) -> set[str]:
 
 def test_bundled_pack_count() -> None:
     paths = _all_pack_paths()
-    assert len(paths) == 20
+    assert len(paths) == 23
 
 
 @pytest.mark.parametrize("pack_path", _all_pack_paths(), ids=lambda p: p.relative_to(_PACKS_DIR).as_posix())
