@@ -45,6 +45,23 @@ class SubstrateManifestV1:
     manifest_sha256: str
 
 
+def _canonical_digest(
+    models: Mapping[str, str],
+    latency_p95_ms: Mapping[str, float],
+    cost_per_1m_usd: Mapping[str, float],
+    effective_organs: Iterable[str],
+) -> str:
+    """Compute canonical JSON SHA-256 with strict non-NaN enforcement."""
+    payload = {
+        "models": {str(k): str(v) for k, v in sorted(models.items())},
+        "latency_p95_ms": {str(k): float(v) for k, v in sorted(latency_p95_ms.items())},
+        "cost_per_1m_usd": {str(k): float(v) for k, v in sorted(cost_per_1m_usd.items())},
+        "effective_organs": sorted({str(o) for o in effective_organs}),
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
 def capture_substrate_manifest(
     models: Mapping[str, str],
     latency_p95_ms: Mapping[str, float],
@@ -57,14 +74,7 @@ def capture_substrate_manifest(
     norm_cost = {str(k): float(v) for k, v in sorted(cost_per_1m_usd.items())}
     norm_organs = tuple(sorted({str(o) for o in effective_organs}))
 
-    payload = {
-        "models": norm_models,
-        "latency_p95_ms": norm_latency,
-        "cost_per_1m_usd": norm_cost,
-        "effective_organs": list(norm_organs),
-    }
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    digest = hashlib.sha256(canonical).hexdigest()
+    digest = _canonical_digest(norm_models, norm_latency, norm_cost, norm_organs)
 
     return SubstrateManifestV1(
         models=norm_models,
@@ -110,7 +120,18 @@ def diff_substrate_manifests(
     now_utc: datetime | None = None,
 ) -> SubstrateDiffResult:
     """Compare previous and current substrate manifests under hysteresis and cooldown rules."""
-    if prev.manifest_sha256 == curr.manifest_sha256:
+    prev_digest = _canonical_digest(
+        prev.models, prev.latency_p95_ms, prev.cost_per_1m_usd, prev.effective_organs
+    )
+    curr_digest = _canonical_digest(
+        curr.models, curr.latency_p95_ms, curr.cost_per_1m_usd, curr.effective_organs
+    )
+    if prev.manifest_sha256 != prev_digest:
+        raise ValueError("prev.manifest_sha256 does not match canonical manifest content")
+    if curr.manifest_sha256 != curr_digest:
+        raise ValueError("curr.manifest_sha256 does not match canonical manifest content")
+
+    if prev_digest == curr_digest:
         return SubstrateDiffResult(
             changed=False,
             should_evolve=False,

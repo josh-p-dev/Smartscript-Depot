@@ -156,7 +156,16 @@ def _is_mapping(val: Any) -> bool:
 class _CFGBuilder:
     """Mutable builder for lowering expr trees and step DAGs into a CFG."""
 
-    __slots__ = ("_id_counts", "edges", "introduces", "nodes", "preds", "sanitizes", "sinks")
+    __slots__ = (
+        "_id_counts",
+        "duplicate_ids",
+        "edges",
+        "introduces",
+        "nodes",
+        "preds",
+        "sanitizes",
+        "sinks",
+    )
 
     def __init__(self) -> None:
         self.nodes: set[str] = {_ENTRY_NODE}
@@ -165,6 +174,7 @@ class _CFGBuilder:
         self.sanitizes: dict[str, int] = {}
         self.introduces: dict[str, int] = {}
         self.sinks: dict[str, str] = {}
+        self.duplicate_ids: list[str] = []
         self._id_counts: dict[str, int] = {_ENTRY_NODE: 1}
 
     def alloc_id(self, preferred: str) -> str:
@@ -200,7 +210,7 @@ class _CFGBuilder:
         if not _is_mapping(node):
             return None
 
-        raw_op = node.get("op") or node.get("combinator") or ""
+        raw_op = node.get("op") or node.get("combinator") or node.get("operator") or ""
         op = str(raw_op).strip().lower()
 
         if op == "pipe":
@@ -358,6 +368,9 @@ class _CFGBuilder:
             sid = str(step.get("id") or f"step_{idx}").strip()
             if not sid:
                 sid = f"step_{idx}"
+            if sid in step_map:
+                self.duplicate_ids.append(sid)
+                continue
             self.add_node(sid)
             self._annotate_step_node(sid, step)
             step_ids.append(sid)
@@ -450,25 +463,26 @@ def _collect_strings(val: Any) -> list[str]:
 
 def _sanitizes_from_tokens(tokens: Iterable[str]) -> int:
     bits = 0
-    for tok in tokens:
-        if "airlock" in tok:
+    for raw_tok in tokens:
+        tok = raw_tok.strip().lower()
+        if tok == "airlock":
             bits |= _BIT_UNTRUSTED | _BIT_PII
-        if "redact" in tok:
+        elif tok == "redact":
             bits |= _BIT_PII
-        if "inject_scan" in tok or "injection" in tok:
+        elif tok == "inject_scan":
             bits |= _BIT_UNTRUSTED
     return bits
 
 
 def _extract_fence_sanitizes(node: Mapping[str, Any]) -> int:
     tokens: list[str] = []
-    for key in ("variant", "guard", "mode", "name", "role", "guards", "checks"):
+    for key in ("variant", "guard", "mode", "role", "guards", "checks"):
         val = node.get(key)
         if val is not None:
             tokens.extend(_collect_strings(val))
     params = node.get("params")
     if _is_mapping(params):
-        for key in ("variant", "guard", "mode", "name", "role", "action", "guards", "checks"):
+        for key in ("variant", "guard", "mode", "role", "action", "guards", "checks"):
             val = params.get(key)
             if val is not None:
                 tokens.extend(_collect_strings(val))
@@ -476,7 +490,8 @@ def _extract_fence_sanitizes(node: Mapping[str, Any]) -> int:
 
 
 def _extract_step_fence_sanitizes(step_id: str, params: Mapping[str, Any]) -> int:
-    tokens: list[str] = [step_id.lower()]
+    del step_id
+    tokens: list[str] = []
     if params:
         for key in ("action", "mode", "guards", "checks", "guard", "variant"):
             val = params.get(key)
@@ -572,6 +587,8 @@ def _classify_sink(node: Mapping[str, Any], *, op: str) -> str | None:
         return "privileged_sink"
 
     # Process invocation sinks
+    if node.get("shell") is True or params.get("shell") is True:
+        return "invoke:process"
     if op == "invoke" and (kind in _PROCESS_KINDS or "argv" in node or (params and "argv" in params)):
         return "invoke:process"
     if kind in _PROCESS_KINDS or op in _PROCESS_KINDS:
@@ -813,7 +830,7 @@ def analyze_manifest_taint(
 
     # Lower algebraic expr tree if present
     expr = manifest_dict.get("expr")
-    if isinstance(expr, Mapping) and (expr.get("op") or expr.get("combinator")):
+    if isinstance(expr, Mapping) and (expr.get("op") or expr.get("combinator") or expr.get("operator")):
         expr_bounds = builder.lower_expr(expr, "expr")
         if expr_bounds is not None:
             builder.add_edge(_ENTRY_NODE, expr_bounds[0])
@@ -865,6 +882,20 @@ def analyze_manifest_taint(
     sinks_checked = tuple(sorted(reachable_sinks))
 
     violations: list[TaintViolation] = []
+    for dup_id in builder.duplicate_ids:
+        violations.append(
+            TaintViolation(
+                code="DUPLICATE_STEP_ID",
+                taint_label=TAINT_UNTRUSTED_EXTERNAL,
+                source_node=dup_id,
+                sink_node=dup_id,
+                sink_kind="structural",
+                counterexample_path=(dup_id,),
+                required_fences=(),
+                message=f"Duplicate step id '{dup_id}' in steps DAG; taint graph is ambiguous.",
+                ifc_axis="integrity",
+            )
+        )
     if reachable_sinks:
         for label, label_bit in (
             (TAINT_UNTRUSTED_EXTERNAL, _BIT_UNTRUSTED),

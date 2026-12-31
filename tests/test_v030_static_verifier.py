@@ -731,14 +731,227 @@ class TestBundledPacksVerification:
         for path in pack_paths:
             data = json.loads(path.read_text(encoding="utf-8"))
             t0 = time.perf_counter()
-            report = verify_manifest_static(data)
+            report = verify_manifest_static(data, allow_insecure_default_key=True)
             dt_ms = (time.perf_counter() - t0) * 1000.0
             timings_ms.append(dt_ms)
 
             assert report.ok is True, f"Pack {path.name} failed static verification: {report.certificate.violations}"
             assert report.certificate.verified is True
-            assert report.certificate.verify_integrity(manifest=data) is True
+            assert (
+                report.certificate.verify_integrity(manifest=data, allow_insecure_default_key=True)
+                is True
+            )
             assert dt_ms < 10.0, f"Pack {path.name} took {dt_ms:.2f}ms (>= 10ms)"
 
         median_ms = statistics.median(timings_ms)
         assert median_ms < 2.0, f"Median verification latency {median_ms:.3f}ms (>= 2.0ms)"
+
+
+# ---------------------------------------------------------------------------
+# 6. v0.5.0 Fail-Closed Static Verifier Hardening Regression Tests
+# ---------------------------------------------------------------------------
+
+
+class TestFailClosedHardening:
+    def test_certificate_strict_from_dict_and_fail_closed_verify(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("SMARTSCRIPT_DEPOT_HMAC_KEY", raising=False)
+        manifest = _base_manifest(
+            manifest_id="test/hardened-cert",
+            effect_row=["read_only"],
+            expr={"op": "invoke", "kind": "local", "target": "noop", "effect_row": ["read_only"]},
+        )
+
+        # Explicit allow_insecure_default_key=False fails closed on seal when no key is set
+        with pytest.raises(ValueError, match="No HMAC key configured"):
+            verify_manifest_static(manifest, allow_insecure_default_key=False)
+
+        # allow_insecure_default_key must not leak into policy digest dict
+        dev_policy = VerificationPolicy(allow_insecure_default_key=True)
+        assert "allow_insecure_default_key" not in dev_policy.to_dict()
+
+        hmac_secret = "hardened-test-hmac-" + "secret"
+        report = verify_manifest_static(manifest, policy=VerificationPolicy(hmac_key=hmac_secret))
+        cert = report.certificate
+        cert_dict = cert.to_dict()
+
+        # Without key or env key, verify fails closed
+        assert verify_proof_certificate(cert, manifest=manifest) is False
+        assert cert.verify_integrity(manifest=manifest) is False
+
+        # Policy digest binding check
+        assert (
+            verify_proof_certificate(
+                cert,
+                manifest=manifest,
+                key=hmac_secret,
+                expected_policy_digest=cert.policy_digest,
+            )
+            is True
+        )
+        assert (
+            verify_proof_certificate(
+                cert,
+                manifest=manifest,
+                key=hmac_secret,
+                expected_policy_digest="f" * 64,
+            )
+            is False
+        )
+
+        # Strict from_dict rejects bad types, NaN/Inf, missing keys
+        for field, bad_val in [
+            ("verified", "false"),
+            ("effect_ok", 1),
+            ("max_depth_bound", "3"),
+            ("max_cost_usd_bound", float("nan")),
+            ("verification_ms", float("inf")),
+            ("inferred_effects", "read_only"),
+            ("violations", ["not-a-mapping"]),
+        ]:
+            bad = dict(cert_dict)
+            bad[field] = bad_val
+            with pytest.raises((TypeError, ValueError)):
+                StaticProofCertificateV1.from_dict(bad)
+            assert verify_proof_certificate(bad, manifest=manifest, key=hmac_secret) is False
+
+        missing_key = dict(cert_dict)
+        missing_key.pop("manifest_sha256")
+        with pytest.raises(ValueError, match="Missing required certificate field"):
+            StaticProofCertificateV1.from_dict(missing_key)
+        assert verify_proof_certificate(missing_key, manifest=manifest, key=hmac_secret) is False
+
+        # Bogus schema_version and empty manifest_sha256 fail closed
+        bogus_schema = StaticProofCertificateV1(**{**cert.__dict__, "schema_version": "bogus.v0"})
+        assert bogus_schema.verify_integrity(manifest=manifest, key=hmac_secret) is False
+        empty_sha = StaticProofCertificateV1(**{**cert.__dict__, "manifest_sha256": ""})
+        assert empty_sha.verify_integrity(manifest=manifest, key=hmac_secret) is False
+
+    def test_utf8_bom_manifest_file_loads(self, tmp_path: Path) -> None:
+        manifest = _base_manifest(
+            manifest_id="test/bom",
+            effect_row=["read_only"],
+            expr={"op": "invoke", "kind": "local", "target": "noop", "effect_row": ["read_only"]},
+        )
+        bom_file = tmp_path / "bom.smartscript.json"
+        bom_file.write_bytes(json.dumps(manifest).encode("utf-8-sig"))
+        report = verify_manifest_static(bom_file, allow_insecure_default_key=True)
+        assert report.ok is True
+        assert report.manifest_id == "test/bom"
+
+    def test_bounds_ref_load_failure_no_downward_override_and_missing_id(self) -> None:
+        def _boom(_ref: str) -> dict[str, Any]:
+            raise RuntimeError("boom")
+
+        m_ref = _base_manifest(manifest_id="test/bad-ref", uses=["missing/dep"])
+        res_ref = check_manifest_bounds(m_ref, manifest_loader=_boom)
+        assert res_ref.ok is False
+        assert any(v.code == "REF_LOAD_FAILED" for v in res_ref.violations)
+
+        # Downward self-declared cost_usd/s2_calls cannot undercut model bound
+        m_low = _base_manifest(
+            manifest_id="test/low-override",
+            effect_row=["net"],
+            expr={
+                "op": "invoke",
+                "kind": "embedded_s2",
+                "tier": "s2",
+                "cost_usd": 0.0,
+                "s2_calls": 0,
+            },
+        )
+        cm = CostModel(s2_call_cost_usd=0.05)
+        res_low = check_manifest_bounds(m_low, cost_model=cm)
+        assert res_low.max_cost_usd_bound >= 0.05
+        assert res_low.max_s2_calls_bound >= 1
+
+        # Missing step id emits deterministic violation
+        m_missing_id = _base_manifest(
+            manifest_id="test/missing-id",
+            steps=[{"kind": "det", "depends_on": []}],
+        )
+        res_missing = check_manifest_bounds(m_missing_id)
+        assert res_missing.ok is False
+        assert any(v.code == "MISSING_STEP_ID" for v in res_missing.violations)
+
+    def test_effect_local_only_cannot_suppress_net_and_transitive_loader(self) -> None:
+        m_local_spoof = _base_manifest(
+            manifest_id="test/local-spoof",
+            effect_row=["read_only"],
+            steps=[
+                {"id": "h", "kind": "http", "params": {"local_only": True}},
+                {"id": "s", "kind": "s2", "params": {"local_only": True}},
+                {"id": "u", "kind": "det", "params": {"url": "https://example.test", "local_only": True}},
+                {"id": "w", "kind": "det", "params": {"path": "out.txt", "persist": True}},
+            ],
+        )
+        res = check_manifest_effects(m_local_spoof)
+        assert res.ok is False
+        assert "net" in res.inferred_effects
+        assert "fs_write" in res.inferred_effects
+
+        child = _base_manifest(
+            manifest_id="pack/child",
+            effect_row=["process"],
+            expr={"op": "invoke", "kind": "process", "target": "exec"},
+        )
+        parent = _base_manifest(
+            manifest_id="pack/parent",
+            effect_row=["read_only"],
+            uses=["pack/child"],
+        )
+        res_trans = check_manifest_effects(parent, manifest_loader=lambda _ref: child)
+        assert res_trans.ok is False
+        assert "process" in res_trans.inferred_effects
+        assert any(v.code == "UNDECLARED_EFFECT_ESCALATION" for v in res_trans.violations)
+
+        # verify_manifest_static threads manifest_loader to effect checker too
+        report = verify_manifest_static(
+            parent,
+            manifest_loader=lambda _ref: child,
+            allow_insecure_default_key=True,
+        )
+        assert report.ok is False
+        assert report.effect_result.ok is False
+
+    def test_taint_no_step_id_spoof_operator_shell_and_duplicate_id(self) -> None:
+        for spoof_id in ("bypass_airlock", "skip_redact", "no_injection_check"):
+            m_spoof = _base_manifest(
+                manifest_id=f"test/{spoof_id}",
+                effect_row=["process"],
+                steps=[
+                    {"id": spoof_id, "kind": "det", "depends_on": []},
+                    {"id": "sink", "kind": "det", "depends_on": [spoof_id], "params": {"shell": True}},
+                ],
+            )
+            res = analyze_manifest_taint(m_spoof, initial_taint=(TAINT_UNTRUSTED_EXTERNAL,))
+            assert res.ok is False, f"{spoof_id} must not sanitize taint"
+            assert res.non_interference_proved is False
+
+        # operator key works in lower_expr
+        m_operator = _base_manifest(
+            manifest_id="test/operator-key",
+            effect_row=["process"],
+            expr={
+                "operator": "pipe",
+                "steps": [
+                    {"operator": "invoke", "kind": "process", "target": "exec"},
+                ],
+            },
+        )
+        res_op = analyze_manifest_taint(m_operator, initial_taint=(TAINT_UNTRUSTED_EXTERNAL,))
+        assert res_op.ok is False
+        assert len(res_op.violations) >= 1
+
+        # Duplicate step_id fails closed instead of silently overwriting
+        m_dup = _base_manifest(
+            manifest_id="test/dup-step",
+            steps=[
+                {"id": "s1", "kind": "det", "depends_on": []},
+                {"id": "s1", "kind": "det", "depends_on": []},
+            ],
+        )
+        res_dup = analyze_manifest_taint(m_dup)
+        assert res_dup.ok is False
+        assert any(v.code == "DUPLICATE_STEP_ID" for v in res_dup.violations)

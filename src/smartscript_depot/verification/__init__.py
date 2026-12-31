@@ -72,6 +72,7 @@ class VerificationPolicy:
     strict_unknown_effects: bool = False
     cost_model: CostModel | None = None
     hmac_key: str | bytes | None = None
+    allow_insecure_default_key: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize policy parameters for canonical digesting (excluding hmac_key)."""
@@ -118,7 +119,7 @@ def _coerce_manifest(
     """Normalize a manifest input into a read-only mapping plus optional file stem."""
     if isinstance(manifest, (Path, str)):
         path = Path(manifest)
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
         if not isinstance(raw, Mapping):
             raise TypeError(f"Expected JSON object in manifest file: {path}")
         return raw, path.stem
@@ -147,17 +148,24 @@ def verify_manifest_static(
     ledger: DoCostLedger | None = None,
     manifest_loader: Callable[[str], Mapping[str, Any] | DagManifest] | None = None,
     issued_at_utc: str | None = None,
+    allow_insecure_default_key: bool | None = None,
 ) -> StaticVerificationReport:
     """Run all static verification passes and seal a ``StaticProofCertificateV1``."""
     start = time.perf_counter()
     manifest_dict, file_stem = _coerce_manifest(manifest)
     manifest_id = _resolve_manifest_id(manifest_dict, file_stem)
     pol = policy or VerificationPolicy()
+    effective_allow_default = (
+        pol.allow_insecure_default_key
+        if allow_insecure_default_key is None
+        else bool(allow_insecure_default_key)
+    )
 
     effect_result = check_manifest_effects(
         manifest_dict,
         allowed_effects=pol.allowed_effects,
         strict_unknown_effects=pol.strict_unknown_effects,
+        manifest_loader=manifest_loader,
     )
     taint_result = analyze_manifest_taint(
         manifest_dict,
@@ -185,6 +193,7 @@ def verify_manifest_static(
         verification_ms=elapsed_ms,
         key=pol.hmac_key,
         issued_at_utc=issued_at_utc,
+        allow_insecure_default_key=effective_allow_default,
     )
     ok = bool(effect_result.ok and taint_result.ok and bounds_result.ok and certificate.verified)
 

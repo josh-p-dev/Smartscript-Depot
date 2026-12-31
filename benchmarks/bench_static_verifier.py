@@ -24,7 +24,10 @@ _SRC_DIR = _REPO_ROOT / "src"
 if _SRC_DIR.is_dir() and str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
-from smartscript_depot.verification import VerificationPolicy, verify_manifest_static
+from smartscript_depot.verification import (
+    VerificationPolicy,
+    verify_manifest_static,
+)
 
 SCHEMA_VERSION = "ssdepot_static_verifier_bench.v1"
 TARGET_P95_MS = 2.0
@@ -167,7 +170,7 @@ def run_benchmarks(iterations: int = 500) -> dict[str, Any]:
 
     bundled_packs = _load_bundled_packs()
     synthetic_manifests = _build_synthetic_manifests()
-    policy = VerificationPolicy()
+    policy = VerificationPolicy(allow_insecure_default_key=True)
 
     # Warmup
     if bundled_packs:
@@ -189,7 +192,9 @@ def run_benchmarks(iterations: int = 500) -> dict[str, Any]:
             bundled_samples_ms.append((t1 - t0) * 1000.0)
 
             ic0 = time.perf_counter()
-            integrity_ok = report.certificate.verify_integrity(manifest=data)
+            integrity_ok = report.certificate.verify_integrity(
+                manifest=data, allow_insecure_default_key=True
+            )
             bundled_integrity_ms.append((time.perf_counter() - ic0) * 1000.0)
 
             if integrity_ok:
@@ -212,7 +217,9 @@ def run_benchmarks(iterations: int = 500) -> dict[str, Any]:
         synth_samples_ms.append((t1 - t0) * 1000.0)
 
         ic0 = time.perf_counter()
-        integrity_ok = report.certificate.verify_integrity(manifest=data)
+        integrity_ok = report.certificate.verify_integrity(
+            manifest=data, allow_insecure_default_key=True
+        )
         synth_integrity_ms.append((time.perf_counter() - ic0) * 1000.0)
 
         if integrity_ok:
@@ -288,7 +295,7 @@ def main(argv: list[str] | None = None) -> int:
         out_path.write_text(rendered + "\n", encoding="utf-8")
 
     print(rendered)
-    return 0
+    return 0 if receipt["overall"]["within_target"] else 1
 
 
 if __name__ == "__main__":

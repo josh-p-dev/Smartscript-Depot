@@ -8,6 +8,7 @@ import os
 import re
 import tempfile
 from collections.abc import Iterator, Mapping, Sequence
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -25,14 +26,17 @@ MAX_AUDIT_DEPTH = 2
 MAX_WAIVER_TTL_HOURS = 24.0
 ROLLBACK_FAILURE_THRESHOLD = 2
 AIRLOCK_SECRET_PREFIXES: tuple[str, ...] = (
-    "sk-", "sk-proj-", "ghp_", "github_pat_", "gho_", "ghu_", "ghs_", "ghr_", "aiza", "akia", "xoxb-", "xoxp-", "xoxa-",
+    "sk-", "sk-proj-", "sk-or-", "jev_", "ghp_", "github_pat_", "gho_", "ghu_", "ghs_", "ghr_", "aiza", "akia", "xoxb-", "xoxp-", "xoxa-",
 )
 AIRLOCK_PATH_MARKERS: tuple[str, ...] = ("c:\\users\\", "c:/users/", "/users/", "/home/")
 _AIRLOCK_SECRET_PREFIXES, _AIRLOCK_PATH_MARKERS = AIRLOCK_SECRET_PREFIXES, AIRLOCK_PATH_MARKERS
+_AUDIT_STACK: ContextVar[tuple[str, ...]] = ContextVar("smartscript_audit_stack", default=())
 _PRIVKEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
 _BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/-]+=*", re.IGNORECASE)
-_SECRET_RE = re.compile(r"(?:sk-proj-|sk-|github_pat_|gh[pousr]_|aiza|akia|xox[bpa]-)[^\s\"'`,;)}\]]*", re.IGNORECASE)
-_HOME_RE = re.compile(r"(?:[a-z]:[\\/]+users[\\/]+|/(?:users|home)/)[^\\/\s\"'`,;)}\]]*", re.IGNORECASE)
+_JEV_SECRET_PAT = r"jev_(?:(?:live|test|sk)_[a-z0-9_-]+|[a-z0-9_]{12,})"
+_SECRET_RE = re.compile(rf"\b(?:sk-proj-|sk-or-|sk-|{_JEV_SECRET_PAT}|github_pat_|gh[pousr]_|aiza|akia|xox[bpa]-)[^\s\"'`,;)}}\]]*", re.IGNORECASE)
+_SECRET_PREFIX_RES = tuple((p, re.compile(rf"\b{_JEV_SECRET_PAT}" if p == "jev_" else rf"\b{re.escape(p)}", re.IGNORECASE)) for p in AIRLOCK_SECRET_PREFIXES)
+_HOME_RE = re.compile(r"(?:[a-z]:[\\/]users[\\/]|/(?:users|home)/)[^\\/\s\"'`,;)}\]]*", re.IGNORECASE)
 _AGENT_NAME_TOKENS = ("agent", "bot", "auto", "llm", "model", "ai", "claude", "gemini", "gpt", "codex")
 _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("ignore_instructions", re.compile(r"ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions", re.IGNORECASE)),
@@ -113,8 +117,8 @@ class AirlockScrubber:
         if isinstance(obj, str):
             low = obj.lower()
             hits = [k for k, r in (("private_key_block", _PRIVKEY_RE), ("bearer_token", _BEARER_RE)) if r.search(obj)]
-            return [*hits, *(f"secret:{p}" for p in AIRLOCK_SECRET_PREFIXES if p in low),
-                    *(f"path:{m}" for m in AIRLOCK_PATH_MARKERS if m in low)]
+            p_hits = [f"path:{m}" for m in AIRLOCK_PATH_MARKERS if m in low] or (["path:drive_home"] if _HOME_RE.search(obj) else [])
+            return [*hits, *(f"secret:{p}" for p, r in _SECRET_PREFIX_RES if r.search(obj)), *p_hits]
         if isinstance(obj, Mapping):
             return [h for k, v in obj.items() for h in (*self.find_violations(k), *self.find_violations(v))]
         if isinstance(obj, (list, tuple, set, frozenset)):
@@ -135,14 +139,11 @@ def check_intelligence_availability(env: Mapping[str, str] | None = None) -> str
 def _parse_iso_utc(raw: Any, field_name: str) -> datetime:
     if not isinstance(raw, str) or not raw.strip():
         _raise(WaiverUnauthorizedError, f"waiver field '{field_name}' must be a non-empty ISO-8601 string")
-    text = raw.strip()
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
+    text = raw.strip().removesuffix("Z") + ("+00:00" if raw.strip().endswith("Z") else "")
     try:
         parsed = datetime.fromisoformat(text)
     except ValueError as exc:
-        msg = f"invalid ISO-8601 timestamp in '{field_name}'"
-        raise WaiverUnauthorizedError(msg) from exc
+        raise WaiverUnauthorizedError(f"invalid ISO-8601 timestamp in '{field_name}'") from exc
     return (parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)).astimezone(UTC)
 def evaluate_waiver(
     waiver: Mapping[str, Any] | None, content: str,
@@ -166,8 +167,9 @@ def evaluate_waiver(
     if ttl <= 0 or ttl > MAX_WAIVER_TTL_HOURS:
         _raise(WaiverUnauthorizedError, f"waiver TTL {ttl:.2f}h out of range (0, {MAX_WAIVER_TTL_HOURS:.1f}]")
     cur = datetime.now(UTC) if now_utc is None else now_utc
-    if (cur if cur.tzinfo else cur.replace(tzinfo=UTC)).astimezone(UTC) > expires_dt:
-        _raise(WaiverUnauthorizedError, "waiver has expired")
+    cur_dt = (cur if cur.tzinfo else cur.replace(tzinfo=UTC)).astimezone(UTC)
+    if issued_dt > cur_dt or cur_dt > expires_dt:
+        _raise(WaiverUnauthorizedError, "waiver issued_utc is in the future" if issued_dt > cur_dt else "waiver has expired")
     return {
         "authorized": True, "countersigner": countersigner, "minted_by": minted_by,
         "issued_utc": issued_dt.isoformat(), "expires_utc": expires_dt.isoformat(),
@@ -226,10 +228,9 @@ class ConstitutionKernel:
         self.pin_path = Path(pin_path) if pin_path is not None else Path(DEFAULT_PIN_FILENAME)
         self.max_depth = int(max_depth)
     def load_pin(self) -> dict[str, Any]:
-        data = json.loads(self.pin_path.read_text(encoding="utf-8"))
+        data = json.loads(self.pin_path.read_text(encoding="utf-8-sig"))
         if not isinstance(data, dict):
-            msg = "pin file must contain a JSON object"
-            raise ConstitutionError("INVALID_PIN", msg)
+            raise ConstitutionError("INVALID_PIN", "pin file must contain a JSON object")
         return data
     def save_pin(self, pin: Mapping[str, Any]) -> None:
         self.pin_path.parent.mkdir(parents=True, exist_ok=True)
@@ -255,24 +256,21 @@ class ConstitutionKernel:
             _raise(NMinus1ViolationError, "auditor_sha and candidate_sha must be non-empty")
         if auditor_sha == candidate_sha:
             _raise(NMinus1ViolationError, "candidate constitution cannot audit itself")
-        if active_sha and auditor_sha != active_sha:
-            _raise(NMinus1ViolationError, "auditor_sha must match active pinned constitution")
+        if not active_sha or auditor_sha != active_sha:
+            _raise(NMinus1ViolationError, "auditor_sha must match non-empty active pinned constitution")
     @contextlib.contextmanager
     def enter_audit_frame(self, target_id: str) -> Iterator[list[str]]:
-        raw = os.environ.get(STACK_ENV_VAR, "").strip()
-        stack = [entry for entry in raw.split(",") if entry] if raw else []
-        if target_id in stack:
+        cur = _AUDIT_STACK.get() or tuple(e for e in os.environ.get(STACK_ENV_VAR, "").strip().split(",") if e)
+        if target_id in cur:
             _raise(CycleDetectedError, f"cyclic audit detected for target '{target_id}'")
-        if len(stack) + 1 > self.max_depth:
-            _raise(CycleDetectedError, f"audit depth {len(stack) + 1} exceeds max_depth={self.max_depth}")
-        os.environ[STACK_ENV_VAR] = ",".join([*stack, target_id])
+        nxt = (*cur, target_id)
+        if len(nxt) > self.max_depth:
+            _raise(CycleDetectedError, f"audit depth {len(nxt)} exceeds max_depth={self.max_depth}")
+        token = _AUDIT_STACK.set(nxt)
         try:
-            yield [*stack, target_id]
+            yield list(nxt)
         finally:
-            if raw:
-                os.environ[STACK_ENV_VAR] = raw
-            else:
-                os.environ.pop(STACK_ENV_VAR, None)
+            _AUDIT_STACK.reset(token)
     def record_live_outcome(self, success: bool) -> dict[str, Any]:
         pin, rolled_back = self.load_pin(), False
         if success:

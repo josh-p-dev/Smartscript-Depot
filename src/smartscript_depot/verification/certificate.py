@@ -8,19 +8,161 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
+import math
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from smartscript_depot.core.dag import DagManifest
-from smartscript_depot.core.verdicts import (
-    canonical_json_dumps,
-    compute_hmac_signature,
-    verify_hmac_signature,
+from smartscript_depot.core.canonical import (
+    DEFAULT_HMAC_KEY,
+    HMAC_KEY_ENV_VAR,
+    sign_hmac,
+    verify_hmac,
 )
+from smartscript_depot.core.dag import DagManifest
+from smartscript_depot.core.verdicts import canonical_json_dumps
 
 CERTIFICATE_SCHEMA_VERSION = "static_proof_certificate.v1"
+
+_REQUIRED_CERT_KEYS: tuple[str, ...] = (
+    "schema_version",
+    "manifest_id",
+    "manifest_sha256",
+    "verified",
+    "verdict",
+    "inferred_effects",
+    "declared_effects",
+    "effect_ok",
+    "taint_ok",
+    "bounds_ok",
+    "max_depth_bound",
+    "max_cost_usd_bound",
+    "max_s2_calls_bound",
+    "policy_digest",
+    "violations",
+    "warnings",
+    "verification_ms",
+    "issued_at_utc",
+    "certificate_sha256",
+    "hmac_signature",
+)
+
+
+def _resolve_cert_hmac_key(
+    key: str | bytes | None,
+    *,
+    allow_insecure_default_key: bool,
+) -> str | bytes:
+    """Resolve HMAC signing/verification key, failing closed when unconfigured."""
+    if key is not None:
+        if isinstance(key, bytes):
+            if not key.strip():
+                raise ValueError("HMAC key must be non-empty")
+            return key
+        if isinstance(key, str):
+            if not key.strip():
+                raise ValueError("HMAC key must be non-empty")
+            return key
+        raise TypeError(f"HMAC key must be str or bytes, got {type(key).__name__}")
+    env_key = os.environ.get(HMAC_KEY_ENV_VAR)
+    if env_key is not None and env_key.strip():
+        return env_key
+    if allow_insecure_default_key:
+        return DEFAULT_HMAC_KEY
+    raise ValueError(
+        f"No HMAC key configured. Pass an explicit key, set {HMAC_KEY_ENV_VAR}, "
+        "or pass allow_insecure_default_key=True."
+    )
+
+
+def _require_bool(data: Mapping[str, Any], name: str) -> bool:
+    val = data[name]
+    if not isinstance(val, bool):
+        raise TypeError(f"Certificate field {name!r} must be bool, got {type(val).__name__}")
+    return val
+
+
+def _require_str(data: Mapping[str, Any], name: str) -> str:
+    val = data[name]
+    if not isinstance(val, str):
+        raise TypeError(f"Certificate field {name!r} must be str, got {type(val).__name__}")
+    return val
+
+
+def _require_int(data: Mapping[str, Any], name: str) -> int:
+    val = data[name]
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise TypeError(f"Certificate field {name!r} must be int, got {type(val).__name__}")
+    return val
+
+
+def _require_finite_float(data: Mapping[str, Any], name: str) -> float:
+    val = data[name]
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise TypeError(f"Certificate field {name!r} must be finite number, got {type(val).__name__}")
+    fval = float(val)
+    if not math.isfinite(fval):
+        raise ValueError(f"Certificate field {name!r} must be finite, got {val!r}")
+    return fval
+
+
+def _require_str_tuple(data: Mapping[str, Any], name: str) -> tuple[str, ...]:
+    val = data[name]
+    if not isinstance(val, (list, tuple)) or isinstance(val, (str, bytes)):
+        raise TypeError(f"Certificate field {name!r} must be list/tuple of str, got {type(val).__name__}")
+    out: list[str] = []
+    for item in val:
+        if not isinstance(item, str):
+            raise TypeError(
+                f"Certificate field {name!r} elements must be str, got {type(item).__name__}"
+            )
+        out.append(item)
+    return tuple(out)
+
+
+def _require_violations_tuple(data: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
+    val = data["violations"]
+    if not isinstance(val, (list, tuple)):
+        raise TypeError(f"Certificate field 'violations' must be list/tuple, got {type(val).__name__}")
+    out: list[dict[str, Any]] = []
+    for item in val:
+        if not isinstance(item, Mapping):
+            raise TypeError(
+                f"Certificate 'violations' elements must be mappings, got {type(item).__name__}"
+            )
+        out.append(dict(item))
+    return tuple(out)
+
+
+def _is_plain_json_tree(value: Any, _depth: int = 0) -> bool:
+    if _depth > 64:
+        return False
+    t = type(value)
+    if t is str or t is int or t is float or t is bool or value is None:
+        return True
+    if t is dict:
+        next_d = _depth + 1
+        return all(type(k) is str and _is_plain_json_tree(v, next_d) for k, v in value.items())
+    if t is list:
+        next_d = _depth + 1
+        return all(_is_plain_json_tree(item, next_d) for item in value)
+    return False
+
+
+def _fast_canonical_bytes(value: Any) -> bytes:
+    """Serialize *value* identically to ``canonical_json_dumps().encode('utf-8')``."""
+    if _is_plain_json_tree(value):
+        return json.dumps(
+            value,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        ).encode("utf-8")
+    return canonical_json_dumps(value).encode("utf-8")
 
 
 def _manifest_to_mapping(manifest: Mapping[str, Any] | DagManifest) -> Mapping[str, Any]:
@@ -31,14 +173,13 @@ def _manifest_to_mapping(manifest: Mapping[str, Any] | DagManifest) -> Mapping[s
 
 def compute_manifest_sha256(manifest: Mapping[str, Any] | DagManifest) -> str:
     """Compute canonical SHA-256 hex digest of a SmartScript manifest."""
-    canonical = canonical_json_dumps(_manifest_to_mapping(manifest))
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return hashlib.sha256(_fast_canonical_bytes(_manifest_to_mapping(manifest))).hexdigest()
 
 
 def compute_policy_digest(policy_dict: Mapping[str, Any] | None) -> str:
     """Compute canonical SHA-256 hex digest of a verification policy dictionary."""
-    canonical = canonical_json_dumps(dict(policy_dict) if policy_dict is not None else {})
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    payload = dict(policy_dict) if policy_dict is not None else {}
+    return hashlib.sha256(_fast_canonical_bytes(payload)).hexdigest()
 
 
 def _get_attr_or_key(obj: Any, name: str, default: Any = None) -> Any:
@@ -116,36 +257,40 @@ class StaticProofCertificateV1:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> StaticProofCertificateV1:
-        """Reconstruct a ``StaticProofCertificateV1`` from a serialized mapping."""
-        raw_declared = data.get("declared_effects")
+        """Reconstruct a ``StaticProofCertificateV1`` from a serialized mapping strictly."""
+        if not isinstance(data, Mapping):
+            raise TypeError(f"Expected Mapping for certificate data, got {type(data).__name__}")
+        missing = [key for key in _REQUIRED_CERT_KEYS if key not in data]
+        if missing:
+            raise ValueError(f"Missing required certificate field(s): {', '.join(missing)}")
+
+        raw_declared = data["declared_effects"]
         declared_effects = (
-            tuple(str(x) for x in raw_declared) if raw_declared is not None else None
+            _require_str_tuple(data, "declared_effects") if raw_declared is not None else None
         )
-        raw_violations = data.get("violations") or ()
-        violations = tuple(_serialize_violation(v) for v in raw_violations)
-        raw_warnings = data.get("warnings") or ()
-        warnings = tuple(str(w) for w in raw_warnings)
+        violations = _require_violations_tuple(data)
+        warnings = _require_str_tuple(data, "warnings")
         return cls(
-            schema_version=str(data.get("schema_version", CERTIFICATE_SCHEMA_VERSION)),
-            manifest_id=str(data.get("manifest_id", "")),
-            manifest_sha256=str(data.get("manifest_sha256", "")),
-            verified=bool(data.get("verified", False)),
-            verdict=str(data.get("verdict", "VIOLATION")),
-            inferred_effects=tuple(str(x) for x in (data.get("inferred_effects") or ())),
+            schema_version=_require_str(data, "schema_version"),
+            manifest_id=_require_str(data, "manifest_id"),
+            manifest_sha256=_require_str(data, "manifest_sha256"),
+            verified=_require_bool(data, "verified"),
+            verdict=_require_str(data, "verdict"),
+            inferred_effects=_require_str_tuple(data, "inferred_effects"),
             declared_effects=declared_effects,
-            effect_ok=bool(data.get("effect_ok", False)),
-            taint_ok=bool(data.get("taint_ok", False)),
-            bounds_ok=bool(data.get("bounds_ok", False)),
-            max_depth_bound=int(data.get("max_depth_bound", 0)),
-            max_cost_usd_bound=float(data.get("max_cost_usd_bound", 0.0)),
-            max_s2_calls_bound=int(data.get("max_s2_calls_bound", 0)),
-            policy_digest=str(data.get("policy_digest", "")),
+            effect_ok=_require_bool(data, "effect_ok"),
+            taint_ok=_require_bool(data, "taint_ok"),
+            bounds_ok=_require_bool(data, "bounds_ok"),
+            max_depth_bound=_require_int(data, "max_depth_bound"),
+            max_cost_usd_bound=_require_finite_float(data, "max_cost_usd_bound"),
+            max_s2_calls_bound=_require_int(data, "max_s2_calls_bound"),
+            policy_digest=_require_str(data, "policy_digest"),
             violations=violations,
             warnings=warnings,
-            verification_ms=float(data.get("verification_ms", 0.0)),
-            issued_at_utc=str(data.get("issued_at_utc", "")),
-            certificate_sha256=str(data.get("certificate_sha256", "")),
-            hmac_signature=str(data.get("hmac_signature", "")),
+            verification_ms=_require_finite_float(data, "verification_ms"),
+            issued_at_utc=_require_str(data, "issued_at_utc"),
+            certificate_sha256=_require_str(data, "certificate_sha256"),
+            hmac_signature=_require_str(data, "hmac_signature"),
         )
 
     def verify_integrity(
@@ -153,19 +298,50 @@ class StaticProofCertificateV1:
         *,
         manifest: Mapping[str, Any] | DagManifest | None = None,
         key: str | bytes | None = None,
+        expected_policy_digest: str | None = None,
+        allow_insecure_default_key: bool = False,
     ) -> bool:
-        """Verify SHA-256 digest, HMAC signature, internal consistency, and optional manifest hash."""
-        if not self.certificate_sha256 or not self.hmac_signature:
+        """Verify schema, digests, HMAC signature, internal consistency, and policy/manifest bindings."""
+        if self.schema_version != CERTIFICATE_SCHEMA_VERSION:
+            return False
+        if (
+            not isinstance(self.manifest_sha256, str)
+            or not self.manifest_sha256
+            or not isinstance(self.certificate_sha256, str)
+            or not self.certificate_sha256
+            or not isinstance(self.hmac_signature, str)
+            or not self.hmac_signature
+        ):
             return False
 
-        unsigned = self.unsigned_payload()
-        expected_sha256 = hashlib.sha256(
-            canonical_json_dumps(unsigned).encode("utf-8")
-        ).hexdigest()
+        if expected_policy_digest is not None:
+            if (
+                not isinstance(expected_policy_digest, str)
+                or not expected_policy_digest
+                or not isinstance(self.policy_digest, str)
+                or not self.policy_digest
+            ):
+                return False
+            if not hmac.compare_digest(expected_policy_digest, self.policy_digest):
+                return False
+
+        try:
+            resolved_key = _resolve_cert_hmac_key(
+                key,
+                allow_insecure_default_key=allow_insecure_default_key,
+            )
+            unsigned = self.unsigned_payload()
+            canonical_bytes = _fast_canonical_bytes(unsigned)
+        except (ValueError, TypeError):
+            return False
+
+        expected_sha256 = hashlib.sha256(canonical_bytes).hexdigest()
         if not hmac.compare_digest(expected_sha256, self.certificate_sha256):
             return False
 
-        if not verify_hmac_signature(unsigned, self.hmac_signature, key=key):
+        if not verify_hmac(
+            canonical_bytes, self.hmac_signature, key=resolved_key, allow_default=False
+        ):
             return False
 
         expected_verified = bool(
@@ -179,7 +355,10 @@ class StaticProofCertificateV1:
             return False
 
         if manifest is not None:
-            expected_manifest_sha = compute_manifest_sha256(manifest)
+            try:
+                expected_manifest_sha = compute_manifest_sha256(manifest)
+            except (ValueError, TypeError):
+                return False
             if not hmac.compare_digest(expected_manifest_sha, self.manifest_sha256):
                 return False
 
@@ -197,8 +376,13 @@ def seal_proof_certificate(
     verification_ms: float = 0.0,
     key: str | bytes | None = None,
     issued_at_utc: str | None = None,
+    allow_insecure_default_key: bool = False,
 ) -> StaticProofCertificateV1:
     """Seal a ``StaticProofCertificateV1`` from effect, taint, and bounds verification results."""
+    resolved_key = _resolve_cert_hmac_key(
+        key,
+        allow_insecure_default_key=allow_insecure_default_key,
+    )
     effect_ok = bool(_get_attr_or_key(effect_result, "ok", False))
     taint_ok = bool(_get_attr_or_key(taint_result, "ok", False))
     bounds_ok = bool(_get_attr_or_key(bounds_result, "ok", False))
@@ -255,8 +439,9 @@ def seal_proof_certificate(
     )
 
     unsigned = draft.unsigned_payload()
-    cert_sha256 = hashlib.sha256(canonical_json_dumps(unsigned).encode("utf-8")).hexdigest()
-    sig = compute_hmac_signature(unsigned, key=key)
+    canonical_bytes = _fast_canonical_bytes(unsigned)
+    cert_sha256 = hashlib.sha256(canonical_bytes).hexdigest()
+    sig = sign_hmac(canonical_bytes, key=resolved_key, allow_default=False)
 
     return StaticProofCertificateV1(
         schema_version=draft.schema_version,
@@ -287,7 +472,20 @@ def verify_proof_certificate(
     *,
     manifest: Mapping[str, Any] | DagManifest | None = None,
     key: str | bytes | None = None,
+    expected_policy_digest: str | None = None,
+    allow_insecure_default_key: bool = False,
 ) -> bool:
-    """Verify a ``StaticProofCertificateV1`` instance or serialized dict."""
-    obj = cert if isinstance(cert, StaticProofCertificateV1) else StaticProofCertificateV1.from_dict(cert)
-    return obj.verify_integrity(manifest=manifest, key=key)
+    """Verify a ``StaticProofCertificateV1`` instance or serialized dict, failing closed."""
+    if isinstance(cert, StaticProofCertificateV1):
+        obj = cert
+    else:
+        try:
+            obj = StaticProofCertificateV1.from_dict(cert)
+        except (ValueError, TypeError):
+            return False
+    return obj.verify_integrity(
+        manifest=manifest,
+        key=key,
+        expected_policy_digest=expected_policy_digest,
+        allow_insecure_default_key=allow_insecure_default_key,
+    )
