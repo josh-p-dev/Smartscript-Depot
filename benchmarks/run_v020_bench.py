@@ -165,7 +165,7 @@ def _run_live_probe(live: bool) -> dict[str, Any]:
         return {"status": "skipped"}
 
     jev_key_set = bool(os.environ.get("JEV_API_KEY", "").strip())
-    jev_base_url_set = bool(os.environ.get("JEV_BASE_URL", "").strip())
+    jev_api_base_set = bool(os.environ.get("JEV_API_BASE", "").strip())
     openrouter_key_set = bool(os.environ.get("OPENROUTER_API_KEY", "").strip())
 
     if not jev_key_set and not openrouter_key_set:
@@ -177,7 +177,7 @@ def _run_live_probe(live: bool) -> dict[str, Any]:
     return {
         "status": "keys_present",
         "jev_configured": jev_key_set,
-        "jev_base_url_set": jev_base_url_set,
+        "jev_api_base_set": jev_api_base_set,
         "openrouter_configured": openrouter_key_set,
         "openrouter_model_hint": "deepseek/deepseek-chat:floor",
     }

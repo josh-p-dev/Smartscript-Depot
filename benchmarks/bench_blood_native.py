@@ -231,6 +231,19 @@ def _bench_persistent_ndjson_ipc(
     return summary
 
 
+def _win_subprocess_kwargs() -> dict[str, Any]:
+    """Return Windows subprocess kwargs to suppress console windows on win32."""
+    if sys.platform != "win32":
+        return {}
+    startupinfo = subprocess.STARTUPINFO()
+    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startupinfo.wShowWindow = subprocess.SW_HIDE
+    return {
+        "creationflags": subprocess.CREATE_NO_WINDOW,
+        "startupinfo": startupinfo,
+    }
+
+
 def _bench_oneshot_subprocess(
     oneshot_iterations: int,
     workloads: list[tuple[str, dict[str, Any]]],
@@ -239,6 +252,7 @@ def _bench_oneshot_subprocess(
     """Benchmark one-shot subprocess spawn overhead via subprocess.run(..., shell=False)."""
     num_workloads = len(workloads)
     cmd = [sys.executable, str(oneshot_script)]
+    win_kwargs = _win_subprocess_kwargs()
 
     # Single untimed warmup to prime OS file-system cache.
     warm_op, warm_payload = workloads[0]
@@ -248,7 +262,10 @@ def _bench_oneshot_subprocess(
         shell=False,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=True,
+        **win_kwargs,
     )
 
     samples_us: list[float] = []
@@ -262,7 +279,10 @@ def _bench_oneshot_subprocess(
             shell=False,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
+            **win_kwargs,
         )
         samples_us.append((time.perf_counter() - t0) * 1_000_000.0)
 

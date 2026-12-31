@@ -7,8 +7,51 @@ on:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.11", "3.12", "3.13"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: "pip"
+
+      - name: Install package with dev extras
+        run: pip install -e ".[dev]"
+
+      - name: Lint
+        run: ruff check src tests
+
+      - name: Strict lint
+        run: ruff check --select E,F,W,I,B,UP,SIM,RUF,BLE,S,PYI,PLR,TRY,PIE,FURB,ISC,FLY src tests
+
+      - name: Security lint (S310)
+        run: ruff check --select S310 src
+
+      - name: Public hygiene check
+        run: python scripts/check_public_hygiene.py
+
+      - name: MCP docs check
+        run: python scripts/generate_mcp_docs.py --check
+
+      - name: Test
+        run: pytest -q
+
+  wheel-smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -19,51 +62,11 @@ jobs:
           python-version: "3.12"
           cache: "pip"
 
-      - name: Install package with dev extras
-        run: pip install -e ".[dev]"
+      - name: Install build
+        run: pip install build
 
-      - name: Lint
-        run: ruff check src tests
+      - name: Build distributions
+        run: python -m build
 
-      - name: Test
-        run: pytest -q
-
-      - name: Public hygiene check
-        run: |
-          python - <<'EOF'
-          import re
-          import subprocess
-          import sys
-
-          host_patterns = [
-              re.compile("C:" + r"\\Users\\", re.IGNORECASE),
-              re.compile("/" + "Users" + "/"),
-              re.compile("D:" + r"\\", re.IGNORECASE),
-          ]
-          secret_patterns = [
-              re.compile(r"\b" + "sk" + r"-[A-Za-z0-9]{16,}"),
-              re.compile(r"\b" + "ghp" + r"_[A-Za-z0-9]{20,}"),
-              re.compile(r"\b" + "AKIA" + r"[0-9A-Z]{16}\b"),
-          ]
-
-          files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
-          failures = []
-          for path in files:
-              if path == ".github/workflows/ci.yml":
-                  continue
-              try:
-                  with open(path, "r", encoding="utf-8") as fh:
-                      text = fh.read()
-              except (UnicodeDecodeError, OSError):
-                  continue
-              for pat in host_patterns + secret_patterns:
-                  if pat.search(text):
-                      failures.append(f"{path}: matched {pat.pattern}")
-
-          if failures:
-              print("Public hygiene check failed:", file=sys.stderr)
-              for f in failures:
-                  print(f"  - {f}", file=sys.stderr)
-              sys.exit(1)
-          print(f"Public hygiene check passed ({len(files)} tracked files scanned).")
-          EOF
+      - name: Verify wheel in isolated venv
+        run: python -c "import importlib.metadata, pathlib, subprocess, sys, tempfile, venv; wheels = list(pathlib.Path('dist').glob('*.whl')); assert len(wheels) == 1, wheels; td = tempfile.TemporaryDirectory(); vdir = pathlib.Path(td.name) / 'venv'; venv.create(vdir, with_pip=True); bindir = vdir / ('Scripts' if sys.platform == 'win32' else 'bin'); py = bindir / ('python.exe' if sys.platform == 'win32' else 'python'); cli = bindir / ('smartscript-depot.exe' if sys.platform == 'win32' else 'smartscript-depot'); subprocess.check_call([str(py), '-m', 'pip', 'install', '--no-deps', str(wheels[0])]); subprocess.check_call([str(cli), '--version']); subprocess.check_call([str(cli), 'doctor']); code = 'import importlib.metadata, importlib.resources; reqs = [r for r in (importlib.metadata.requires(\"smartscript-depot\") or []) if \"extra ==\" not in r]; assert not reqs, reqs; packs = [p.name for p in importlib.resources.files(\"smartscript_depot\").joinpath(\"packs\").iterdir()]; assert packs, \"missing bundled packs\"; print(\"wheel-smoke ok: packs=\" + str(sorted(packs)))'; subprocess.check_call([str(py), '-c', code]); td.cleanup()"
