@@ -4,7 +4,7 @@
     "depot://bases/3gear-core",
     "depot://bases/mixin-constitutional"
   ],
-  "id": "constitution-amend",
+  "id": "constitution/constitution-amend",
   "name": "Constitution Amend Portal",
   "description": "Evaluates proposed constitutional amendments under strict N-1 separation, human-countersigned waiver policy, and cycle protection.",
   "version": "1.0.0",
@@ -49,5 +49,7 @@
       "task": "ratify_or_reject_amendment_proposal",
       "requires_signed_receipt": true
     }
-  }
+  },
+  "schema_version": "smartscript.v2.1",
+  "uri": "depot://constitution/constitution-amend"
 }

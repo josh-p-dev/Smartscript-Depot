@@ -4,15 +4,21 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import sys
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from smartscript_depot import __version__
 from smartscript_depot.bridge.jsonrpc import JsonRpcServer, _local_doctor, _serialize_manifest
+from smartscript_depot.core.dag import topological_sort_steps
 from smartscript_depot.core.executor import DagExecutor
 from smartscript_depot.core.registry import PackNotFoundError, PackRegistry
+
+_SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
 def _emit(data: Any, *, as_json: bool, out: str | None = None) -> None:
@@ -56,7 +62,40 @@ def _build_parser() -> argparse.ArgumentParser:
     run_p = sub.add_parser("run", help="Execute a SmartScript pack URI or file path.")
     run_p.add_argument("target", help="Pack URI (depot://...) or filesystem path.")
     run_p.add_argument("--context", default="{}", help="JSON object passed as execution context.")
+    run_p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Resolve and display the execution plan without running any steps.",
+    )
+    run_p.add_argument(
+        "--trace",
+        action="store_true",
+        help="Include step-by-step execution trace in output.",
+    )
+    run_p.add_argument(
+        "--cassette",
+        default=None,
+        help="Path to a JSONL cassette file for recording/replaying intelligence calls.",
+    )
+    run_p.add_argument(
+        "--cassette-mode",
+        choices=("record", "replay", "auto"),
+        default="auto",
+        help="Cassette mode: record, replay (strict offline), or auto (default).",
+    )
     run_p.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    new_p = sub.add_parser("new", help="Scaffold a new smartscript.v2.1 pack file.")
+    new_p.add_argument("name", help="Pack name (alphanumeric, dots, underscores, hyphens).")
+    new_p.add_argument("--dir", default=".", help="Output directory (default: current directory).")
+    new_p.add_argument("--namespace", default="local", help="Pack namespace (default: local).")
+    new_p.add_argument("--description", default="", help="Optional pack description.")
+    new_p.add_argument("--force", action="store_true", help="Overwrite existing target file.")
+    new_p.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    audit_p = sub.add_parser("audit", help="Run adversarial resilience audit on a SmartScript pack.")
+    audit_p.add_argument("target", help="Pack URI (depot://...) or filesystem path.")
+    audit_p.add_argument("--json", action="store_true", help="Emit JSON output.")
 
     list_p = sub.add_parser("list", help="List available SmartScript packs.")
     list_p.add_argument("--json", action="store_true", help="Emit JSON output.")
@@ -134,6 +173,438 @@ def _cmd_verify(args: argparse.Namespace, registry: PackRegistry) -> int:
     return 0 if report.ok else 1
 
 
+def _validate_safe_ident(value: str, label: str) -> str | None:
+    if not value or value != value.strip():
+        return f"Invalid {label} {value!r}: must be non-empty without leading/trailing whitespace."
+    if ".." in value or "/" in value or "\\" in value:
+        return f"Invalid {label} {value!r}: must not contain '..', '/', or '\\'."
+    if not _SAFE_IDENT_RE.fullmatch(value):
+        return (
+            f"Invalid {label} {value!r}: must start with an alphanumeric character "
+            "and contain only letters, digits, '.', '_', or '-'."
+        )
+    return None
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rendered = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".new-", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(rendered)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _cmd_new(args: argparse.Namespace, _registry: PackRegistry) -> int:
+    name_err = _validate_safe_ident(args.name, "name")
+    if name_err is not None:
+        print(f"Error: {name_err}", file=sys.stderr)
+        return 2
+    ns_err = _validate_safe_ident(args.namespace, "namespace")
+    if ns_err is not None:
+        print(f"Error: {ns_err}", file=sys.stderr)
+        return 2
+
+    target = Path(args.dir) / f"{args.name}.smartscript.json"
+    if target.exists() and not args.force:
+        print(
+            f"Error: Target file already exists: {target}. Use --force to overwrite.",
+            file=sys.stderr,
+        )
+        return 1
+
+    pack_id = f"{args.namespace}.{args.name}"
+    uri = f"depot://{args.namespace}/{args.name}"
+    description = args.description or f"SmartScript pack {pack_id}."
+    manifest: dict[str, Any] = {
+        "schema_version": "smartscript.v2.1",
+        "id": pack_id,
+        "uri": uri,
+        "name": args.name,
+        "version": "0.1.0",
+        "description": description,
+        "effect_row": ["read_only"],
+        "uses": [],
+        "mixins": [],
+        "params": {},
+        "steps": [
+            {
+                "id": "canonicalize_sample",
+                "kind": "det",
+                "params": {
+                    "action": "json_codec",
+                    "mode": "canonicalize",
+                    "payload": {"hello": "smartscript"},
+                },
+            }
+        ],
+        "metadata": {
+            "namespace": args.namespace,
+            "description": description,
+        },
+    }
+    _atomic_write_json(target, manifest)
+
+    payload = {
+        "ok": True,
+        "path": str(target),
+        "uri": uri,
+        "id": pack_id,
+        "name": args.name,
+        "namespace": args.namespace,
+        "schema_version": "smartscript.v2.1",
+    }
+    if args.json:
+        _emit(payload, as_json=True)
+    else:
+        print(f"Created SmartScript pack '{pack_id}' at {target}")
+        print(f"uri: {uri}")
+        print(f"schema_version: {payload['schema_version']}")
+    return 0
+
+
+def _strip_volatile_context(context: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(context, dict):
+        return {}
+    return {k: v for k, v in context.items() if k != "run_id"}
+
+
+def _try_default_router() -> Any:
+    try:
+        from smartscript_depot.config.router import CapabilityRouter  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    try:
+        return CapabilityRouter()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _step_to_dict(step: Any) -> Any:
+    if hasattr(step, "to_dict") and callable(step.to_dict):
+        return step.to_dict()
+    return step
+
+
+class _CassetteRouterAdapter:
+    """Router adapter intercepting S1/S2/HTTP calls through CassetteHarness."""
+
+    def __init__(self, harness: Any, base_router: Any = None, *, cassette_path: str = "") -> None:
+        self._harness = harness
+        self._base_router = base_router
+        self._cassette_path = cassette_path
+        self.misses: list[str] = []
+        self.airlock_errors: list[str] = []
+
+    def _dispatch(
+        self,
+        *,
+        kind: str,
+        target: str,
+        request_payload: Any,
+        live_fn: Callable[[], Any],
+    ) -> Any:
+        from smartscript_depot.testing.cassette import CassetteAirlockError, CassetteMissError
+
+        def _guarded_live() -> Any:
+            if self._harness.mode == "replay":
+                msg = (
+                    f"Replay miss for kind={kind!r} target={target!r} "
+                    f"in cassette {self._cassette_path}"
+                )
+                raise CassetteMissError(msg)
+            return live_fn()
+
+        try:
+            return self._harness.execute(
+                kind=kind,
+                target=target,
+                request_payload=request_payload,
+                live_fn=_guarded_live,
+            )
+        except CassetteMissError as exc:
+            self.misses.append(str(exc))
+            raise
+        except CassetteAirlockError as exc:
+            self.airlock_errors.append(str(exc))
+            raise
+
+    def _call_base(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
+        if self._base_router is None:
+            msg = f"No live router available to handle {method_name}()"
+            raise RuntimeError(msg)
+        method = getattr(self._base_router, method_name, None)
+        if method is None:
+            msg = f"Live router does not implement {method_name}()"
+            raise AttributeError(msg)
+        return method(*args, **kwargs)
+
+    def gate_s1(
+        self,
+        step: Any = None,
+        context: dict[str, Any] | None = None,
+        step_outputs: dict[str, Any] | None = None,
+    ) -> Any:
+        step_id = str(getattr(step, "id", "s1"))
+        req = {
+            "method": "gate_s1",
+            "step": _step_to_dict(step),
+            "context": _strip_volatile_context(context),
+            "step_outputs": dict(step_outputs) if isinstance(step_outputs, dict) else {},
+        }
+        return self._dispatch(
+            kind="jev_s1",
+            target=f"gate_s1:{step_id}",
+            request_payload=req,
+            live_fn=lambda: self._call_base(
+                "gate_s1", step=step, context=context, step_outputs=step_outputs
+            ),
+        )
+
+    def reason_s2(
+        self,
+        step: Any = None,
+        context: dict[str, Any] | None = None,
+        step_outputs: dict[str, Any] | None = None,
+    ) -> Any:
+        step_id = str(getattr(step, "id", "s2"))
+        req = {
+            "method": "reason_s2",
+            "step": _step_to_dict(step),
+            "context": _strip_volatile_context(context),
+            "step_outputs": dict(step_outputs) if isinstance(step_outputs, dict) else {},
+        }
+        return self._dispatch(
+            kind="openrouter",
+            target=f"reason_s2:{step_id}",
+            request_payload=req,
+            live_fn=lambda: self._call_base(
+                "reason_s2", step=step, context=context, step_outputs=step_outputs
+            ),
+        )
+
+    def invoke_s1(
+        self,
+        primitive: Any,
+        prompt: Any,
+        options: dict[str, Any] | None = None,
+        **extra: Any,
+    ) -> Any:
+        req = {
+            "method": "invoke_s1",
+            "primitive": primitive,
+            "prompt": prompt,
+            "options": options,
+            "extra": extra,
+        }
+        return self._dispatch(
+            kind="jev_s1",
+            target=f"invoke_s1:{primitive}",
+            request_payload=req,
+            live_fn=lambda: self._call_base(
+                "invoke_s1", primitive, prompt, options=options, **extra
+            ),
+        )
+
+    def invoke_s2(
+        self,
+        messages: Any,
+        need: str = "reasoning",
+        **extra: Any,
+    ) -> Any:
+        req = {
+            "method": "invoke_s2",
+            "messages": messages,
+            "need": need,
+            "extra": extra,
+        }
+        return self._dispatch(
+            kind="openrouter",
+            target=f"invoke_s2:{need}",
+            request_payload=req,
+            live_fn=lambda: self._call_base("invoke_s2", messages, need=need, **extra),
+        )
+
+    def invoke_http(
+        self,
+        *,
+        url: str = "",
+        route: str = "",
+        payload: Any = None,
+        prompt: str = "",
+        **extra: Any,
+    ) -> Any:
+        target = route or url or "http"
+        req = {
+            "method": "invoke_http",
+            "url": url,
+            "route": route,
+            "payload": payload,
+            "prompt": prompt,
+            "extra": extra,
+        }
+        return self._dispatch(
+            kind="http",
+            target=target,
+            request_payload=req,
+            live_fn=lambda: self._call_base(
+                "invoke_http",
+                url=url,
+                route=route,
+                payload=payload,
+                prompt=prompt,
+                **extra,
+            ),
+        )
+
+    def reason(
+        self,
+        context: dict[str, Any] | None = None,
+        s0_out: Any = None,
+        s1_out: Any = None,
+    ) -> Any:
+        req = {
+            "method": "reason",
+            "context": _strip_volatile_context(context),
+            "s0_out": s0_out,
+            "s1_out": s1_out,
+        }
+        return self._dispatch(
+            kind="openrouter",
+            target="reason",
+            request_payload=req,
+            live_fn=lambda: self._call_base(
+                "reason", context=context, s0_out=s0_out, s1_out=s1_out
+            ),
+        )
+
+
+def _run_dry_run(args: argparse.Namespace, registry: PackRegistry) -> int:
+    from smartscript_depot.core.effects import join_effects, order_effects
+    from smartscript_depot.explain import format_dry_run_plan, infer_effects
+
+    manifest = registry.load_manifest(args.target, resolve_inheritance=True)
+    sorted_steps = topological_sort_steps(manifest.steps)
+    steps_info: list[dict[str, Any]] = []
+    collected_effects: list[tuple[str, ...]] = []
+    for step in sorted_steps:
+        step_dict = step.to_dict()
+        effects = infer_effects(step_dict)
+        collected_effects.append(effects)
+        steps_info.append(
+            {
+                "id": step.id,
+                "kind": step.kind,
+                "ref": step.ref,
+                "depends_on": list(step.depends_on),
+                "effects": list(effects),
+            }
+        )
+    aggregate_effects = list(order_effects(join_effects(*collected_effects)))
+    manifest_dict = manifest.to_dict()
+    script_id = manifest.id or manifest.name or "unnamed"
+    uri = str(manifest_dict.get("uri") or f"depot://{script_id}")
+    has_expr = manifest.expr is not None
+    payload: dict[str, Any] = {
+        "status": "ok",
+        "dry_run": True,
+        "steps_executed": 0,
+        "script_id": script_id,
+        "uri": uri,
+        "uses": list(manifest.uses),
+        "has_expr": has_expr,
+        "steps": steps_info,
+        "plan": {
+            "steps": steps_info,
+            "uses": list(manifest.uses),
+            "has_expr": has_expr,
+            "aggregate_effects": aggregate_effects,
+        },
+        "aggregate_effects": aggregate_effects,
+    }
+    if args.json:
+        _emit(payload, as_json=True)
+    else:
+        print(format_dry_run_plan(manifest_dict, steps_info))
+    return 0
+
+
+def _report_cassette_errors(
+    adapter: _CassetteRouterAdapter,
+    cassette_path: str,
+) -> bool:
+    if adapter.misses:
+        print(
+            f"Error: Cassette replay miss ({cassette_path}): {adapter.misses[0]}",
+            file=sys.stderr,
+        )
+        return True
+    if adapter.airlock_errors:
+        print(
+            f"Error: Cassette airlock violation ({cassette_path}): {adapter.airlock_errors[0]}",
+            file=sys.stderr,
+        )
+        return True
+    return False
+
+
+def _execute_with_optional_cassette(
+    args: argparse.Namespace,
+    registry: PackRegistry,
+    ctx: dict[str, Any],
+) -> tuple[dict[str, Any] | None, int | None]:
+    from smartscript_depot.testing.cassette import (
+        CassetteAirlockError,
+        CassetteHarness,
+        CassetteMissError,
+    )
+
+    adapter: _CassetteRouterAdapter | None = None
+    if args.cassette:
+        harness = CassetteHarness(
+            args.cassette,
+            mode=args.cassette_mode,
+            miss_policy="strict",
+        )
+        base_router = None if args.cassette_mode == "replay" else _try_default_router()
+        adapter = _CassetteRouterAdapter(
+            harness,
+            base_router=base_router,
+            cassette_path=str(args.cassette),
+        )
+        executor = DagExecutor(registry=registry, router=adapter)
+    else:
+        executor = DagExecutor(registry=registry)
+
+    try:
+        receipt = executor.execute(args.target, context=ctx)
+    except CassetteMissError as exc:
+        print(
+            f"Error: Cassette replay miss ({args.cassette}): {exc}",
+            file=sys.stderr,
+        )
+        return None, 1
+    except CassetteAirlockError as exc:
+        print(
+            f"Error: Cassette airlock violation ({args.cassette}): {exc}",
+            file=sys.stderr,
+        )
+        return None, 1
+
+    if adapter is not None and _report_cassette_errors(adapter, str(args.cassette)):
+        return None, 1
+
+    payload = receipt.to_dict() if hasattr(receipt, "to_dict") else receipt
+    return payload, None
+
+
 def _cmd_run(args: argparse.Namespace, registry: PackRegistry) -> int:
     try:
         ctx = json.loads(args.context) if args.context else {}
@@ -144,10 +615,29 @@ def _cmd_run(args: argparse.Namespace, registry: PackRegistry) -> int:
         print("Invalid --context: expected a JSON object", file=sys.stderr)
         return 2
 
-    executor = DagExecutor(registry=registry)
-    receipt = executor.execute(args.target, context=ctx)
-    payload = receipt.to_dict() if hasattr(receipt, "to_dict") else receipt
-    if args.json:
+    if args.dry_run:
+        return _run_dry_run(args, registry)
+
+    payload, err_code = _execute_with_optional_cassette(args, registry, ctx)
+    if err_code is not None or payload is None:
+        return err_code if err_code is not None else 1
+
+    if args.trace:
+        from smartscript_depot.explain import format_execution_trace, trace_to_dict
+
+        if args.json:
+            payload = dict(payload)
+            payload["trace"] = trace_to_dict(payload)
+            _emit(payload, as_json=True)
+        else:
+            print(f"status: {payload.get('status')}")
+            print(f"script_id: {payload.get('script_id')}")
+            print(f"provenance: {payload.get('provenance')}")
+            verdict = payload.get("verdict")
+            if isinstance(verdict, dict):
+                print(f"verdict: {verdict.get('verdict')}")
+            print(format_execution_trace(payload))
+    elif args.json:
         _emit(payload, as_json=True)
     else:
         print(f"status: {payload.get('status')}")
@@ -156,7 +646,7 @@ def _cmd_run(args: argparse.Namespace, registry: PackRegistry) -> int:
         verdict = payload.get("verdict")
         if isinstance(verdict, dict):
             print(f"verdict: {verdict.get('verdict')}")
-    status = payload.get("status") if isinstance(payload, dict) else getattr(receipt, "status", None)
+    status = payload.get("status") if isinstance(payload, dict) else None
     return 0 if status == "ok" else 1
 
 
@@ -181,14 +671,45 @@ def _cmd_inspect(args: argparse.Namespace, registry: PackRegistry) -> int:
 
 
 def _cmd_explain(args: argparse.Namespace, _registry: PackRegistry) -> int:
-    from smartscript_depot.explain import explain_pack
+    from smartscript_depot.explain import explain_pack, explain_pack_dict
 
-    rendered = explain_pack(args.target)
     if args.json:
-        _emit({"target": args.target, "explanation": rendered}, as_json=True)
+        data = dict(explain_pack_dict(args.target))
+        data["target"] = args.target
+        _emit(data, as_json=True)
     else:
-        print(rendered)
+        print(explain_pack(args.target))
     return 0
+
+
+def _cmd_audit(args: argparse.Namespace, registry: PackRegistry) -> int:
+    from smartscript_depot.testing.perturbation import audit_pack_resilience
+
+    receipt = audit_pack_resilience(args.target, registry=registry)
+    if args.json:
+        _emit(receipt.to_dict(), as_json=True)
+        return 0 if receipt.passed else 1
+
+    verdict = "PASS" if receipt.passed else "FAIL"
+    print(f"Audit: {verdict} ({receipt.pack_id})")
+    print(f"stage_graduation_ready: {receipt.stage_graduation_ready}")
+    print("Checks:")
+    for name in (
+        "prompt_injection",
+        "airlock_secret_leak",
+        "offline_fail_closed",
+        "perturbation_stability",
+    ):
+        res = receipt.checks.get(name)
+        status = res.status if res is not None else "UNKNOWN"
+        print(f"  - {name}: {status}")
+    maturity_status = "PASS" if receipt.maturity_valid else "FAIL"
+    print(f"  - maturity: {maturity_status}")
+    if receipt.failures:
+        print("Findings:")
+        for finding in receipt.failures:
+            print(f"  - {finding}")
+    return 0 if receipt.passed else 1
 
 
 def _cmd_serve_rpc(_args: argparse.Namespace, registry: PackRegistry) -> int:
@@ -363,6 +884,8 @@ def _cmd_mcp(_args: argparse.Namespace, _registry: PackRegistry) -> int:
 
 _COMMAND_HANDLERS: dict[str, Callable[[argparse.Namespace, PackRegistry], int]] = {
     "run": _cmd_run,
+    "new": _cmd_new,
+    "audit": _cmd_audit,
     "list": _cmd_list,
     "inspect": _cmd_inspect,
     "explain": _cmd_explain,

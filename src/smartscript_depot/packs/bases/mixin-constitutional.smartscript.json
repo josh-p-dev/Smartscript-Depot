@@ -1,5 +1,5 @@
 {
-  "schema_version": "smartscript.v2",
+  "schema_version": "smartscript.v2.1",
   "id": "bases/mixin-constitutional",
   "name": "mixin-constitutional",
   "version": "0.1.0",
@@ -27,5 +27,6 @@
   "metadata": {
     "role": "mixin",
     "description": "Adds ConstitutionalVerdictV1 alignment checking metadata to the 3-gear pipeline."
-  }
+  },
+  "uri": "depot://bases/mixin-constitutional"
 }

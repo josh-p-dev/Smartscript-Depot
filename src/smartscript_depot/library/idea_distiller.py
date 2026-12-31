@@ -338,7 +338,7 @@ class IdeaDistillerSmartScript(SmartScript):
             expiry=None,
             reason=(
                 "S0 deterministic distillation with optional local-only "
-                "depot://context/descend vault linking (effects: read_only)."
+                "vault linking (effects: read_only)."
             ),
         )
 
@@ -611,7 +611,7 @@ class IdeaDistillerSmartScript(SmartScript):
         """Preserve verbatim text while extracting atomic concept nodes and graph links.
 
         When ``vault_root`` (or ``obsidian_vault_root`` / ``context_vault_root``) is
-        provided, invokes ``depot://context/descend`` under a ``local_only`` fence to
+        provided, runs local-only vault linking under a ``local_only`` fence to
         discover overlapping notes inside granted scopes, inject ``[[wikilinks]]``,
         and flag potential duplicates without mutating vault files.
         """

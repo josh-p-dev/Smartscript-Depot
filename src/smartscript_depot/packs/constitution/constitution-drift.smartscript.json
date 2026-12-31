@@ -4,7 +4,7 @@
     "depot://bases/3gear-core",
     "depot://bases/mixin-constitutional"
   ],
-  "id": "constitution-drift",
+  "id": "constitution/constitution-drift",
   "name": "Constitution Drift Portal",
   "description": "Detects semantic and structural drift between live depot packs/code and the active pinned constitution over time.",
   "version": "1.0.0",
@@ -47,5 +47,7 @@
       "task": "adjudicate_remediation_or_rollback",
       "requires_signed_receipt": true
     }
-  }
+  },
+  "schema_version": "smartscript.v2.1",
+  "uri": "depot://constitution/constitution-drift"
 }

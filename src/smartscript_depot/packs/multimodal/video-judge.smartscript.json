@@ -1,10 +1,16 @@
 {
-  "schema_version": "smartscript.v2",
-  "id": "depot://multimodal/video-judge",
+  "schema_version": "smartscript.v2.1",
+  "id": "multimodal/video-judge",
   "name": "video-judge",
   "version": "0.2.0",
   "ability": "multimodal.video_judge",
-  "maturity": "beta",
+  "maturity": {
+    "stage": 1,
+    "provenance": "live_execution",
+    "fallback_ref": "depot://multimodal/video-judge",
+    "usage_count": 0,
+    "reason": "beta"
+  },
   "expr": {
     "engine": "smartscript.expr.v1",
     "allow": [
@@ -44,5 +50,6 @@
   "metadata": {
     "description": "Video-capable judge adapter supporting HTTP OpenAI-compatible backends (with OpenRouter price-floor routing) and shell-free local CLI backends. Rejects still-only Jev/TypeSafe S1 providers.",
     "modality": "video"
-  }
+  },
+  "uri": "depot://multimodal/video-judge"
 }

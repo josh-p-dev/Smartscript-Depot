@@ -613,12 +613,12 @@ def test_multimodal_v2_1_ir_packs_load_and_toposort(pack_filename: str) -> None:
     assert pack_path.is_file()
 
     raw = json.loads(pack_path.read_text(encoding="utf-8"))
-    assert raw["schema_version"] == "smartscript.v2"
+    assert raw["schema_version"] == "smartscript.v2.1"
     assert raw.get("maturity")
     assert "expr" in raw and isinstance(raw["expr"], dict)
 
     manifest = DagManifest.from_dict(raw)
-    assert manifest.schema_version == "smartscript.v2"
+    assert manifest.schema_version == "smartscript.v2.1"
     assert len(manifest.steps) > 0
 
     ordered = topological_sort_steps(manifest.steps)
