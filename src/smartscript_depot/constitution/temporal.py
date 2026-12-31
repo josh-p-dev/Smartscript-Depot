@@ -112,6 +112,10 @@ class MechanismBindingV2:
             raise TemporalConstitutionError(
                 f"Binding {self.binding_id!r} references unknown axiom_id {self.axiom_id!r}"
             )
+        if self.live_fire_count < 0:
+            raise TemporalConstitutionError(
+                f"Binding {self.binding_id!r} live_fire_count must be non-negative, got {self.live_fire_count!r}"
+            )
 
         expiry_dt = _parse_iso_utc(self.expiry_utc, "expiry_utc")
         if self.created_utc is not None:
@@ -119,6 +123,10 @@ class MechanismBindingV2:
         else:
             ref_dt = _normalize_utc(now_utc) if now_utc is not None else datetime.now(UTC)
 
+        if expiry_dt <= ref_dt:
+            raise TemporalConstitutionError(
+                f"Binding {self.binding_id!r} expiry_utc must be after reference time"
+            )
         if expiry_dt - ref_dt > timedelta(days=MAX_BINDING_TTL_DAYS):
             raise TemporalConstitutionError(
                 f"Binding {self.binding_id!r} TTL exceeds {MAX_BINDING_TTL_DAYS} days"

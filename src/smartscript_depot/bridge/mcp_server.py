@@ -696,10 +696,13 @@ class McpServer:
         uri = args.get("uri") or args.get("target")
         manifest = args.get("manifest")
         if isinstance(uri, str) and uri.strip():
-            path = self.registry.resolve_uri(uri.strip())
-            parsed = json.loads(path.read_text(encoding="utf-8"))
+            uri_str = uri.strip()
+            if uri_str.startswith("depot://"):
+                return self.registry.load_manifest(uri_str, resolve_inheritance=True).to_dict()
+            path = self.registry.resolve_uri(uri_str)
+            parsed = json.loads(path.read_text(encoding="utf-8-sig"))
             if not isinstance(parsed, dict):
-                msg = f"Pack '{uri.strip()}' did not resolve to a JSON object"
+                msg = f"Pack '{uri_str}' did not resolve to a JSON object"
                 raise TypeError(msg)
             return parsed
         if isinstance(manifest, dict):
@@ -786,23 +789,36 @@ class McpServer:
             verify_manifest_static,
         )
 
-        source = self._resolve_manifest_arg(args, tool_name="depot_verify")
-        raw_effects = args.get("allowed_effects")
-        allowed_effects = (
-            tuple(_require_str_list(raw_effects, "allowed_effects"))
-            if raw_effects is not None
-            else None
-        )
-        raw_cost = args.get("max_cost_usd")
-        max_cost_usd = float(raw_cost) if raw_cost is not None else None
-        max_depth = int(args.get("max_depth", 32))
+        def _loader(uri: str) -> Any:
+            return self.registry.load_manifest(uri, resolve_inheritance=True)
 
-        policy = VerificationPolicy(
-            allowed_effects=allowed_effects,
-            max_cost_usd=max_cost_usd,
-            max_depth=max_depth,
-        )
-        report = verify_manifest_static(source, policy=policy)
+        try:
+            source = self._resolve_manifest_arg(args, tool_name="depot_verify")
+            raw_effects = args.get("allowed_effects")
+            allowed_effects = (
+                tuple(_require_str_list(raw_effects, "allowed_effects"))
+                if raw_effects is not None
+                else None
+            )
+            raw_cost = args.get("max_cost_usd")
+            max_cost_usd = float(raw_cost) if raw_cost is not None else None
+            max_depth = int(args.get("max_depth", 32))
+
+            policy = VerificationPolicy(
+                allowed_effects=allowed_effects,
+                max_cost_usd=max_cost_usd,
+                max_depth=max_depth,
+                allow_insecure_default_key=True,
+            )
+            report = verify_manifest_static(
+                source,
+                policy=policy,
+                manifest_loader=_loader,
+            )
+        except (AirlockViolationError, ConfigSecretLeakError):
+            raise
+        except (ValueError, TypeError, OSError) as exc:
+            return {"ok": False, "error": _safe_error_text(exc)}
         return report.to_dict()
 
 

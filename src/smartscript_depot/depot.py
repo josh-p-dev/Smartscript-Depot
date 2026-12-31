@@ -302,6 +302,8 @@ class Depot:
         max_depth: int = 32,
         max_s2_calls: int | None = None,
         initial_taint: Sequence[str] | None = None,
+        hmac_key: str | bytes | None = None,
+        allow_insecure_default_key: bool = True,
     ) -> StaticVerificationReport:
         """Run static effect, taint, and bounds verification on a target."""
         from smartscript_depot.verification import (
@@ -320,6 +322,8 @@ class Depot:
             max_depth=max_depth,
             max_cost_usd=max_cost_usd,
             max_s2_calls=max_s2_calls,
+            hmac_key=hmac_key,
+            allow_insecure_default_key=allow_insecure_default_key,
         )
 
         if self._is_comb(target):

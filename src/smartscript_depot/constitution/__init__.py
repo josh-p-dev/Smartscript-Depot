@@ -48,16 +48,12 @@ __all__ = [
     "diff_substrate_manifests",
 ]
 
-try:
-    from . import kernel as _kernel
-except ModuleNotFoundError:
-    _kernel = None
+from . import kernel as _kernel
 
-if _kernel is not None:
-    _kernel_exports = list(getattr(_kernel, "__all__", ()))
-    if not _kernel_exports:
-        _kernel_exports = [name for name in dir(_kernel) if not name.startswith("_")]
-    for _name in _kernel_exports:
-        globals()[_name] = getattr(_kernel, _name)
-        if _name not in __all__:
-            __all__.append(_name)
+_kernel_exports = list(getattr(_kernel, "__all__", ()))
+if not _kernel_exports:
+    _kernel_exports = [name for name in dir(_kernel) if not name.startswith("_")]
+for _name in _kernel_exports:
+    globals()[_name] = getattr(_kernel, _name)
+    if _name not in __all__:
+        __all__.append(_name)

@@ -225,9 +225,27 @@ def _resolve_ref(
 
     try:
         loaded = state.manifest_loader(clean_ref)
-    except (KeyError, LookupError, ValueError, TypeError, OSError, RuntimeError):
+    except (KeyError, LookupError, ValueError, TypeError, OSError, RuntimeError) as exc:
+        state.violations.append(
+            BoundsViolation(
+                code="REF_LOAD_FAILED",
+                node_path=node_path,
+                measured=clean_ref,
+                limit="resolvable manifest ref",
+                message=f"Failed to load referenced manifest {clean_ref!r}: {exc}",
+            )
+        )
         return (0.0, 0, 0)
     if loaded is None:
+        state.violations.append(
+            BoundsViolation(
+                code="REF_LOAD_FAILED",
+                node_path=node_path,
+                measured=clean_ref,
+                limit="resolvable manifest ref",
+                message=f"Referenced manifest {clean_ref!r} resolved to None",
+            )
+        )
         return (0.0, 0, 0)
 
     child_dict = _as_dict(loaded)
@@ -322,11 +340,15 @@ def _leaf_cost_and_s2(node: Mapping[str, Any], op: str, cost_model: CostModel) -
     explicit_cost = node.get("cost_usd")
     if explicit_cost is None:
         explicit_cost = node.get("max_cost_usd")
-    cost = float(explicit_cost) if _is_valid_nonneg_float(explicit_cost) else default_cost
+    cost = (
+        max(default_cost, float(explicit_cost))
+        if _is_valid_nonneg_float(explicit_cost)
+        else default_cost
+    )
 
     explicit_s2 = node.get("s2_calls")
     if isinstance(explicit_s2, int) and not isinstance(explicit_s2, bool) and explicit_s2 >= 0:
-        s2_calls = int(explicit_s2)
+        s2_calls = max(default_s2, int(explicit_s2))
     else:
         s2_calls = default_s2
 
@@ -509,9 +531,19 @@ def _eval_steps(
     for idx, raw_step in enumerate(steps):
         if not isinstance(raw_step, Mapping):
             continue
-        step_id = str(raw_step.get("id") or "").strip()
+        raw_id = raw_step.get("id")
+        step_id = raw_id.strip() if isinstance(raw_id, str) else ""
         if not step_id:
-            continue
+            step_id = f"__missing_id_{idx}"
+            state.violations.append(
+                BoundsViolation(
+                    code="MISSING_STEP_ID",
+                    node_path=f"{path_prefix}.steps[{idx}]",
+                    measured=raw_id,
+                    limit="non-empty unique step id",
+                    message=f"Step at index {idx} is missing a non-empty string id",
+                )
+            )
         if step_id in step_map:
             state.violations.append(
                 BoundsViolation(

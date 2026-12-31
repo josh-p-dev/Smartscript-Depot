@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import sys
+import threading
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -225,6 +227,30 @@ class TestFM02CycleAndDepthBounds:
         with kernel.enter_audit_frame("pack-b"):
             assert True
 
+    def test_audit_stack_uses_contextvar_without_mutating_env_and_isolates_threads(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        kernel = ConstitutionKernel(pin_path=tmp_path / "active_constitution.pin.json")
+        kernel.init_pin(active_sha256="a" * 64)
+        monkeypatch.delenv(STACK_ENV_VAR, raising=False)
+        errors: list[BaseException] = []
+
+        def _worker() -> None:
+            try:
+                with kernel.enter_audit_frame("pack-shared") as stack:
+                    assert stack == ["pack-shared"]
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        with kernel.enter_audit_frame("pack-shared") as outer:
+            assert outer == ["pack-shared"]
+            assert STACK_ENV_VAR not in os.environ
+            thread = threading.Thread(target=_worker)
+            thread.start()
+            thread.join(timeout=5.0)
+        assert not errors
+        assert STACK_ENV_VAR not in os.environ
+
 
 # ---------------------------------------------------------------------------
 # FM-03: N-1 auditor law & 2-failure automatic rollback
@@ -250,6 +276,20 @@ class TestFM03NMinus1AndAutoRollback:
 
         with pytest.raises(NMinus1ViolationError):
             kernel.assert_n_minus_1_auditor(auditor_sha=stale, candidate_sha=candidate)
+
+    def test_empty_pinned_active_sha_fails_closed(self, tmp_path: Path) -> None:
+        kernel = ConstitutionKernel(pin_path=tmp_path / "active_constitution.pin.json")
+        kernel.init_pin(active_sha256="")
+
+        with pytest.raises(NMinus1ViolationError):
+            kernel.assert_n_minus_1_auditor(auditor_sha="1" * 64, candidate_sha="2" * 64)
+
+    def test_load_pin_tolerates_utf8_bom(self, tmp_path: Path) -> None:
+        pin_file = tmp_path / "active_constitution.pin.json"
+        payload = json.dumps({"active_sha256": "a" * 64, "previous_sha256": ""})
+        pin_file.write_bytes(b"\xef\xbb\xbf" + payload.encode("utf-8"))
+        kernel = ConstitutionKernel(pin_path=pin_file)
+        assert kernel.load_pin()["active_sha256"] == "a" * 64
 
     def test_active_auditor_allowed_for_distinct_candidate(self, tmp_path: Path) -> None:
         active = "1" * 64
@@ -328,6 +368,25 @@ class TestFM06AvailabilityAndAirlock:
     def test_airlock_allows_clean_text(self) -> None:
         clean = "Verify invariant alignment using relative module src/smartscript_depot/constitution/kernel.py"
         check_airlock(clean)
+
+    def test_airlock_ignores_task_ask_risk_hyphens_and_catches_sk_or_jev_and_drive_paths(self) -> None:
+        benign = "task-123 ask-owner risk-level jev_s1 jev_hosted JEV_API_KEY"
+        check_airlock(benign)
+        from smartscript_depot.constitution.kernel import AirlockScrubber
+
+        scrubber = AirlockScrubber()
+        assert scrubber.scrub_text(benign) == benign
+        assert scrubber.find_violations(benign) == []
+
+        for bad in (
+            "key=" + "sk" + "-or-v1-abc123",
+            "tok=" + "jev" + "_secret123456",
+            "dir=" + "D:\\" + "Users\\example\\file.txt",
+        ):
+            assert scrubber.find_violations(bad), f"Expected violation for {bad!r}"
+            assert scrubber.scrub_text(bad) != bad
+            with pytest.raises(AirlockViolationError):
+                check_airlock(bad)
 
 
 # ---------------------------------------------------------------------------
@@ -432,6 +491,14 @@ class TestFM09TemporalAndSubstrate:
         too_long = _make_valid_binding(binding_id="B-TOO-LONG", expiry_days=91.0)
         with pytest.raises(TemporalConstitutionError):
             too_long.validate()
+
+        expired = _make_valid_binding(binding_id="B-EXPIRED", expiry_days=-1.0)
+        with pytest.raises(TemporalConstitutionError):
+            expired.validate()
+
+        neg_fire = _make_valid_binding(binding_id="B-NEG-FIRE", live_fire_count=-1)
+        with pytest.raises(TemporalConstitutionError):
+            neg_fire.validate()
 
     def test_temporal_constitution_rejects_unknown_axiom_and_duplicates(self) -> None:
         axiom = _make_valid_axiom("AX-1")
@@ -544,6 +611,25 @@ class TestFM09TemporalAndSubstrate:
         assert isinstance(captured, SubstrateManifestV1)
         assert len(captured.manifest_sha256) == 64
 
+    def test_substrate_rejects_nan_and_forged_manifest_digest(self) -> None:
+        with pytest.raises(ValueError, match=r"NaN|Out of range"):
+            capture_substrate_manifest(
+                models={"s1": "tier-fast"},
+                latency_p95_ms={"s1": float("nan")},
+                cost_per_1m_usd={"s1": 0.01},
+            )
+
+        prev = _make_manifest(models={"s1": "tier-a"})
+        forged_curr = SubstrateManifestV1(
+            models={"s1": "tier-b"},
+            latency_p95_ms=prev.latency_p95_ms,
+            cost_per_1m_usd=prev.cost_per_1m_usd,
+            effective_organs=prev.effective_organs,
+            manifest_sha256=prev.manifest_sha256,
+        )
+        with pytest.raises(ValueError, match="manifest_sha256"):
+            diff_substrate_manifests(prev, forged_curr)
+
 
 # ---------------------------------------------------------------------------
 # FM-10: Waiver authorization & anti-bypass checks
@@ -608,6 +694,20 @@ class TestFM10WaiverAuthorization:
         }
         result = evaluate_waiver(waiver=valid_waiver, content="clean content")
         assert result["authorized"] is True
+
+    def test_rejects_future_dated_waiver_issued_utc(self) -> None:
+        future_waiver = {
+            "waiver_id": "W-FUTURE",
+            "minted_by": "alice",
+            "human_countersigned": True,
+            "countersigner": "bob",
+            "reason": "Future issued timestamp",
+            "issued_utc": _utc_iso(offset_hours=2),
+            "expires_utc": _utc_iso(offset_hours=6),
+        }
+        with pytest.raises(WaiverUnauthorizedError) as exc_info:
+            evaluate_waiver(waiver=future_waiver, content="clean content")
+        assert exc_info.value.code == "WAIVER_UNAUTHORIZED"
 
 
 # ---------------------------------------------------------------------------

@@ -7,7 +7,7 @@ static verification of ``smartscript.v2`` and ``smartscript.v2.1`` manifests.
 from __future__ import annotations
 
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -563,15 +563,10 @@ def _infer_step_effects(
 ) -> frozenset[str]:
     kind = str(step.get("kind", "det")).strip().lower()
     params = step.get("params") if isinstance(step.get("params"), Mapping) else {}
-    local_only = (
-        params.get("local_only") is True
-        or str(params.get("processing", "")).strip().lower() == "local_only"
-    )
 
     step_effects: set[str] = {"read_only"}
     if kind in _STEP_NET_KINDS:
-        if not local_only:
-            step_effects.add("net")
+        step_effects.add("net")
     elif kind in _STEP_PROCESS_KINDS:
         step_effects.add("process")
     elif kind in _STEP_FS_WRITE_KINDS:
@@ -590,8 +585,10 @@ def _infer_step_effects(
         )
         if params.get("shell") is True or params.get("argv"):
             step_effects.add("process")
-        if params.get("url") and not local_only:
+        if params.get("url"):
             step_effects.add("net")
+        if (params.get("path") or params.get("file_path")) and params.get("persist") is True:
+            step_effects.add("fs_write")
         if params.get("secret_key") or params.get("secret_ref") or params.get("secret") is True:
             step_effects.add("secret_access")
 
@@ -606,25 +603,29 @@ def _infer_step_effects(
     return row
 
 
-def check_manifest_effects(
-    manifest: Mapping[str, Any] | DagManifest,
+def _normalize_ref_list(raw: Any) -> list[str]:
+    if isinstance(raw, str) and raw.strip():
+        return [raw.strip()]
+    if isinstance(raw, list):
+        return [item.strip() for item in raw if isinstance(item, str) and item.strip()]
+    return []
+
+
+def _collect_manifest_direct_effects(
+    data: Mapping[str, Any],
     *,
-    allowed_effects: Iterable[str] | None = None,
-    strict_unknown_effects: bool = False,
-) -> EffectCheckResult:
-    """Infer and subtype-check algebraic effects for a SmartScript manifest."""
-    start = time.perf_counter()
-    data: Mapping[str, Any] = manifest.to_dict() if isinstance(manifest, DagManifest) else manifest
-
-    node_effects: dict[str, tuple[str, ...]] = {}
-    violations: list[EffectViolation] = []
+    path_prefix: str,
+    strict_unknown_effects: bool,
+    node_effects: dict[str, tuple[str, ...]],
+    violations: list[EffectViolation],
+) -> list[frozenset[str]]:
     inferred_parts: list[frozenset[str]] = []
-
     expr = data.get("expr")
     if isinstance(expr, Mapping):
+        expr_path = "expr" if not path_prefix else f"{path_prefix}.expr"
         expr_row, expr_nodes, expr_violations = infer_expr_effects(
             expr,
-            path="expr",
+            path=expr_path,
             strict_unknown_effects=strict_unknown_effects,
         )
         inferred_parts.append(expr_row)
@@ -636,7 +637,9 @@ def check_manifest_effects(
         for idx, step in enumerate(steps):
             if isinstance(step, Mapping):
                 step_id = str(step.get("id") or idx)
-                step_path = f"steps[{step_id}]"
+                step_path = (
+                    f"steps[{step_id}]" if not path_prefix else f"{path_prefix}.steps[{step_id}]"
+                )
                 step_row = _infer_step_effects(
                     step,
                     path=step_path,
@@ -645,6 +648,118 @@ def check_manifest_effects(
                     violations=violations,
                 )
                 inferred_parts.append(step_row)
+    return inferred_parts
+
+
+def _inspect_transitive_effects(
+    data: Mapping[str, Any],
+    *,
+    manifest_loader: Callable[[str], Mapping[str, Any] | DagManifest],
+    active_stack: tuple[str, ...],
+    strict_unknown_effects: bool,
+    node_effects: dict[str, tuple[str, ...]],
+    violations: list[EffectViolation],
+) -> list[frozenset[str]]:
+    parts: list[frozenset[str]] = []
+    refs = [*_normalize_ref_list(data.get("extends")), *_normalize_ref_list(data.get("uses"))]
+    for ref in refs:
+        if ref in active_stack:
+            cycle = (*active_stack[active_stack.index(ref) :], ref)
+            violations.append(
+                EffectViolation(
+                    code="EFFECT_REF_CYCLE",
+                    node_path=f"ref:{ref}",
+                    inferred_effects=(),
+                    allowed_effects=(),
+                    escalated_effects=(),
+                    message=f"Cycle detected while inspecting transitive effects: {' -> '.join(cycle)}",
+                )
+            )
+            continue
+        try:
+            loaded = manifest_loader(ref)
+        except (KeyError, LookupError, ValueError, TypeError, OSError, RuntimeError) as exc:
+            violations.append(
+                EffectViolation(
+                    code="REF_LOAD_FAILED",
+                    node_path=f"ref:{ref}",
+                    inferred_effects=(),
+                    allowed_effects=(),
+                    escalated_effects=(),
+                    message=f"Failed to load referenced manifest {ref!r} for effect checking: {exc}",
+                )
+            )
+            continue
+        if loaded is None:
+            violations.append(
+                EffectViolation(
+                    code="REF_LOAD_FAILED",
+                    node_path=f"ref:{ref}",
+                    inferred_effects=(),
+                    allowed_effects=(),
+                    escalated_effects=(),
+                    message=f"Referenced manifest {ref!r} resolved to None during effect checking",
+                )
+            )
+            continue
+        ref_data: Mapping[str, Any] = loaded.to_dict() if isinstance(loaded, DagManifest) else loaded
+        ref_parts = _collect_manifest_direct_effects(
+            ref_data,
+            path_prefix=f"ref:{ref}",
+            strict_unknown_effects=strict_unknown_effects,
+            node_effects=node_effects,
+            violations=violations,
+        )
+        ref_parts.extend(
+            _inspect_transitive_effects(
+                ref_data,
+                manifest_loader=manifest_loader,
+                active_stack=(*active_stack, ref),
+                strict_unknown_effects=strict_unknown_effects,
+                node_effects=node_effects,
+                violations=violations,
+            )
+        )
+        ref_row = join_effects(*ref_parts) if ref_parts else frozenset({"read_only"})
+        node_effects[f"ref:{ref}"] = _sorted_effects(ref_row)
+        parts.append(ref_row)
+    return parts
+
+
+def check_manifest_effects(
+    manifest: Mapping[str, Any] | DagManifest,
+    *,
+    allowed_effects: Iterable[str] | None = None,
+    strict_unknown_effects: bool = False,
+    manifest_loader: Callable[[str], Mapping[str, Any] | DagManifest] | None = None,
+) -> EffectCheckResult:
+    """Infer and subtype-check algebraic effects for a SmartScript manifest."""
+    start = time.perf_counter()
+    data: Mapping[str, Any] = manifest.to_dict() if isinstance(manifest, DagManifest) else manifest
+
+    node_effects: dict[str, tuple[str, ...]] = {}
+    violations: list[EffectViolation] = []
+    inferred_parts = _collect_manifest_direct_effects(
+        data,
+        path_prefix="",
+        strict_unknown_effects=strict_unknown_effects,
+        node_effects=node_effects,
+        violations=violations,
+    )
+
+    if manifest_loader is not None:
+        primary_id = str(data.get("id") or data.get("uri") or "").strip()
+        active_stack = (primary_id,) if primary_id else ()
+        inferred_parts.extend(
+            _inspect_transitive_effects(
+                data,
+                manifest_loader=manifest_loader,
+                active_stack=active_stack,
+                strict_unknown_effects=strict_unknown_effects,
+                node_effects=node_effects,
+                violations=violations,
+            )
+        )
 
     inferred_row = join_effects(*inferred_parts) if inferred_parts else frozenset({"read_only"})
 
