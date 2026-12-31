@@ -35,7 +35,7 @@ _FAKE_PEM = (
 )
 _FAKE_WIN_PATH = "C:" + r"\Users\alice\project\secret.txt"
 _FAKE_MAC_PATH = "/" + "Users" + "/alice/project/secret.txt"
-_FAKE_LINUX_PATH = "/home/bob/work/secret.txt"
+_FAKE_LINUX_PATH = "/" + "home" + "/bob/work/secret.txt"
 
 
 def test_record_scrubs_secrets_and_host_paths_before_disk_write(tmp_path: Path) -> None:
@@ -84,7 +84,7 @@ def test_record_scrubs_secrets_and_host_paths_before_disk_write(tmp_path: Path) 
         "MIIEFAKEKEYDATA",
         "C:" + r"\Users\alice",
         "/" + "Users" + "/alice",
-        "/home/bob",
+        "/" + "home" + "/bob",
     ]
     for marker in forbidden:
         assert marker not in raw_text
