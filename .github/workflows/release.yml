@@ -1,0 +1,58 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: python -m pip install -e ".[dev]"
+
+      - name: Public hygiene check
+        run: python scripts/check_public_hygiene.py
+
+      - name: Lint
+        run: ruff check src tests
+
+      - name: Strict lint
+        run: ruff check --select E,F,W,I,B,UP,SIM,RUF,BLE,S,PYI,PLR,TRY,PIE,FURB,ISC,FLY src tests
+
+      - name: Security lint (S310)
+        run: ruff check --select S310 src
+
+      - name: MCP docs check
+        run: python scripts/generate_mcp_docs.py --check
+
+      - name: Test
+        run: pytest -q
+
+      - name: Build, checksum, verify & smoke test release assets
+        run: python scripts/release_assets.py --all --dist-dir dist
+
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" dist/*.whl dist/*.tar.gz dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" dist/*.whl dist/*.tar.gz dist/SHA256SUMS.txt --generate-notes
+          fi
