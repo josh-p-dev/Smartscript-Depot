@@ -139,6 +139,24 @@ def _build_parser() -> argparse.ArgumentParser:
     verify_p.add_argument("--json", action="store_true", help="Emit JSON output.")
     verify_p.add_argument("--out", default=None, help="Optional output file path (UTF-8).")
 
+    att_p = sub.add_parser("attestation", help="Verify offline bundle attestations.")
+    att_sub = att_p.add_subparsers(dest="attestation_command", required=True)
+    att_verify_p = att_sub.add_parser("verify", help="Verify a bundle attestation JSON file.")
+    att_verify_p.add_argument("bundle_path", help="Path to the bundle attestation JSON file.")
+    att_verify_p.add_argument("--manifest", default=None, help="Optional path to manifest JSON file.")
+    att_verify_p.add_argument(
+        "--secret-env",
+        default=None,
+        help="Environment variable holding the HMAC signing key.",
+    )
+    att_verify_p.add_argument("--now-utc", default=None, help="Optional ISO-8601 UTC timestamp override.")
+    att_verify_p.add_argument(
+        "--require-signature",
+        action="store_true",
+        help="Fail closed if the attestation lacks a valid signature.",
+    )
+    att_verify_p.add_argument("--json", action="store_true", help="Emit JSON output.")
+
     return parser
 
 
@@ -876,6 +894,44 @@ def _cmd_do(args: argparse.Namespace, registry: PackRegistry) -> int:
     return 0
 
 
+def _cmd_attestation(args: argparse.Namespace, _registry: PackRegistry) -> int:
+    from smartscript_depot.feed.attestation import verify_bundle_attestation
+
+    bundle_data = json.loads(Path(args.bundle_path).read_text(encoding="utf-8-sig"))
+    if not isinstance(bundle_data, dict):
+        msg = "Bundle attestation file must contain a JSON object"
+        raise TypeError(msg)
+
+    manifest_data: dict[str, Any] | None = None
+    if args.manifest is not None:
+        loaded_manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8-sig"))
+        if not isinstance(loaded_manifest, dict):
+            msg = "Manifest file must contain a JSON object"
+            raise TypeError(msg)
+        manifest_data = loaded_manifest
+
+    hmac_key: str | None = None
+    if args.secret_env is not None:
+        raw_secret = os.environ.get(args.secret_env)
+        if not raw_secret or not raw_secret.strip():
+            print(
+                f"Error: Missing or empty secret environment variable '{args.secret_env}'.",
+                file=sys.stderr,
+            )
+            return 1
+        hmac_key = raw_secret
+
+    report = verify_bundle_attestation(
+        bundle_data,
+        manifest=manifest_data,
+        hmac_key=hmac_key,
+        require_signature=bool(args.require_signature),
+        now_utc=args.now_utc,
+    )
+    _emit(report.to_dict(), as_json=bool(args.json))
+    return 0 if report.ok else 1
+
+
 def _cmd_mcp(_args: argparse.Namespace, _registry: PackRegistry) -> int:
     from smartscript_depot.bridge.mcp_server import run_stdio_server
 
@@ -895,6 +951,7 @@ _COMMAND_HANDLERS: dict[str, Callable[[argparse.Namespace, PackRegistry], int]] 
     "do": _cmd_do,
     "mcp": _cmd_mcp,
     "verify": _cmd_verify,
+    "attestation": _cmd_attestation,
 }
 
 
