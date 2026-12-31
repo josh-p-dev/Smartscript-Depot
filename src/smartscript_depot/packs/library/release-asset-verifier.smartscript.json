@@ -1,0 +1,209 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "schema_version": "smartscript.v2.1",
+  "id": "library/release-asset-verifier",
+  "extends": "depot://bases/3gear-core",
+  "uri": "depot://library/release-asset-verifier",
+  "name": "Release Asset Verifier",
+  "version": "1.0.0",
+  "description": "Deterministic integrity verification for release wheel, sdist, and SHA256SUMS manifests before publishing or installing distribution artifacts.",
+  "maturity": {
+    "stage": 0,
+    "provenance": "s0_deterministic",
+    "fallback_ref": "depot://library/release-asset-verifier",
+    "effect_row": [
+      "read_only"
+    ],
+    "usage_count": 0,
+    "reason": "Deterministic S0 digest, archive layout, and manifest completeness verification"
+  },
+  "effect_row": [
+    "read_only"
+  ],
+  "expr": {
+    "op": "pipe",
+    "label": "release_asset_verifier_pipeline",
+    "steps": [
+      {
+        "op": "fence",
+        "mode": "airlock",
+        "label": "airlock_manifest",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ],
+        "body": {
+          "op": "ref",
+          "ref": "release_asset_verifier:parse_checksum_manifest",
+          "label": "parse_checksum_manifest",
+          "stage": "S0",
+          "effect_row": [
+            "read_only"
+          ]
+        }
+      },
+      {
+        "op": "fanout",
+        "label": "verify_assets_and_sums",
+        "branches": [
+          {
+            "op": "ref",
+            "ref": "release_asset_verifier:verify_sha256_digests",
+            "label": "verify_sha256_digests",
+            "stage": "S0",
+            "effect_row": [
+              "read_only"
+            ]
+          },
+          {
+            "op": "ref",
+            "ref": "release_asset_verifier:check_archive_completeness",
+            "label": "check_archive_completeness",
+            "stage": "S0",
+            "effect_row": [
+              "read_only"
+            ]
+          }
+        ]
+      },
+      {
+        "op": "store",
+        "label": "receipt_store",
+        "key": "release_asset_verifier:last_report",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ]
+      }
+    ]
+  },
+  "abilities": [
+    "s0_local",
+    "s1_gate",
+    "s2_fast"
+  ],
+  "gears": {
+    "s0": {
+      "ability": "s0_local",
+      "purpose": "Parse SHA256SUMS manifest entries, recompute SHA-256 digests for wheel and sdist artifacts, and detect missing, extra, or mismatched files.",
+      "max_latency_ms": 50,
+      "steps": [
+        "parse_sha256sums_lines",
+        "verify_wheel_and_sdist_presence",
+        "recompute_sha256_digests",
+        "detect_unlisted_or_mismatched_assets"
+      ],
+      "fallback_behavior": "fail_closed"
+    },
+    "s1": {
+      "ability": "s1_gate",
+      "purpose": "Classify verification anomalies (digest mismatch, missing artifact, version drift) for concise operator reporting.",
+      "max_latency_ms": 180,
+      "confidence_threshold": 0.9,
+      "escalation_triggers": [
+        "manifest_format_anomaly",
+        "multiple_mismatched_artifacts"
+      ]
+    },
+    "s2": {
+      "ability": "s2_fast",
+      "purpose": "Draft a remediation checklist explaining which artifact failed verification and how to rebuild reproducibly.",
+      "max_latency_ms": 1200,
+      "rules": [
+        "never_approve_mismatched_digests",
+        "cite_exact_artifact_filenames"
+      ]
+    }
+  },
+  "input_schema": {
+    "type": "object",
+    "required": [
+      "manifest_text",
+      "assets"
+    ],
+    "properties": {
+      "manifest_text": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Contents of SHA256SUMS.txt mapping lowercase SHA-256 hex digests to filenames."
+      },
+      "assets": {
+        "type": "array",
+        "minItems": 1,
+        "items": {
+          "type": "object",
+          "required": [
+            "filename",
+            "sha256"
+          ],
+          "properties": {
+            "filename": {
+              "type": "string"
+            },
+            "sha256": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "expected_version": {
+        "type": "string",
+        "description": "Optional expected package version string (e.g. 0.7.0)."
+      }
+    }
+  },
+  "output_schema": {
+    "type": "object",
+    "required": [
+      "ok",
+      "verified_count",
+      "mismatches",
+      "missing",
+      "extra",
+      "gear_used"
+    ],
+    "properties": {
+      "ok": {
+        "type": "boolean"
+      },
+      "verified_count": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "mismatches": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "missing": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "extra": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "gear_used": {
+        "type": "string",
+        "enum": [
+          "s0_local",
+          "s1_gate",
+          "s2_fast"
+        ]
+      }
+    }
+  },
+  "tags": [
+    "library",
+    "release",
+    "checksums",
+    "integrity",
+    "supply-chain",
+    "3gear"
+  ]
+}
