@@ -86,12 +86,8 @@ class PackRegistry:
             raise PackNotFoundError(msg)
         if "/" in remainder:
             ns, name = remainder.split("/", 1)
-            found = self._find_in_roots(self._roots.get(ns, []), name)
-            if found is not None:
-                return found
-            # Also check fallback roots if namespace contains nested path
-            for roots in self._roots.values():
-                found = self._find_in_roots(roots, remainder)
+            if name:
+                found = self._find_in_roots(self._roots.get(ns, []), name)
                 if found is not None:
                     return found
         else:
@@ -110,7 +106,8 @@ class PackRegistry:
             raise PackNotFoundError(msg)
 
         if raw.startswith("depot://"):
-            remainder = raw[len("depot://") :].strip("/")
+            base_uri = raw.split("#", 1)[0]
+            remainder = base_uri[len("depot://") :].strip("/")
             return self._resolve_depot_uri(uri_or_path, remainder)
 
         direct = Path(raw)
@@ -150,15 +147,18 @@ class PackRegistry:
             for root in roots:
                 if not root.is_dir():
                     continue
-                for path in sorted(root.rglob("*.smartscript.json")):
+                for path in sorted(root.rglob("*.json")):
                     resolved = path.resolve()
                     if resolved in seen_paths:
                         continue
                     seen_paths.add(resolved)
                     rel = path.relative_to(root).as_posix()
-                    pack_name = rel.removesuffix(".smartscript.json")
+                    if rel.endswith(".smartscript.json"):
+                        pack_name = rel.removesuffix(".smartscript.json")
+                    else:
+                        pack_name = rel.removesuffix(".json")
                     try:
-                        data = json.loads(path.read_text(encoding="utf-8"))
+                        data = json.loads(path.read_text(encoding="utf-8-sig"))
                         pack_id = str(data.get("id") or f"{ns}/{pack_name}")
                         version = str(data.get("version", "0.1.0"))
                         ability = str(data.get("ability", ""))

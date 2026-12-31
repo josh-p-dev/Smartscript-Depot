@@ -9,6 +9,7 @@ process/CLI backends. Rejects still-image-only Jev / TypeSafe S1 backends with
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from collections.abc import Callable
@@ -39,14 +40,18 @@ def _default_process_runner(
     timeout_s: float,
 ) -> subprocess.CompletedProcess[str]:
     """Execute a video judge CLI command with ``shell=False``."""
-    return subprocess.run(
-        argv,
-        shell=False,
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-        check=False,
-    )
+    kwargs: dict[str, Any] = {
+        "shell": False,
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": timeout_s,
+    }
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if os.name == "nt" and creationflags:
+        kwargs["creationflags"] = creationflags
+    return subprocess.run(argv, check=False, **kwargs)
 
 
 def _validate_process_argv(argv: Any) -> list[str]:

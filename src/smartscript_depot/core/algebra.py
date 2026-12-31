@@ -11,6 +11,7 @@ import inspect
 import json
 import re
 import subprocess
+import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -22,6 +23,7 @@ from smartscript_depot.constitution.kernel import (
     detect_prompt_injection,
     fence_untrusted_content,
 )
+from smartscript_depot.core.canonical import canonical_json_bytes
 from smartscript_depot.core.mixins import AirgapSafeMixin
 
 Stage = Literal[0, 1, 2, 3]
@@ -49,7 +51,9 @@ _VALID_INVOKE_KINDS: frozenset[str] = frozenset({"http", "process", "local"})
 _VALID_RESOLVE_VARIANTS: frozenset[str] = frozenset({"ability", "context"})
 _VALID_WIRE_TYPES: frozenset[str] = frozenset({"noul", "choice", "score", "box"})
 _VALID_STORE_OPS: frozenset[str] = frozenset({"get", "put", "cas", "pin", "receipt", "memory"})
-_VALID_FENCE_VARIANTS: frozenset[str] = frozenset({"airlock", "redact", "nonce", "inject_scan"})
+_VALID_FENCE_VARIANTS: frozenset[str] = frozenset(
+    {"airlock", "redact", "nonce", "inject_scan", "local_only"}
+)
 _VALID_COMPOSE_VARIANTS: frozenset[str] = frozenset({"call", "extend", "mixin"})
 
 _VERDICT_SEVERITY: dict[str, int] = {
@@ -128,10 +132,22 @@ def _merkle_digest(merkle_state: Any) -> str | None:
         if isinstance(res, str):
             return res
     try:
-        raw = json.dumps(merkle_state, sort_keys=True, default=str).encode("utf-8")
-    except TypeError:
+        raw = canonical_json_bytes(merkle_state)
+    except (TypeError, ValueError):
         raw = repr(merkle_state).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
+
+
+def _windows_subprocess_kwargs() -> dict[str, Any]:
+    """Return silent subprocess kwargs on Windows to prevent console window flashing."""
+    if sys.platform != "win32":
+        return {}
+    startupinfo = subprocess.STARTUPINFO()
+    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    return {
+        "creationflags": subprocess.CREATE_NO_WINDOW,
+        "startupinfo": startupinfo,
+    }
 
 
 def _call_with_optional_ctx(fn: Callable[..., Any], inp: Any, ctx: ExecContext) -> Any:
@@ -488,14 +504,17 @@ def Invoke(
                     normalized_argv,
                     shell=False,
                     capture_output=True,
-                    text=True,
+                    text=False,
                     check=False,
+                    **_windows_subprocess_kwargs(),
                 )
+                stdout_text = (completed.stdout or b"").decode("utf-8", errors="strict")
+                stderr_text = (completed.stderr or b"").decode("utf-8", errors="replace")
                 ok = completed.returncode == 0
                 payload = {
                     "returncode": completed.returncode,
-                    "stdout": completed.stdout,
-                    "stderr": completed.stderr,
+                    "stdout": stdout_text,
+                    "stderr": stderr_text,
                     "argv": normalized_argv,
                     "idempotent": idempotent,
                 }
@@ -506,7 +525,7 @@ def Invoke(
                     verdict="ALIGNED" if ok else "VIOLATION",
                     evidence_refs=(f"invoke:process:{normalized_argv[0]}",),
                     latency_ms=(time.perf_counter() - start) * 1000.0,
-                    error=None if ok else (completed.stderr.strip() or f"exit_code={completed.returncode}"),
+                    error=None if ok else (stderr_text.strip() or f"exit_code={completed.returncode}"),
                     meta=meta,
                 )
                 _record_trace(ctx, op_name, res)
@@ -1467,6 +1486,20 @@ def Fence(
             _record_trace(ctx, op_name, res)
             return res
 
+        if variant == "local_only":
+            ctx.privacy = "local_only"
+            res = AlgebraicResult(
+                value=inp,
+                ok=True,
+                provenance="s0_deterministic",
+                verdict="ALIGNED",
+                evidence_refs=("fence:local_only:ok",),
+                latency_ms=(time.perf_counter() - start) * 1000.0,
+                meta=meta,
+            )
+            _record_trace(ctx, op_name, res)
+            return res
+
         # variant == "inject_scan"
         text = inp if isinstance(inp, str) else json.dumps(inp, sort_keys=True, default=str)
         hits = detect_prompt_injection(text)
@@ -1898,7 +1931,7 @@ def Branch(
 def Recurse(
     step: Comb[Any, Any],
     *,
-    stop_when: Callable[[Any, ExecContext], bool] | Comb[Any, Any],
+    stop_when: Callable[[Any, ExecContext], bool] | Comb[Any, Any] | None = None,
     max_depth: int = 16,
     max_budget_usd: float | None = None,
     deadline_s: float | None = None,
@@ -1909,6 +1942,8 @@ def Recurse(
     """Host-owned bounded heapq fixed-point loop with visited set, budget, and deadline guards."""
 
     def _should_stop(state: Any, ctx: ExecContext) -> bool:
+        if stop_when is None:
+            return False
         if isinstance(stop_when, Comb):
             return bool(stop_when(state, ctx).value)
         return bool(_call_with_optional_ctx(stop_when, state, ctx))
@@ -2162,6 +2197,77 @@ def _make_predicate(spec: Any) -> Comb[Any, Any] | Callable[..., Any]:
     return lambda inp: bool(inp)
 
 
+_EXPR_V1_CLAUSE_RE = re.compile(
+    r"^\s*([A-Za-z_][A-Za-z0-9_.-]*)\s*(==|!=)\s*(.+?)\s*$"
+)
+
+
+def _parse_v1_literal(raw: str) -> Any:
+    token = raw.strip()
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in ("'", '"'):
+        return token[1:-1]
+    lowered = token.lower()
+    if lowered == "true":
+        return True
+    if lowered == "false":
+        return False
+    if lowered in ("null", "none"):
+        return None
+    try:
+        return int(token)
+    except ValueError:
+        pass
+    try:
+        return float(token)
+    except ValueError:
+        return token
+
+
+def _eval_v1_clause(clause: str, inp: Any) -> bool:
+    match = _EXPR_V1_CLAUSE_RE.match(clause)
+    if match:
+        field_name, comparator, raw_rhs = match.groups()
+        actual = (
+            inp.get(field_name)
+            if isinstance(inp, Mapping)
+            else getattr(inp, field_name, None)
+        )
+        expected = _parse_v1_literal(raw_rhs)
+        return actual == expected if comparator == "==" else actual != expected
+    key = clause.strip()
+    if not key:
+        return True
+    return bool(inp.get(key) if isinstance(inp, Mapping) else getattr(inp, key, False))
+
+
+def _compile_expr_v1_guard(expr_dict: Mapping[str, Any], meta: MaturityMeta) -> Comb[Any, Any]:
+    allow_raw = expr_dict.get("allow")
+    allow_clauses = (
+        [str(c) for c in allow_raw if isinstance(c, str) and c.strip()]
+        if isinstance(allow_raw, Sequence) and not isinstance(allow_raw, (str, bytes))
+        else []
+    )
+    op_name = "expr_guard:smartscript.expr.v1"
+
+    def _run(inp: Any, ctx: ExecContext) -> AlgebraicResult[Any]:
+        start = time.perf_counter()
+        passed = True if not allow_clauses else any(_eval_v1_clause(c, inp) for c in allow_clauses)
+        res = AlgebraicResult(
+            value=inp,
+            ok=passed,
+            provenance="s0_deterministic",
+            verdict="ALIGNED" if passed else "VIOLATION",
+            evidence_refs=(op_name,),
+            latency_ms=(time.perf_counter() - start) * 1000.0,
+            error=None if passed else f"Guard rejected input under {allow_clauses!r}",
+            meta=meta,
+        )
+        _record_trace(ctx, op_name, res)
+        return res
+
+    return Comb(_run, op=op_name, meta=meta, expr_dict=dict(expr_dict))
+
+
 def compile_expr(expr_dict: dict[str, Any]) -> Comb[Any, Any]:
     """Compile a v2.1 algebraic expression dictionary into a live Comb graph."""
     if not isinstance(expr_dict, Mapping):
@@ -2169,6 +2275,9 @@ def compile_expr(expr_dict: dict[str, Any]) -> Comb[Any, Any]:
 
     op = str(expr_dict.get("op", "")).strip().lower()
     meta = _compile_meta(expr_dict)
+
+    if not op and str(expr_dict.get("engine", "")).strip().lower() == "smartscript.expr.v1":
+        return _compile_expr_v1_guard(expr_dict, meta)
 
     if op == "pipe":
         steps = expr_dict.get("steps") or expr_dict.get("children") or expr_dict.get("args")
@@ -2197,9 +2306,9 @@ def compile_expr(expr_dict: dict[str, Any]) -> Comb[Any, Any]:
         )
 
     if op == "map":
-        inner_spec = expr_dict.get("inner") or expr_dict.get("body")
+        inner_spec = expr_dict.get("inner") or expr_dict.get("body") or expr_dict.get("fn")
         if not isinstance(inner_spec, Mapping):
-            raise AlgebraCompileError("map expression requires 'inner' or 'body' mapping")
+            raise AlgebraCompileError("map expression requires 'inner', 'body', or 'fn' mapping")
         return Map(compile_expr(dict(inner_spec)), max_workers=expr_dict.get("max_workers"), meta=meta)
 
     if op == "filter":
@@ -2220,11 +2329,11 @@ def compile_expr(expr_dict: dict[str, Any]) -> Comb[Any, Any]:
     if op == "recurse":
         step_spec = expr_dict.get("step") or expr_dict.get("body")
         stop_spec = expr_dict.get("stop_when")
-        if not isinstance(step_spec, Mapping) or stop_spec is None:
-            raise AlgebraCompileError("recurse expression requires 'step' and 'stop_when'")
+        if not isinstance(step_spec, Mapping):
+            raise AlgebraCompileError("recurse expression requires 'step' or 'body' mapping")
         return Recurse(
             compile_expr(dict(step_spec)),
-            stop_when=_make_predicate(stop_spec),
+            stop_when=_make_predicate(stop_spec) if stop_spec is not None else None,
             max_depth=int(expr_dict.get("max_depth", 16)),
             max_budget_usd=expr_dict.get("max_budget_usd"),
             deadline_s=expr_dict.get("deadline_s"),
@@ -2321,10 +2430,21 @@ def compile_expr(expr_dict: dict[str, Any]) -> Comb[Any, Any]:
 
     if op == "fence":
         return Fence(
-            variant=str(expr_dict.get("variant") or expr_dict.get("guard") or "airlock"),
+            variant=str(
+                expr_dict.get("variant")
+                or expr_dict.get("mode")
+                or expr_dict.get("guard")
+                or "airlock"
+            ),
             label=str(expr_dict.get("label") or expr_dict.get("name") or "untrusted"),
             meta=meta,
         )
+
+    if op == "ref":
+        ref = expr_dict.get("ref") or expr_dict.get("uri")
+        if not isinstance(ref, str) or not ref.strip():
+            raise AlgebraCompileError("ref expression requires a non-empty 'ref' or 'uri'")
+        return Compose(variant="call", ref=ref.strip(), meta=meta)
 
     if op == "call":
         ref = expr_dict.get("ref") or expr_dict.get("uri")
