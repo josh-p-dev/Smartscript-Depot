@@ -96,12 +96,12 @@ FORBIDDEN_PATTERNS = (
 )
 
 
-def test_version_is_0_4_0_and_matches_pyproject() -> None:
+def test_version_is_0_4_1_and_matches_pyproject() -> None:
     pyproject_path = REPO_ROOT / "pyproject.toml"
     pyproject_data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
     project_version = pyproject_data["project"]["version"]
-    assert project_version == "0.4.0"
-    assert smartscript_depot.__version__ == "0.4.0"
+    assert project_version == "0.4.1"
+    assert smartscript_depot.__version__ == "0.4.1"
     assert smartscript_depot.__version__ == project_version
 
 
