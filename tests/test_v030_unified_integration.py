@@ -300,7 +300,7 @@ def test_mcp_protocol_negotiation_and_stateless_subprocess() -> None:
                     "params": {
                         "protocolVersion": version,
                         "capabilities": {},
-                        "clientInfo": {"name": "e2e-suite", "version": "0.5.0"},
+                        "clientInfo": {"name": "e2e-suite", "version": "0.6.0"},
                     },
                 }
             ]
@@ -422,7 +422,7 @@ def test_cold_start_pep562_lazy_import_subprocess() -> None:
 import sys
 import smartscript_depot
 
-assert smartscript_depot.__version__ == "0.5.0", smartscript_depot.__version__
+assert smartscript_depot.__version__ == "0.6.0", smartscript_depot.__version__
 
 heavy_submodules = (
     "smartscript_depot.verification",

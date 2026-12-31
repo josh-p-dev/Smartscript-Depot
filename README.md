@@ -230,6 +230,16 @@ Any client (TypeScript, Obsidian plugins, Rust CLIs, desktop apps, or MCP hosts)
 
 ---
 
+## Collective Intelligence (`v0.6.0`)
+
+`v0.6.0` adds signed read-only feed discovery, local+depot recombination, and automated inbound contribution verification while keeping zero third-party runtime dependencies:
+
+- **Read-only `depot_index.v1` feed & auto-refresh** (`smartscript_depot.feed.index_manifest`, `scripts/build_depot_index.py`) — builds and validates signed index manifests for read-only SmartScript discovery and refresh.
+- **Local+Depot recombination** (`smartscript_depot.library.recombiner`) — composes local and depot-indexed SmartScripts into verified executable pipelines.
+- **Inbound PR anti-slop & provenance-consent CI gate** (`smartscript_depot.verification.contribution_gate`, `.github/workflows/contribution-gate.yml`) — checks community contributions for anti-slop quality and verbatim provenance-consent requirements in CI.
+
+---
+
 ## Documentation
 
 - [docs/MCP_SERVER.md](docs/MCP_SERVER.md) — Universal stdio MCP server setup for Antigravity, Codex CLI, Claude Code, and Cursor, plus all **6** `depot_*` MCP tools (`depot_do`, `depot_explain`, `depot_still_gate`, `depot_video_judge`, `depot_doctor`, `depot_verify`).
