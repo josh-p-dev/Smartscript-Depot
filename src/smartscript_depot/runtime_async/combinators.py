@@ -153,7 +153,6 @@ def _attach_governor_listener(
     """Attach a listener forwarding governor adjustments to context and telemetry."""
 
     def _on_adjust(adj: BackpressureAdjustment) -> None:
-        async_ctx.telemetry.record_backpressure(adj)
         async_ctx.emit(
             "backpressure_adjust",
             node_id="governor",
@@ -186,7 +185,6 @@ class AsyncComb(Generic[TIn, TOut]):
     async def _exec(self, inp: TIn, async_ctx: AsyncExecContext) -> AlgebraicResult[TOut]:
         """Execute this node within an already-prepared AsyncExecContext."""
         t0 = time.monotonic()
-        async_ctx.telemetry.record_node_start(self.node_id)
         async_ctx.emit(
             "node_start",
             node_id=self.node_id,
@@ -219,6 +217,7 @@ class AsyncComb(Generic[TIn, TOut]):
                 if inspect.isawaitable(raw):
                     raw = await raw
         except asyncio.CancelledError:
+            async_ctx.telemetry.release_active_node(self.node_id)
             raise
         except Exception as exc:  # noqa: BLE001
             elapsed_ms = (time.monotonic() - t0) * 1000.0
@@ -231,12 +230,6 @@ class AsyncComb(Generic[TIn, TOut]):
                 latency_ms=elapsed_ms,
                 error=f"{type(exc).__name__}: {exc}",
                 meta=self.meta,
-            )
-            async_ctx.telemetry.record_node_done(
-                self.node_id,
-                elapsed_ms,
-                ok=False,
-                cost_usd=0.0,
             )
             async_ctx.telemetry.update_inflight_high_water(async_ctx.governor.high_water_inflight)
             async_ctx.emit(
@@ -279,12 +272,6 @@ class AsyncComb(Generic[TIn, TOut]):
                 meta=self.meta,
             )
 
-        async_ctx.telemetry.record_node_done(
-            self.node_id,
-            res.latency_ms,
-            ok=res.ok,
-            cost_usd=res.cost_usd,
-        )
         async_ctx.telemetry.update_inflight_high_water(async_ctx.governor.high_water_inflight)
         async_ctx.emit(
             "node_done",

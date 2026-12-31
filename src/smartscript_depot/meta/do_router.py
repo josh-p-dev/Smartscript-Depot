@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
-import os
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -15,6 +14,7 @@ from typing import Any
 
 from smartscript_depot.constitution.kernel import check_airlock
 from smartscript_depot.core.registry import PackRegistry
+from smartscript_depot.meta._do_stack import do_frame_scope
 from smartscript_depot.meta.composer import SmartScriptComposer
 from smartscript_depot.meta.stage_controller import ActiveDoPinStore, StageController
 from smartscript_depot.meta.verify_slice import build_signed_do_receipt, verify_slice
@@ -123,22 +123,14 @@ class DoRouter:
 
     @contextmanager
     def enter_do_frame(self, verb_id: str, args_digest: str) -> Iterator[list[str]]:
-        raw = os.environ.get(DO_STACK_ENV_VAR, "").strip()
-        stack = [item for item in raw.split(",") if item] if raw else []
-        frame_key = f"{verb_id}:{args_digest[:16]}"
-        if frame_key in stack:
-            raise DoCycleError(f"DO_CYCLE_DETECTED: {frame_key} already in stack")
-        if len(stack) >= MAX_DO_DEPTH:
-            raise DoDepthError(f"DO_DEPTH_EXCEEDED: depth {len(stack) + 1} > {MAX_DO_DEPTH}")
-        next_stack = [*stack, frame_key]
-        os.environ[DO_STACK_ENV_VAR] = ",".join(next_stack)
-        try:
+        with do_frame_scope(
+            verb_id,
+            args_digest,
+            max_depth=MAX_DO_DEPTH,
+            cycle_exc_cls=DoCycleError,
+            depth_exc_cls=DoDepthError,
+        ) as next_stack:
             yield next_stack
-        finally:
-            if stack:
-                os.environ[DO_STACK_ENV_VAR] = ",".join(stack)
-            else:
-                os.environ.pop(DO_STACK_ENV_VAR, None)
 
     def evaluate_s1_router(
         self,

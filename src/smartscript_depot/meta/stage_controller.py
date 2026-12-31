@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 import time
 import uuid
 from collections import deque
@@ -125,7 +126,7 @@ class ActiveDoPinStore:
         return pin
 
     def load_pin(self) -> dict[str, Any]:
-        with self._pin_path.open("r", encoding="utf-8") as handle:
+        with self._pin_path.open("r", encoding="utf-8-sig") as handle:
             data = json.load(handle)
         if not isinstance(data, dict):
             raise TypeError("Invalid active_do.pin.json format: expected object")
@@ -176,6 +177,7 @@ class StageController:
         if window_size < 1:
             raise ValueError(f"window_size must be >= 1, got {window_size}")
 
+        self._lock = threading.RLock()
         self._state_dir: Path | None = Path(state_dir) if state_dir is not None else None
         self._stage: int = initial_stage
         self._window_size: int = window_size
@@ -186,148 +188,159 @@ class StageController:
         self._capability_gaps_logged: int = 0
 
         if self._state_dir is not None:
-            self._state_dir.mkdir(parents=True, exist_ok=True)
-            state_path = self._state_dir / DEFAULT_STAGE_STATE_FILENAME
-            if state_path.exists():
-                self._load_state(state_path)
-            else:
-                self._persist_state()
+            with self._lock:
+                self._state_dir.mkdir(parents=True, exist_ok=True)
+                state_path = self._state_dir / DEFAULT_STAGE_STATE_FILENAME
+                if state_path.exists():
+                    self._load_state(state_path)
+                else:
+                    self._persist_state()
 
     @property
     def stage(self) -> int:
-        return self._stage
+        with self._lock:
+            return self._stage
 
     @property
     def escape_rate(self) -> float:
-        if not self._window:
-            return 0.0
-        escaped_count = sum(1 for item in self._window if item["escaped"])
-        return escaped_count / len(self._window)
+        with self._lock:
+            if not self._window:
+                return 0.0
+            escaped_count = sum(1 for item in self._window if item["escaped"])
+            return escaped_count / len(self._window)
 
     @property
     def failure_rate(self) -> float:
-        if not self._window:
-            return 0.0
-        failed_count = sum(1 for item in self._window if not item["succeeded"])
-        return failed_count / len(self._window)
+        with self._lock:
+            if not self._window:
+                return 0.0
+            failed_count = sum(1 for item in self._window if not item["succeeded"])
+            return failed_count / len(self._window)
 
     @property
     def active_leases(self) -> dict[str, EscapeLease]:
-        return dict(self._active_leases)
+        with self._lock:
+            return dict(self._active_leases)
 
     @property
     def capability_gaps_logged(self) -> int:
-        return self._capability_gaps_logged
+        with self._lock:
+            return self._capability_gaps_logged
 
     def _load_state(self, state_path: Path) -> None:
-        with state_path.open("r", encoding="utf-8") as handle:
-            data = json.load(handle)
-        if isinstance(data, dict):
-            persisted_stage = data.get("stage", self._stage)
-            if isinstance(persisted_stage, int) and persisted_stage in _VALID_STAGES:
-                self._stage = persisted_stage
-            gaps = data.get("capability_gaps_logged", 0)
-            if isinstance(gaps, int) and gaps >= 0:
-                self._capability_gaps_logged = gaps
+        with self._lock:
+            with state_path.open("r", encoding="utf-8-sig") as handle:
+                data = json.load(handle)
+            if isinstance(data, dict):
+                persisted_stage = data.get("stage", self._stage)
+                if isinstance(persisted_stage, int) and persisted_stage in _VALID_STAGES:
+                    self._stage = persisted_stage
+                gaps = data.get("capability_gaps_logged", 0)
+                if isinstance(gaps, int) and gaps >= 0:
+                    self._capability_gaps_logged = gaps
 
     def _persist_state(self) -> None:
-        if self._state_dir is None:
-            return
-        state_path = self._state_dir / DEFAULT_STAGE_STATE_FILENAME
-        payload: dict[str, Any] = {
-            "stage": self._stage,
-            "escape_rate": self.escape_rate,
-            "failure_rate": self.failure_rate,
-            "active_lease_ids": sorted(self._active_leases.keys()),
-            "capability_gaps_logged": self._capability_gaps_logged,
-            "updated_utc": _utc_now_iso(),
-        }
-        _atomic_write_json(state_path, payload)
+        with self._lock:
+            if self._state_dir is None:
+                return
+            state_path = self._state_dir / DEFAULT_STAGE_STATE_FILENAME
+            payload: dict[str, Any] = {
+                "stage": self._stage,
+                "escape_rate": self.escape_rate,
+                "failure_rate": self.failure_rate,
+                "active_lease_ids": sorted(self._active_leases.keys()),
+                "capability_gaps_logged": self._capability_gaps_logged,
+                "updated_utc": _utc_now_iso(),
+            }
+            _atomic_write_json(state_path, payload)
 
     def _append_capability_gap(self, event: Mapping[str, Any]) -> None:
-        self._capability_gaps_logged += 1
-        if self._state_dir is None:
-            return
-        gaps_path = self._state_dir / DEFAULT_CAPABILITY_GAPS_FILENAME
-        gaps_path.parent.mkdir(parents=True, exist_ok=True)
-        with gaps_path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(dict(event), sort_keys=True) + "\n")
-            handle.flush()
+        with self._lock:
+            self._capability_gaps_logged += 1
+            if self._state_dir is None:
+                return
+            gaps_path = self._state_dir / DEFAULT_CAPABILITY_GAPS_FILENAME
+            gaps_path.parent.mkdir(parents=True, exist_ok=True)
+            with gaps_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(dict(event), sort_keys=True) + "\n")
+                handle.flush()
 
     def promote(self, target_stage: int, telemetry: StageTelemetry) -> dict[str, Any]:
-        if target_stage not in (1, 2, 3):
-            raise StagePromotionError(
-                "STAGE_PROMOTION_CRITERIA_UNMET",
-                reasons=[f"target_stage must be in (1, 2, 3), got {target_stage}"],
-            )
-        if target_stage != self._stage + 1:
-            raise StagePromotionError(
-                "STAGE_PROMOTION_CRITERIA_UNMET",
-                reasons=[
-                    f"invalid stage transition {self._stage} -> {target_stage}; expected {self._stage + 1}"
-                ],
-            )
+        with self._lock:
+            if target_stage not in (1, 2, 3):
+                raise StagePromotionError(
+                    "STAGE_PROMOTION_CRITERIA_UNMET",
+                    reasons=[f"target_stage must be in (1, 2, 3), got {target_stage}"],
+                )
+            if target_stage != self._stage + 1:
+                raise StagePromotionError(
+                    "STAGE_PROMOTION_CRITERIA_UNMET",
+                    reasons=[
+                        f"invalid stage transition {self._stage} -> {target_stage}; expected {self._stage + 1}"
+                    ],
+                )
 
-        unmet: list[str] = []
-        if target_stage == 1:
-            if not (0 <= telemetry.router_loc < 250):
-                unmet.append(f"router_loc must be in [0, 250), got {telemetry.router_loc}")
-            if telemetry.n_minus_1_verified is not True:
-                unmet.append("n_minus_1_verified must be True")
-            if telemetry.s0_fast_path_green is not True:
-                unmet.append("s0_fast_path_green must be True")
-        elif target_stage == 2:
-            if telemetry.do_coverage < 0.90:
-                unmet.append(f"do_coverage must be >= 0.90, got {telemetry.do_coverage}")
-            if telemetry.do_success_rate < 0.95:
-                unmet.append(f"do_success_rate must be >= 0.95, got {telemetry.do_success_rate}")
-            if telemetry.p95_spawn_ms >= 3000.0:
-                unmet.append(f"p95_spawn_ms must be < 3000.0, got {telemetry.p95_spawn_ms}")
-            if telemetry.n_minus_1_verified is not True:
-                unmet.append("n_minus_1_verified must be True")
-        elif target_stage == 3:
-            if telemetry.do_coverage < 0.98:
-                unmet.append(f"do_coverage must be >= 0.98, got {telemetry.do_coverage}")
-            if telemetry.escape_rate_24h >= 0.01:
-                unmet.append(f"escape_rate_24h must be < 0.01, got {telemetry.escape_rate_24h}")
-            if telemetry.p0_rollbacks != 0:
-                unmet.append(f"p0_rollbacks must be 0, got {telemetry.p0_rollbacks}")
-            if telemetry.precision_leaf_intact is not True:
-                unmet.append("precision_leaf_intact must be True")
+            unmet: list[str] = []
+            if target_stage == 1:
+                if not (0 <= telemetry.router_loc < 250):
+                    unmet.append(f"router_loc must be in [0, 250), got {telemetry.router_loc}")
+                if telemetry.n_minus_1_verified is not True:
+                    unmet.append("n_minus_1_verified must be True")
+                if telemetry.s0_fast_path_green is not True:
+                    unmet.append("s0_fast_path_green must be True")
+            elif target_stage == 2:
+                if telemetry.do_coverage < 0.90:
+                    unmet.append(f"do_coverage must be >= 0.90, got {telemetry.do_coverage}")
+                if telemetry.do_success_rate < 0.95:
+                    unmet.append(f"do_success_rate must be >= 0.95, got {telemetry.do_success_rate}")
+                if telemetry.p95_spawn_ms >= 3000.0:
+                    unmet.append(f"p95_spawn_ms must be < 3000.0, got {telemetry.p95_spawn_ms}")
+                if telemetry.n_minus_1_verified is not True:
+                    unmet.append("n_minus_1_verified must be True")
+            elif target_stage == 3:
+                if telemetry.do_coverage < 0.98:
+                    unmet.append(f"do_coverage must be >= 0.98, got {telemetry.do_coverage}")
+                if telemetry.escape_rate_24h >= 0.01:
+                    unmet.append(f"escape_rate_24h must be < 0.01, got {telemetry.escape_rate_24h}")
+                if telemetry.p0_rollbacks != 0:
+                    unmet.append(f"p0_rollbacks must be 0, got {telemetry.p0_rollbacks}")
+                if telemetry.precision_leaf_intact is not True:
+                    unmet.append("precision_leaf_intact must be True")
 
-        if unmet:
-            raise StagePromotionError("STAGE_PROMOTION_CRITERIA_UNMET", reasons=unmet)
+            if unmet:
+                raise StagePromotionError("STAGE_PROMOTION_CRITERIA_UNMET", reasons=unmet)
 
-        previous_stage = self._stage
-        self._stage = target_stage
-        self._persist_state()
-        return {
-            "previous_stage": previous_stage,
-            "current_stage": self._stage,
-            "promoted": True,
-            "timestamp_utc": _utc_now_iso(),
-        }
+            previous_stage = self._stage
+            self._stage = target_stage
+            self._persist_state()
+            return {
+                "previous_stage": previous_stage,
+                "current_stage": self._stage,
+                "promoted": True,
+                "timestamp_utc": _utc_now_iso(),
+            }
 
     def demote(
         self,
         reason: str = "manual_demote",
         target_stage: int | None = None,
     ) -> dict[str, Any]:
-        started = time.perf_counter()
-        previous_stage = self._stage
-        if target_stage is not None and 0 <= target_stage < self._stage:
-            next_stage = target_stage
-        else:
-            next_stage = max(0, self._stage - 1)
-        self._stage = next_stage
-        self._persist_state()
-        elapsed_ms = (time.perf_counter() - started) * 1000.0
-        return {
-            "previous_stage": previous_stage,
-            "current_stage": self._stage,
-            "reason": reason,
-            "elapsed_ms": elapsed_ms,
-        }
+        with self._lock:
+            started = time.perf_counter()
+            previous_stage = self._stage
+            if target_stage is not None and 0 <= target_stage < self._stage:
+                next_stage = target_stage
+            else:
+                next_stage = max(0, self._stage - 1)
+            self._stage = next_stage
+            self._persist_state()
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            return {
+                "previous_stage": previous_stage,
+                "current_stage": self._stage,
+                "reason": reason,
+                "elapsed_ms": elapsed_ms,
+            }
 
     def mint_escape_lease(
         self,
@@ -337,28 +350,30 @@ class StageController:
         read_only: bool = True,
         turns: int = 1,
     ) -> EscapeLease:
-        lease_id = f"lease-{uuid.uuid4().hex[:12]}"
-        lease = EscapeLease(
-            lease_id=lease_id,
-            scope=scope,
-            reason=reason,
-            turns_remaining=max(1, turns),
-            read_only=read_only,
-            issued_utc=_utc_now_iso(),
-        )
-        self._active_leases[lease_id] = lease
-        self._persist_state()
-        return lease
+        with self._lock:
+            lease_id = f"lease-{uuid.uuid4().hex[:12]}"
+            lease = EscapeLease(
+                lease_id=lease_id,
+                scope=scope,
+                reason=reason,
+                turns_remaining=max(1, turns),
+                read_only=read_only,
+                issued_utc=_utc_now_iso(),
+            )
+            self._active_leases[lease_id] = lease
+            self._persist_state()
+            return lease
 
     def consume_escape_lease(self, lease_id: str) -> bool:
-        lease = self._active_leases.get(lease_id)
-        if lease is None or lease.turns_remaining <= 0:
-            return False
-        lease.turns_remaining -= 1
-        if lease.turns_remaining <= 0:
-            self._active_leases.pop(lease_id, None)
-        self._persist_state()
-        return True
+        with self._lock:
+            lease = self._active_leases.get(lease_id)
+            if lease is None or lease.turns_remaining <= 0:
+                return False
+            lease.turns_remaining -= 1
+            if lease.turns_remaining <= 0:
+                self._active_leases.pop(lease_id, None)
+            self._persist_state()
+            return True
 
     def record_execution(
         self,
@@ -369,73 +384,74 @@ class StageController:
         capability_gap_reason: str | None = None,
         scope: str = "read_only",
     ) -> dict[str, Any]:
-        self._window.append({"succeeded": bool(succeeded), "escaped": bool(escaped)})
+        with self._lock:
+            self._window.append({"succeeded": bool(succeeded), "escaped": bool(escaped)})
 
-        if escaped or capability_gap_reason:
-            self._append_capability_gap(
-                {
-                    "event": "capability_gap",
-                    "stage": self._stage,
-                    "escaped": bool(escaped),
-                    "reason": capability_gap_reason or "escaped_execution",
-                    "error_signature": error_signature,
-                    "scope": scope,
-                    "timestamp_utc": _utc_now_iso(),
-                }
-            )
-
-        minted_lease: EscapeLease | None = None
-        if not succeeded and error_signature:
-            if self._last_error_signature == error_signature:
-                count = self._consecutive_error_counts.get(error_signature, 0) + 1
-            else:
-                self._last_error_signature = error_signature
-                count = 1
-            self._consecutive_error_counts[error_signature] = count
-
-            if count >= 2:
-                minted_lease = self.mint_escape_lease(
-                    scope=scope,
-                    reason=f"DO_ESCAPE_LEASE:{error_signature}",
-                    read_only=(scope == "read_only"),
-                    turns=1,
-                )
-                self._consecutive_error_counts[error_signature] = 0
+            if escaped or capability_gap_reason:
                 self._append_capability_gap(
                     {
                         "event": "capability_gap",
-                        "kind": "DO_ESCAPE_LEASE",
                         "stage": self._stage,
+                        "escaped": bool(escaped),
+                        "reason": capability_gap_reason or "escaped_execution",
                         "error_signature": error_signature,
-                        "lease_id": minted_lease.lease_id,
                         "scope": scope,
                         "timestamp_utc": _utc_now_iso(),
                     }
                 )
-        elif succeeded:
-            self._last_error_signature = None
-            self._consecutive_error_counts.clear()
 
-        auto_demoted = False
-        demotion_receipt: dict[str, Any] | None = None
-        if self._stage >= 2 and (self.escape_rate > 0.05 or self.failure_rate > 0.03):
-            demotion_receipt = self.demote(
-                reason="GEN3-FM-01:auto_demote_slo_breach",
-                target_stage=1,
-            )
-            auto_demoted = True
-        elif not succeeded or escaped or capability_gap_reason or minted_lease is not None:
-            self._persist_state()
+            minted_lease: EscapeLease | None = None
+            if not succeeded and error_signature:
+                if self._last_error_signature == error_signature:
+                    count = self._consecutive_error_counts.get(error_signature, 0) + 1
+                else:
+                    self._last_error_signature = error_signature
+                    count = 1
+                self._consecutive_error_counts[error_signature] = count
 
-        return {
-            "stage": self._stage,
-            "escape_rate": self.escape_rate,
-            "failure_rate": self.failure_rate,
-            "auto_demoted": auto_demoted,
-            "demotion_receipt": demotion_receipt,
-            "minted_lease": minted_lease.to_dict() if minted_lease is not None else None,
-            "capability_gaps_logged": self._capability_gaps_logged,
-        }
+                if count >= 2:
+                    minted_lease = self.mint_escape_lease(
+                        scope=scope,
+                        reason=f"DO_ESCAPE_LEASE:{error_signature}",
+                        read_only=(scope == "read_only"),
+                        turns=1,
+                    )
+                    self._consecutive_error_counts[error_signature] = 0
+                    self._append_capability_gap(
+                        {
+                            "event": "capability_gap",
+                            "kind": "DO_ESCAPE_LEASE",
+                            "stage": self._stage,
+                            "error_signature": error_signature,
+                            "lease_id": minted_lease.lease_id,
+                            "scope": scope,
+                            "timestamp_utc": _utc_now_iso(),
+                        }
+                    )
+            elif succeeded:
+                self._last_error_signature = None
+                self._consecutive_error_counts.clear()
+
+            auto_demoted = False
+            demotion_receipt: dict[str, Any] | None = None
+            if self._stage >= 2 and (self.escape_rate > 0.05 or self.failure_rate > 0.03):
+                demotion_receipt = self.demote(
+                    reason="GEN3-FM-01:auto_demote_slo_breach",
+                    target_stage=1,
+                )
+                auto_demoted = True
+            elif not succeeded or escaped or capability_gap_reason or minted_lease is not None:
+                self._persist_state()
+
+            return {
+                "stage": self._stage,
+                "escape_rate": self.escape_rate,
+                "failure_rate": self.failure_rate,
+                "auto_demoted": auto_demoted,
+                "demotion_receipt": demotion_receipt,
+                "minted_lease": minted_lease.to_dict() if minted_lease is not None else None,
+                "capability_gaps_logged": self._capability_gaps_logged,
+            }
 
 
 __all__ = [
