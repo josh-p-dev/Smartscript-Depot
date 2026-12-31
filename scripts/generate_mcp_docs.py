@@ -30,7 +30,6 @@ _STRING_EXAMPLES: dict[str, str] = {
     "intent": "explain depot://bases/3gear-core",
     "uri": "depot://bases/3gear-core",
     "target": "depot://bases/3gear-core",
-    "vault_dir": "./vault",
     "root": "./vault",
     "decision": "Summarize active project constraints",
     "query": "project constraints",
@@ -40,9 +39,6 @@ _STRING_EXAMPLES: dict[str, str] = {
     "video_path": "./samples/demo.mp4",
     "prompt": "Verify the primary action in the clip",
     "run_id": "run-001",
-    "ledger_path": "./ledger.sqlite",
-    "ledger": "./ledger.sqlite",
-    "pack_id": "distilled/motif",
     "name": "distilled-workflow",
 }
 
@@ -403,7 +399,7 @@ def render_mcp_docs() -> str:
         "",
         (
             "- [Extending SmartScript Depot](EXTENDING.md) — Author custom SmartScripts, "
-            "Fractal Algebra combinators, `v2.1` packs, and Obsidian context stores."
+            "Fractal Algebra combinators, and `v2.1` packs."
         ),
         (
             "- [Architecture (`v0.4.0` lean core)](ARCHITECTURE_V030.md) — Lean core runtime, "

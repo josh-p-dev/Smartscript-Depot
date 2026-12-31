@@ -12,7 +12,7 @@ from typing import Any
 from smartscript_depot import __version__
 from smartscript_depot.bridge.jsonrpc import JsonRpcServer, _local_doctor, _serialize_manifest
 from smartscript_depot.core.executor import DagExecutor
-from smartscript_depot.core.registry import PackRegistry
+from smartscript_depot.core.registry import PackNotFoundError, PackRegistry
 
 
 def _emit(data: Any, *, as_json: bool, out: str | None = None) -> None:
@@ -76,6 +76,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
     doctor_p = sub.add_parser("doctor", help="Run SmartScript Depot environment self-check.")
     doctor_p.add_argument("--json", action="store_true", help="Emit JSON output.")
+    doctor_p.add_argument(
+        "--live",
+        action="store_true",
+        help="Probe configured provider endpoints for live reachability.",
+    )
 
     do_p = sub.add_parser("do", help="Route an intent through the meta /do router.")
     do_p.add_argument("intent", nargs="?", default="", help="Intent string to route.")
@@ -151,7 +156,8 @@ def _cmd_run(args: argparse.Namespace, registry: PackRegistry) -> int:
         verdict = payload.get("verdict")
         if isinstance(verdict, dict):
             print(f"verdict: {verdict.get('verdict')}")
-    return 0
+    status = payload.get("status") if isinstance(payload, dict) else getattr(receipt, "status", None)
+    return 0 if status == "ok" else 1
 
 
 def _cmd_list(args: argparse.Namespace, registry: PackRegistry) -> int:
@@ -215,14 +221,101 @@ def _cmd_init(args: argparse.Namespace, _registry: PackRegistry) -> int:
     return 0
 
 
+def _format_doctor_providers(providers: dict[str, Any]) -> list[str]:
+    lines = ["", "Providers:"]
+    for name, info in providers.items():
+        if not isinstance(info, dict):
+            lines.append(f"  - {name}: {info}")
+            continue
+        kind = info.get("kind", "unknown")
+        scope = "local" if info.get("local") else "cloud"
+        details = [f"kind={kind}", scope]
+        api_key_env = info.get("api_key_env")
+        if api_key_env:
+            secret_state = "set" if info.get("secret_present") else "missing"
+            details.append(f"{api_key_env}={secret_state}")
+        if "reachable" in info:
+            reach_state = "reachable" if info.get("reachable") else "unreachable"
+            reach_detail = info.get("reachability_detail")
+            details.append(f"{reach_state} ({reach_detail})" if reach_detail else reach_state)
+        lines.append(f"  - {name}: {', '.join(details)}")
+    return lines
+
+
+def _format_doctor_abilities(abilities: dict[str, Any]) -> list[str]:
+    lines = ["", "Abilities:"]
+    for name, info in abilities.items():
+        if not isinstance(info, dict):
+            lines.append(f"  - {name}: {info}")
+            continue
+        provider = info.get("provider", "?")
+        model = info.get("model", "?")
+        state = "ok" if info.get("provider_known", True) else "unknown-provider"
+        fallbacks = info.get("fallbacks") or []
+        fb_text = f", fallbacks={','.join(str(fb) for fb in fallbacks)}" if fallbacks else ""
+        lines.append(f"  - {name}: {provider}/{model} [{state}]{fb_text}")
+    return lines
+
+
+def _format_doctor_pack_dirs(pack_dirs: list[Any]) -> list[str]:
+    lines = ["", "Pack Directories:"]
+    if not pack_dirs:
+        lines.append("  (none)")
+        return lines
+    for entry in pack_dirs:
+        if isinstance(entry, dict):
+            marker = "exists" if entry.get("exists") else "missing"
+            lines.append(f"  - [{marker}] {entry.get('path', '')}")
+        else:
+            lines.append(f"  - {entry}")
+    return lines
+
+
+def _format_doctor_report(report: dict[str, Any]) -> str:
+    """Render a doctor report dict into clean, grouped human-readable sections."""
+    status_label = "OK" if report.get("ok") else "ISSUES FOUND"
+    mode = "live" if report.get("live") else str(report.get("mode") or "offline")
+    lines: list[str] = [f"SmartScript Depot Doctor: {status_label} (mode: {mode})"]
+
+    providers = report.get("providers")
+    if isinstance(providers, dict):
+        lines.extend(_format_doctor_providers(providers))
+
+    abilities = report.get("abilities")
+    if isinstance(abilities, dict):
+        lines.extend(_format_doctor_abilities(abilities))
+
+    pack_dirs = report.get("pack_dirs")
+    if isinstance(pack_dirs, list):
+        lines.extend(_format_doctor_pack_dirs(pack_dirs))
+
+    warnings = report.get("warnings")
+    if isinstance(warnings, list):
+        lines.extend(["", "Warnings:"])
+        lines.extend([f"  - {w}" for w in warnings] if warnings else ["  (none)"])
+
+    if not any(isinstance(report.get(k), (dict, list)) for k in ("providers", "abilities", "pack_dirs")):
+        for key, value in report.items():
+            if key not in ("ok", "mode", "live"):
+                lines.append(f"  {key}: {value}")
+
+    return "\n".join(lines)
+
+
 def _cmd_doctor(args: argparse.Namespace, registry: PackRegistry) -> int:
     try:
         from smartscript_depot.config.loader import run_doctor  # type: ignore[import-not-found]
 
-        report = run_doctor()
+        try:
+            report = run_doctor(live=bool(args.live))
+        except TypeError:
+            report = run_doctor()
     except ImportError:
         report = _local_doctor(registry)
-    _emit(report, as_json=args.json)
+    if args.json:
+        _emit(report, as_json=True)
+    else:
+        print(_format_doctor_report(report))
     return 0
 
 
@@ -290,7 +383,36 @@ def main(argv: list[str] | None = None) -> int:
 
     handler = _COMMAND_HANDLERS.get(args.command)
     if handler is not None:
-        return handler(args, registry)
+        try:
+            return handler(args, registry)
+        except PackNotFoundError as exc:
+            print(
+                f"Error: Pack not found ({exc}). "
+                "Hint: run 'smartscript-depot list' to see available packs or check the URI/path.",
+                file=sys.stderr,
+            )
+            return 1
+        except FileNotFoundError as exc:
+            print(
+                f"Error: File not found ({exc}). "
+                "Hint: verify the file path exists and is readable.",
+                file=sys.stderr,
+            )
+            return 1
+        except json.JSONDecodeError as exc:
+            print(
+                f"Error: Malformed JSON ({exc}). "
+                "Hint: check the JSON syntax (quotes, commas, braces) and try again.",
+                file=sys.stderr,
+            )
+            return 1
+        except ValueError as exc:
+            print(
+                f"Error: Invalid value ({exc}). "
+                "Hint: check your command arguments or run with --help.",
+                file=sys.stderr,
+            )
+            return 1
     parser.print_help()
     return 1
 
