@@ -481,7 +481,9 @@ def test_blood_s0_accelerator_fallback_when_absent(monkeypatch: pytest.MonkeyPat
     accel = BloodS0Accelerator()
     assert accel.is_available() is False
     result = accel.run_s0("hash_check", {"target": "sample.py"})
-    assert result["ok"] is True
+    assert result["ok"] is False
     assert result["backend"] == "python_fallback"
+    assert result["used_native"] is False
     assert result["action"] == "hash_check"
     assert result["payload"] == {"target": "sample.py"}
+    assert result["error"] == "native_binary_unavailable"
