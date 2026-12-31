@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 
 
@@ -25,7 +25,61 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("xoxb-*", re.compile(r"(?<![A-Za-z0-9_-])xoxb-[0-9A-Za-z-]{10,}")),
     ("xoxp-*", re.compile(r"(?<![A-Za-z0-9_-])xoxp-[0-9A-Za-z-]{10,}")),
     ("AKIA*", re.compile(r"(?<![A-Za-z0-9_-])AKIA[0-9A-Z]{16}")),
+    ("github_pat_*", re.compile(r"(?<![A-Za-z0-9_-])github_pat_[A-Za-z0-9_]{12,}")),
+    ("ghu_*", re.compile(r"(?<![A-Za-z0-9_-])ghu_[A-Za-z0-9]{12,}")),
+    ("ghs_*", re.compile(r"(?<![A-Za-z0-9_-])ghs_[A-Za-z0-9]{12,}")),
+    ("ghr_*", re.compile(r"(?<![A-Za-z0-9_-])ghr_[A-Za-z0-9]{12,}")),
+    ("xoxa-*", re.compile(r"(?<![A-Za-z0-9_-])xoxa-[0-9A-Za-z-]{10,}")),
+    ("pem-private-key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    (
+        "bearer-token",
+        re.compile(r"(?<![A-Za-z0-9_-])Bearer\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE),
+    ),
 )
+
+_SENSITIVE_ENV_KEY_MARKERS: tuple[str, ...] = (
+    "_API_KEY",
+    "_SECRET",
+    "_TOKEN",
+    "_PASSWORD",
+    "_PRIVATE_KEY",
+    "AUTHORIZATION",
+    "CREDENTIAL",
+    "BEARER",
+)
+
+
+def scrub_secrets(text: str) -> str:
+    """Redact known raw secret token patterns from text."""
+    if not text:
+        return text
+
+    scrubbed = text
+    for label, pattern in _SECRET_PATTERNS:
+        replacement = "Bearer [REDACTED]" if label == "bearer-token" else "[REDACTED]"
+        scrubbed = pattern.sub(replacement, scrubbed)
+    return scrubbed
+
+
+def scrub_env(
+    env: Mapping[str, str],
+    *,
+    preserve_keys: Collection[str] = (),
+) -> dict[str, str]:
+    """Return a copy of env with sensitive keys and secret values stripped."""
+    preserved = set(preserve_keys)
+    result: dict[str, str] = {}
+    for key, value in env.items():
+        if key in preserved:
+            result[key] = value
+            continue
+        upper_key = key.upper()
+        if any(marker in upper_key for marker in _SENSITIVE_ENV_KEY_MARKERS):
+            continue
+        if any(pattern.search(value) for _, pattern in _SECRET_PATTERNS):
+            continue
+        result[key] = value
+    return result
 
 
 def resolve_secret(

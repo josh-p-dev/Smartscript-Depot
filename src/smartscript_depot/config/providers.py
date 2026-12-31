@@ -10,7 +10,10 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
+import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from collections.abc import Callable
@@ -18,9 +21,20 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from .secrets import resolve_secret
+from .secrets import resolve_secret, scrub_env, scrub_secrets
 
 TransportFn = Callable[[str, dict[str, Any], dict[str, str], float], dict[str, Any]]
+
+
+def _validate_http_url(url: str) -> str:
+    """Ensure *url* uses http or https with a non-empty netloc."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(
+            f"Disallowed URL scheme in {scrub_secrets(url)!r}: "
+            "only http and https are permitted"
+        )
+    return url
 
 
 def _default_json_post_transport(
@@ -30,21 +44,27 @@ def _default_json_post_transport(
     timeout_s: float,
 ) -> dict[str, Any]:
     """POST JSON using stdlib urllib and return the parsed JSON object."""
+    _validate_http_url(url)
     req_headers = {"Content-Type": "application/json", **headers}
     body = json.dumps(payload).encode("utf-8")
-    request = urllib.request.Request(url, data=body, headers=req_headers, method="POST")
+    req_cls = urllib.request.Request
+    opener = urllib.request.urlopen
+    request = req_cls(url, data=body, headers=req_headers, method="POST")
     try:
-        with urllib.request.urlopen(request, timeout=timeout_s) as response:
+        with opener(request, timeout=timeout_s) as response:
             raw = response.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:500]
-        raise RuntimeError(f"HTTP {exc.code} calling {url}: {detail}") from exc
+        detail = scrub_secrets(exc.read().decode("utf-8", errors="replace")[:500])
+        safe_url = scrub_secrets(url)
+        raise RuntimeError(f"HTTP {exc.code} calling {safe_url}: {detail}") from exc
     except urllib.error.URLError as exc:
-        raise RuntimeError(f"Network error calling {url}: {exc.reason}") from exc
+        safe_url = scrub_secrets(url)
+        safe_reason = scrub_secrets(str(exc.reason))
+        raise RuntimeError(f"Network error calling {safe_url}: {safe_reason}") from exc
 
     parsed = json.loads(raw) if raw else {}
     if not isinstance(parsed, dict):
-        raise RuntimeError(f"Expected JSON object response from {url}")  # noqa: TRY004
+        raise RuntimeError(f"Expected JSON object response from {scrub_secrets(url)}")  # noqa: TRY004
     return parsed
 
 
@@ -144,8 +164,24 @@ class OpenRouterClient:
 
         if use_cache:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
-            with cache_path.open("w", encoding="utf-8") as fh:
-                json.dump(enriched, fh, sort_keys=True, indent=2)
+            tmp_path: str | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=self.cache_dir,
+                    prefix=f".{cache_path.stem}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as fh:
+                    tmp_path = fh.name
+                    json.dump(enriched, fh, sort_keys=True, indent=2)
+                    fh.flush()
+                os.replace(tmp_path, cache_path)
+            except Exception:
+                if tmp_path is not None:
+                    Path(tmp_path).unlink(missing_ok=True)
+                raise
 
         return {**enriched, "cache_hit": False}
 
@@ -208,16 +244,11 @@ class JevS1Client:
                 "reason": f"Missing secret in env var {self.api_key_env}",
             }
 
-        extra_images = extra.pop("images", None)
         image_list: list[str] = []
         if image is not None:
             image_list.append(image)
         if images:
             image_list.extend(images)
-        if isinstance(extra_images, (list, tuple)):
-            image_list.extend(extra_images)
-        elif isinstance(extra_images, str):
-            image_list.append(extra_images)
 
         q_spec: dict[str, Any] = {"type": primitive, "instructions": prompt}
         if primitive == "choice" and options:
@@ -403,23 +434,28 @@ class ProcessInvokeClient:
 
         effective_timeout = self.timeout_s if timeout_s is None else timeout_s
         effective_cwd = self.cwd if cwd is None else cwd
-        effective_env: dict[str, str] | None
-        if self.env is not None or env is not None:
-            effective_env = {**os.environ, **(self.env or {}), **(env or {})}
-        else:
-            effective_env = None
+        explicit_env = {**(self.env or {}), **(env or {})}
+        effective_env = scrub_env(
+            {**os.environ, **explicit_env},
+            preserve_keys=explicit_env.keys(),
+        )
+
+        run_kwargs: dict[str, Any] = {
+            "shell": False,
+            "input": stdin_text,
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": effective_timeout,
+            "env": effective_env,
+            "cwd": effective_cwd,
+        }
+        if sys.platform == "win32":
+            run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
         run_fn = self._runner if self._runner is not None else subprocess.run
-        proc = run_fn(
-            cmd,
-            shell=False,
-            input=stdin_text,
-            capture_output=True,
-            text=True,
-            timeout=effective_timeout,
-            env=effective_env,
-            cwd=effective_cwd,
-        )
+        proc = run_fn(cmd, **run_kwargs)
 
         returncode = int(proc.returncode)
         stdout = (
@@ -432,6 +468,8 @@ class ProcessInvokeClient:
             if isinstance(proc.stderr, str)
             else ("" if proc.stderr is None else str(proc.stderr))
         )
+        stdout = scrub_secrets(stdout)
+        stderr = scrub_secrets(stderr)
 
         result: dict[str, Any] = {
             "ok": returncode == 0,
