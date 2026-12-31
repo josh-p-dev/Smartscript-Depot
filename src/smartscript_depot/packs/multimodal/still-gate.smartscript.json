@@ -1,10 +1,16 @@
 {
-  "schema_version": "smartscript.v2",
-  "id": "depot://multimodal/still-gate",
+  "schema_version": "smartscript.v2.1",
+  "id": "multimodal/still-gate",
   "name": "still-gate",
   "version": "0.2.0",
   "ability": "multimodal.still_gate",
-  "maturity": "beta",
+  "maturity": {
+    "stage": 1,
+    "provenance": "live_execution",
+    "fallback_ref": "depot://multimodal/still-gate",
+    "usage_count": 0,
+    "reason": "beta"
+  },
   "expr": {
     "engine": "smartscript.expr.v1",
     "allow": [
@@ -60,5 +66,6 @@
   ],
   "metadata": {
     "description": "Hosted Jev S1 still-image gate supporting PNG/JPEG validation, contact-strip metadata, and noul/choice/score/box primitives."
-  }
+  },
+  "uri": "depot://multimodal/still-gate"
 }

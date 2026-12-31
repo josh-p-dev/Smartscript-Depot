@@ -9,7 +9,7 @@
   "uses": [],
   "mixins": [],
   "maturity": {
-    "stage": "experimental",
+    "stage": 0,
     "provenance": "builtin",
     "fallback_ref": "depot://bases/3gear-core",
     "usage_count": 0,

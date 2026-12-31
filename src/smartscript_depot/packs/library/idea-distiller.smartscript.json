@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "schema_version": "smartscript.v2.1",
-  "id": "idea-distiller",
+  "id": "library/idea-distiller",
   "extends": "depot://bases/3gear-core",
   "uri": "depot://library/idea-distiller",
   "name": "Idea Distiller",
@@ -11,9 +11,6 @@
     "s0_local",
     "s1_gate",
     "s2_fast"
-  ],
-  "effects": [
-    "read_only"
   ],
   "maturity": {
     "stage": 0,
@@ -321,5 +318,8 @@
     "algebra",
     "v2.1",
     "3gear"
+  ],
+  "effect_row": [
+    "read_only"
   ]
 }

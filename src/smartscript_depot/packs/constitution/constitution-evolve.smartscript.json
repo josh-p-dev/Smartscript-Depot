@@ -4,7 +4,7 @@
     "depot://bases/3gear-core",
     "depot://bases/mixin-constitutional"
   ],
-  "id": "constitution-evolve",
+  "id": "constitution/constitution-evolve",
   "name": "Constitution Evolve Portal",
   "description": "Synthesizes evidence-backed constitutional evolution candidates from live outcomes while preserving automatic rollback on consecutive failures.",
   "version": "1.0.0",
@@ -49,5 +49,7 @@
       "task": "gate_evolution_candidate_for_amend_portal",
       "requires_signed_receipt": true
     }
-  }
+  },
+  "schema_version": "smartscript.v2.1",
+  "uri": "depot://constitution/constitution-evolve"
 }

@@ -1,5 +1,5 @@
 {
-  "schema_version": "smartscript.v2",
+  "schema_version": "smartscript.v2.1",
   "id": "bases/3gear-core",
   "name": "3gear-core",
   "version": "0.1.0",
@@ -47,5 +47,6 @@
   "metadata": {
     "role": "base",
     "description": "Canonical S0 -> S1 -> S2 3-gear SmartScript base manifest."
-  }
+  },
+  "uri": "depot://bases/3gear-core"
 }
