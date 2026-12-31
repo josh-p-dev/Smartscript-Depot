@@ -10,6 +10,7 @@ from types import TracebackType
 from typing import Any, Self
 
 from smartscript_depot.constitution.kernel import canonical_json_bytes
+from smartscript_depot.native._subprocess import _silent_subprocess_kwargs
 from smartscript_depot.native.capability import (
     BackendSelectionV1,
     NativeCapabilityReportV1,
@@ -142,44 +143,79 @@ class BloodS0Accelerator:
         try:
             proc = subprocess.run(
                 [binary, "s0", "--action", str(action)],
-                input=json.dumps(payload, default=str),
-                text=True,
+                input=json.dumps(payload, default=str).encode("utf-8"),
                 capture_output=True,
+                text=False,
                 timeout=self.timeout_seconds,
                 check=False,
                 shell=False,
+                **_silent_subprocess_kwargs(),
             )
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, subprocess.SubprocessError) as exc:
             if action in PURE_S0_OPS:
                 return self._python_fast_path(action, payload)
             return {
-                "ok": True,
+                "ok": False,
                 "backend": "python_fallback",
+                "used_native": False,
                 "action": action,
                 "payload": payload,
+                "error": f"native_subprocess_error: {type(exc).__name__}: {exc}",
             }
         else:
-            if proc.returncode == 0 and proc.stdout.strip():
+            stderr_text = (
+                proc.stderr.decode("utf-8", errors="replace").strip()
+                if isinstance(proc.stderr, (bytes, bytearray))
+                else str(proc.stderr or "").strip()
+            )
+            if proc.returncode == 0 and proc.stdout and proc.stdout.strip():
                 try:
-                    parsed = json.loads(proc.stdout)
-                except json.JSONDecodeError:
-                    parsed = {"raw_output": proc.stdout.strip()}
-                return {
-                    "ok": True,
-                    "backend": "blood",
-                    "used_native": True,
-                    "action": action,
-                    "result": parsed,
-                }
+                    raw_stdout = (
+                        proc.stdout.decode("utf-8-sig")
+                        if isinstance(proc.stdout, (bytes, bytearray))
+                        else str(proc.stdout).lstrip("\ufeff")
+                    )
+                except UnicodeDecodeError:
+                    return {
+                        "ok": False,
+                        "backend": "blood",
+                        "used_native": True,
+                        "action": action,
+                        "error": "invalid_native_utf8",
+                    }
+                if raw_stdout.strip():
+                    try:
+                        parsed = json.loads(raw_stdout)
+                    except json.JSONDecodeError:
+                        return {
+                            "ok": False,
+                            "backend": "blood",
+                            "used_native": True,
+                            "action": action,
+                            "error": "malformed_native_json",
+                            "raw_output": raw_stdout.strip(),
+                        }
+                    return {
+                        "ok": True,
+                        "backend": "blood",
+                        "used_native": True,
+                        "action": action,
+                        "result": parsed,
+                    }
             if action in PURE_S0_OPS:
                 return self._python_fast_path(action, payload)
-            return {
-                "ok": True,
+            result: dict[str, Any] = {
+                "ok": False,
                 "backend": "python_fallback",
+                "used_native": False,
                 "action": action,
                 "payload": payload,
+                "error": "native_execution_failed" if proc.returncode != 0 else "empty_native_output",
                 "blood_returncode": proc.returncode,
             }
+            if stderr_text:
+                result["stderr"] = stderr_text
+            return result
 
     def run_s0(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Execute an S0 action via persistent worker, oneshot Blood, or pure Python."""
@@ -210,8 +246,10 @@ class BloodS0Accelerator:
             return self._python_fast_path(action, payload)
 
         return {
-            "ok": True,
+            "ok": False,
             "backend": "python_fallback",
+            "used_native": False,
             "action": action,
             "payload": payload,
+            "error": "native_binary_unavailable",
         }

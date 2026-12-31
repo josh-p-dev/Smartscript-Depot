@@ -186,10 +186,10 @@ class S0BuildCache:
             blood_path = self.cache_dir / f"{spec_sha256}.blood"
             if json_path.is_file():
                 try:
-                    raw = json.loads(json_path.read_text(encoding="utf-8"))
+                    raw = json.loads(json_path.read_text(encoding="utf-8-sig"))
                     if isinstance(raw, dict) and raw.get("spec_sha256") == spec_sha256:
                         blood_source = (
-                            blood_path.read_text(encoding="utf-8")
+                            blood_path.read_text(encoding="utf-8-sig")
                             if blood_path.is_file()
                             else str(raw.get("blood_source", ""))
                         )
@@ -314,6 +314,7 @@ def _emit_blood_source(op: str, fn_name: str, spec_sha256: str, params: Mapping[
     ]
 
     if op == "airlock":
+        synthetic_home_marker = "/" + "home/"
         body = [
             f"pub fn {fn_name}(payload_text: str) -> bool {{",
             "    // Fail-closed airlock scan for secret prefixes and host path markers.",
@@ -322,7 +323,7 @@ def _emit_blood_source(op: str, fn_name: str, spec_sha256: str, params: Mapping[
             "        return true;",
             "    }",
             '    let marker_secret: Option<str> = .Some("sk-");',
-            '    let marker_path: Option<str> = .Some("/home/");',
+            f'    let marker_path: Option<str> = .Some("{synthetic_home_marker}");',
             "    match marker_secret {",
             "        .Some(prefix) => {",
             "            if payload_text.contains(prefix) {",

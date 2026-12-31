@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from types import TracebackType
 from typing import Any, Self
 
+from smartscript_depot.native._subprocess import _silent_subprocess_kwargs
 from smartscript_depot.native.capability import (
     NativeCapabilityReportV1,
     probe_native_capabilities,
@@ -143,8 +144,9 @@ class PersistentS0Worker:
                 self._command = None
 
         self._lock = threading.RLock()
-        self._proc: subprocess.Popen[str] | None = None
-        self._stdout_queue: queue.Queue[str | None] | None = None
+        self._generation: int = 0
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._stdout_queue: queue.Queue[bytes | None] | None = None
         self._stdout_thread: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
         self._stderr_tail: collections.deque[str] = collections.deque(maxlen=32)
@@ -167,6 +169,11 @@ class PersistentS0Worker:
     def _is_alive_locked(self) -> bool:
         return self._proc is not None and self._proc.poll() is None
 
+    def _set_last_error_for_gen(self, gen: int, message: str) -> None:
+        with self._lock:
+            if self._generation == gen:
+                self._last_error = message
+
     def _spawn_locked(self) -> bool:
         if self._command is None:
             return False
@@ -181,9 +188,7 @@ class PersistentS0Worker:
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                bufsize=1,
+                **_silent_subprocess_kwargs(),
             )
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             self._last_error = f"spawn_failed: {type(exc).__name__}: {exc}"
@@ -191,38 +196,40 @@ class PersistentS0Worker:
             self._stdout_queue = None
             return False
 
-        line_queue: queue.Queue[str | None] = queue.Queue()
+        self._generation += 1
+        gen = self._generation
+        line_queue: queue.Queue[bytes | None] = queue.Queue()
         stderr_tail = self._stderr_tail
 
-        def _read_stdout(stream: Any, out_q: queue.Queue[str | None]) -> None:
+        def _read_stdout(stream: Any, out_q: queue.Queue[bytes | None], worker_gen: int) -> None:
             try:
                 if stream is not None:
                     for raw_line in stream:
                         out_q.put(raw_line)
             except (OSError, ValueError) as exc:
-                self._last_error = f"stdout_reader_error: {type(exc).__name__}: {exc}"
+                self._set_last_error_for_gen(worker_gen, f"stdout_reader_error: {type(exc).__name__}: {exc}")
             finally:
                 out_q.put(None)
 
-        def _drain_stderr(stream: Any, tail: collections.deque[str]) -> None:
+        def _drain_stderr(stream: Any, tail: collections.deque[str], worker_gen: int) -> None:
             try:
                 if stream is not None:
                     for raw_line in stream:
-                        stripped = raw_line.strip()
+                        stripped = raw_line.decode("utf-8", errors="replace").strip()
                         if stripped:
                             tail.append(stripped)
             except (OSError, ValueError) as exc:
-                self._last_error = f"stderr_reader_error: {type(exc).__name__}: {exc}"
+                self._set_last_error_for_gen(worker_gen, f"stderr_reader_error: {type(exc).__name__}: {exc}")
 
         stdout_thread = threading.Thread(
             target=_read_stdout,
-            args=(proc.stdout, line_queue),
+            args=(proc.stdout, line_queue, gen),
             name=f"s0-stdout-{proc.pid}",
             daemon=True,
         )
         stderr_thread = threading.Thread(
             target=_drain_stderr,
-            args=(proc.stderr, stderr_tail),
+            args=(proc.stderr, stderr_tail, gen),
             name=f"s0-stderr-{proc.pid}",
             daemon=True,
         )
@@ -236,6 +243,7 @@ class PersistentS0Worker:
         return True
 
     def _terminate_process_locked(self) -> None:
+        self._generation += 1
         proc = self._proc
         stdout_thread = self._stdout_thread
         stderr_thread = self._stderr_thread
@@ -313,7 +321,7 @@ class PersistentS0Worker:
             + "\n"
         )
         try:
-            proc.stdin.write(wire_line)
+            proc.stdin.write(wire_line.encode("utf-8"))
             proc.stdin.flush()
         except (BrokenPipeError, OSError, ValueError) as exc:
             self._last_error = f"write_failed: {type(exc).__name__}: {exc}"
@@ -330,7 +338,13 @@ class PersistentS0Worker:
             return ("crashed", None)
 
         try:
-            parsed = json.loads(raw_line)
+            decoded_line = raw_line.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            self._last_error = f"invalid_native_utf8: {exc}"
+            return ("malformed_response", None)
+
+        try:
+            parsed = json.loads(decoded_line)
         except json.JSONDecodeError as exc:
             self._last_error = f"malformed_json: {exc}"
             return ("malformed_response", None)
@@ -593,7 +607,7 @@ class PersistentS0WorkerPool:
         auto_start: bool = False,
     ) -> None:
         if pool_size is None:
-            resolved_size = max(1, min(4, os.cpu_count() or 1))
+            resolved_size = max(1, os.cpu_count() or 1)
         else:
             if isinstance(pool_size, bool) or not isinstance(pool_size, int) or pool_size < 1:
                 raise ValueError("pool_size must be an integer >= 1")
