@@ -12,6 +12,7 @@ from .providers import (
     ProcessInvokeClient,
 )
 from .schema import AbilityConfig, AbilityNeed, DepotConfig, ProviderConfig, ResolvedRoute
+from .secrets import scrub_secrets
 
 
 class RoutingError(RuntimeError):
@@ -75,28 +76,37 @@ def _extract_s2_content(raw: dict[str, Any]) -> str:
 def _is_s1_unavailable(raw: Any) -> bool:
     if not isinstance(raw, dict):
         return True
+    status = str(raw.get("status", "")).strip().lower()
+    verdict = str(raw.get("verdict", "")).strip().upper()
     return (
-        raw.get("status") == "intelligence_unavailable"
+        status in ("intelligence_unavailable", "error")
+        or verdict == "INTELLIGENCE_UNAVAILABLE"
         or raw.get("ok") is False
-        or ("error" in raw and raw.get("status") != "ok")
+        or ("error" in raw and status != "ok")
     )
 
 
 def _is_s2_unavailable(raw: Any) -> bool:
     if not isinstance(raw, dict):
         return True
-    return raw.get("status") in ("intelligence_unavailable", "error") or (
-        raw.get("ok") is False
+    status = str(raw.get("status", "")).strip().lower()
+    verdict = str(raw.get("verdict", "")).strip().upper()
+    return (
+        status in ("intelligence_unavailable", "error")
+        or verdict == "INTELLIGENCE_UNAVAILABLE"
+        or raw.get("ok") is False
     )
 
 
 def _is_http_unavailable(resp: Any) -> bool:
     if not isinstance(resp, dict):
         return True
+    status = str(resp.get("status", "")).strip().lower()
+    verdict = str(resp.get("verdict", "")).strip().upper()
     return (
-        resp.get("status") in ("intelligence_unavailable", "error")
+        status in ("intelligence_unavailable", "error")
+        or verdict == "INTELLIGENCE_UNAVAILABLE"
         or resp.get("ok") is False
-        or str(resp.get("verdict", "")).upper() == "INTELLIGENCE_UNAVAILABLE"
     )
 
 
@@ -575,7 +585,7 @@ class CapabilityRouter:
                 "verdict": "INTELLIGENCE_UNAVAILABLE",
                 "escalate": True,
                 "provenance": "intelligence_unavailable",
-                "error": str(exc),
+                "error": scrub_secrets(str(exc)),
                 "step_id": step_id,
                 "raw": {},
             }
@@ -591,7 +601,7 @@ class CapabilityRouter:
                 "verdict": "INTELLIGENCE_UNAVAILABLE",
                 "escalate": True,
                 "provenance": "intelligence_unavailable",
-                "error": str(err),
+                "error": scrub_secrets(str(err)),
                 "step_id": step_id,
                 "raw": raw,
             }
@@ -645,7 +655,7 @@ class CapabilityRouter:
                 "ok": False,
                 "verdict": "INTELLIGENCE_UNAVAILABLE",
                 "provenance": "intelligence_unavailable",
-                "error": str(exc),
+                "error": scrub_secrets(str(exc)),
                 "step_id": step_id,
                 "raw": {},
             }
@@ -660,7 +670,7 @@ class CapabilityRouter:
                 "ok": False,
                 "verdict": "INTELLIGENCE_UNAVAILABLE",
                 "provenance": "intelligence_unavailable",
-                "error": str(err),
+                "error": scrub_secrets(str(err)),
                 "step_id": step_id,
                 "raw": raw,
             }
@@ -720,11 +730,13 @@ class CapabilityRouter:
                 "ok": False,
                 "status": "intelligence_unavailable",
                 "verdict": "INTELLIGENCE_UNAVAILABLE",
-                "error": str(exc),
+                "error": scrub_secrets(str(exc)),
             }
 
         if _is_http_unavailable(resp):
             base = resp if isinstance(resp, dict) else {}
+            if isinstance(base.get("error"), str):
+                base = {**base, "error": scrub_secrets(base["error"])}
             return {
                 **base,
                 "ok": False,
@@ -752,7 +764,7 @@ class CapabilityRouter:
                 "ok": False,
                 "verdict": "INTELLIGENCE_UNAVAILABLE",
                 "provenance": "intelligence_unavailable",
-                "error": str(exc),
+                "error": scrub_secrets(str(exc)),
                 "raw": {},
             }
 
@@ -766,7 +778,7 @@ class CapabilityRouter:
                 "ok": False,
                 "verdict": "INTELLIGENCE_UNAVAILABLE",
                 "provenance": "intelligence_unavailable",
-                "error": str(err),
+                "error": scrub_secrets(str(err)),
                 "raw": raw,
             }
 

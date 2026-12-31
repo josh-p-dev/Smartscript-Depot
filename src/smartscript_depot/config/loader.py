@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -331,8 +332,7 @@ def _apply_layer(config: DepotConfig, layer: dict[str, Any], source: str) -> Non
 
 
 def _read_toml(path: Path) -> dict[str, Any]:
-    with path.open("rb") as handle:
-        return tomllib.load(handle)
+    return tomllib.loads(path.read_text(encoding="utf-8-sig"))
 
 
 def load_config(
@@ -387,10 +387,23 @@ def init_global_config(path: Path | None = None, force: bool = False) -> Path:
     return target
 
 
+def _validate_http_url(url: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("Disallowed URL scheme: only http and https are permitted")
+    return url
+
+
 def _probe_url(url: str, timeout: float = 2.0) -> tuple[bool, str]:
-    request = urllib.request.Request(url, method="HEAD")
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        validated_url = _validate_http_url(url)
+    except ValueError:
+        return False, "DisallowedUrlScheme"
+    req_cls = urllib.request.Request
+    opener = urllib.request.urlopen
+    request = req_cls(validated_url, method="HEAD")
+    try:
+        with opener(request, timeout=timeout) as response:
             return True, f"http_{response.status}"
     except urllib.error.HTTPError as exc:
         # Receiving an HTTP response proves the endpoint is reachable.
