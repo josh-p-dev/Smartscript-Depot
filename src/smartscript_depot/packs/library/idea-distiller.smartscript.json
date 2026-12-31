@@ -20,7 +20,7 @@
     "provenance": "s0_deterministic",
     "fallback_ref": "depot://library/idea-distiller#s0",
     "usage_count": 0,
-    "reason": "S0 deterministic distillation with optional local-only depot://context/descend vault linking."
+    "reason": "S0 deterministic distillation with optional local-only context descent vault linking."
   },
   "expr": {
     "op": "Pipe",
@@ -69,7 +69,6 @@
             "op": "Invoke",
             "kind": "local",
             "target": "context_descend",
-            "ref": "depot://context/descend",
             "label": "Context Descend (local_only)",
             "effects": [
               "read_only"
@@ -175,7 +174,7 @@
       },
       "vault_root": {
         "type": "string",
-        "description": "Optional local Obsidian vault directory queried read-only via depot://context/descend."
+        "description": "Optional local Obsidian vault directory queried read-only via local context descent."
       },
       "scopes": {
         "type": "array",
@@ -308,7 +307,7 @@
       },
       "context_receipt": {
         "type": "object",
-        "description": "Verifiable local-only depot://context/descend receipt when vault_root is provided."
+        "description": "Verifiable local-only context descent receipt when vault_root is provided."
       }
     }
   },

@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import graphlib
 import json
+import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -31,6 +32,7 @@ class DagNode:
     params: dict[str, Any] = field(default_factory=dict)
     depends_on: list[str] = field(default_factory=list)
     on_error: str = "fail"
+    _depends_on_explicit: bool = field(default=False, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -48,6 +50,7 @@ class DagNode:
         if not node_id:
             msg = "DAG step node is missing required non-empty 'id'"
             raise DagValidationError(msg)
+        depends_on_explicit = "depends_on" in data and data["depends_on"] is not None
         deps = data.get("depends_on") or []
         if isinstance(deps, str):
             deps = [deps]
@@ -58,6 +61,7 @@ class DagNode:
             params=copy.deepcopy(dict(data.get("params") or {})),
             depends_on=[str(d) for d in deps],
             on_error=str(data.get("on_error", "fail")),
+            _depends_on_explicit=depends_on_explicit,
         )
 
 
@@ -78,6 +82,7 @@ class DagManifest:
     metadata: dict[str, Any] = field(default_factory=dict)
     maturity: dict[str, Any] | None = None
     expr: dict[str, Any] | None = None
+    _source_path: str = field(default="", repr=False, compare=False)
 
     @property
     def maturity_meta(self) -> dict[str, Any] | None:
@@ -191,21 +196,28 @@ def _merge_unique_strings(base: list[str], overlay: list[str]) -> list[str]:
 
 
 def _merge_steps(base_steps: list[DagNode], overlay_steps: list[DagNode]) -> list[DagNode]:
-    by_id: dict[str, DagNode] = {step.id: DagNode.from_dict(step.to_dict()) for step in base_steps}
+    by_id: dict[str, DagNode] = {step.id: copy.deepcopy(step) for step in base_steps}
     order: list[str] = [step.id for step in base_steps]
     for step in overlay_steps:
         if step.id in by_id:
             prev = by_id[step.id]
+            if step._depends_on_explicit or step.depends_on:
+                merged_depends_on = list(step.depends_on)
+                merged_explicit = True
+            else:
+                merged_depends_on = list(prev.depends_on)
+                merged_explicit = prev._depends_on_explicit
             by_id[step.id] = DagNode(
                 id=step.id,
                 kind=step.kind or prev.kind,
                 ref=step.ref or prev.ref,
                 params=_deep_merge_dicts(prev.params, step.params),
-                depends_on=list(step.depends_on) if step.depends_on else list(prev.depends_on),
+                depends_on=merged_depends_on,
                 on_error=step.on_error or prev.on_error,
+                _depends_on_explicit=merged_explicit,
             )
         else:
-            by_id[step.id] = DagNode.from_dict(step.to_dict())
+            by_id[step.id] = copy.deepcopy(step)
             order.append(step.id)
     return [by_id[sid] for sid in order]
 
@@ -236,6 +248,50 @@ def deep_merge_manifests(base: DagManifest, overlay: DagManifest) -> DagManifest
     )
 
 
+def _canonicalize_ref(ref: str) -> str:
+    raw = str(ref).strip()
+    if not raw:
+        return ""
+    if raw.startswith("depot://"):
+        base = raw.split("#", 1)[0][len("depot://") :].strip("/")
+        if base.endswith(".smartscript.json"):
+            base = base[: -len(".smartscript.json")]
+        elif base.endswith(".json"):
+            base = base[: -len(".json")]
+        return base.replace("\\", "/")
+    candidate = Path(raw)
+    for probe in (
+        candidate,
+        Path(f"{raw}.smartscript.json"),
+        Path(f"{raw}.json"),
+    ):
+        try:
+            if probe.is_file():
+                return f"path:{os.path.normcase(str(probe.resolve()))}"
+        except OSError:
+            pass
+    base = raw.split("#", 1)[0].strip("/")
+    if base.endswith(".smartscript.json"):
+        base = base[: -len(".smartscript.json")]
+    elif base.endswith(".json"):
+        base = base[: -len(".json")]
+    return base.replace("\\", "/")
+
+
+def _manifest_canonical_keys(manifest: DagManifest) -> tuple[str, ...]:
+    keys: list[str] = []
+    primary = manifest.id or manifest.name
+    if primary:
+        canon_primary = _canonicalize_ref(primary)
+        if canon_primary and canon_primary not in keys:
+            keys.append(canon_primary)
+    if manifest._source_path:
+        canon_path = _canonicalize_ref(manifest._source_path)
+        if canon_path and canon_path not in keys:
+            keys.append(canon_path)
+    return tuple(keys)
+
+
 def resolve_manifest_inheritance(
     manifest: DagManifest,
     loader: Callable[[str], DagManifest],
@@ -243,22 +299,24 @@ def resolve_manifest_inheritance(
 ) -> DagManifest:
     """Resolve `extends` inheritance chain recursively, raising on cycles."""
     stack = _stack if _stack is not None else ()
-    current_id = manifest.id or manifest.name
-    if current_id and current_id in stack:
-        cycle = " -> ".join((*stack, current_id))
-        msg = f"Inheritance cycle detected: {cycle}"
-        raise InheritanceCycleError(msg)
+    current_keys = _manifest_canonical_keys(manifest)
+    for key in current_keys:
+        if key in stack:
+            cycle = " -> ".join((*stack, key))
+            msg = f"Inheritance cycle detected: {cycle}"
+            raise InheritanceCycleError(msg)
 
     if not manifest.extends:
         return DagManifest.from_dict(manifest.to_dict())
 
-    next_stack = (*stack, current_id) if current_id else stack
+    next_stack = (*stack, *current_keys)
     parents = [manifest.extends] if isinstance(manifest.extends, str) else list(manifest.extends)
 
     merged: DagManifest | None = None
     for parent_ref in parents:
-        if parent_ref in next_stack:
-            cycle = " -> ".join((*next_stack, parent_ref))
+        canon_ref = _canonicalize_ref(parent_ref)
+        if canon_ref and canon_ref in next_stack:
+            cycle = " -> ".join((*next_stack, canon_ref))
             msg = f"Inheritance cycle detected: {cycle}"
             raise InheritanceCycleError(msg)
         parent_manifest = loader(parent_ref)
@@ -281,13 +339,14 @@ def resolve_nested_uses(
 ) -> dict[str, DagManifest]:
     """Recursively resolve all manifest `uses` and step `call` references, raising on cycles."""
     stack = _stack if _stack is not None else ()
-    current_id = manifest.id or manifest.name
-    if current_id and current_id in stack:
-        cycle = " -> ".join((*stack, current_id))
-        msg = f"Nested use cycle detected: {cycle}"
-        raise NestedUseCycleError(msg)
+    current_keys = _manifest_canonical_keys(manifest)
+    for key in current_keys:
+        if key in stack:
+            cycle = " -> ".join((*stack, key))
+            msg = f"Nested use cycle detected: {cycle}"
+            raise NestedUseCycleError(msg)
 
-    next_stack = (*stack, current_id) if current_id else stack
+    next_stack = (*stack, *current_keys)
     refs: list[str] = list(manifest.uses)
     for step in manifest.steps:
         if step.kind == "call" and step.ref and step.ref not in refs:
@@ -295,8 +354,9 @@ def resolve_nested_uses(
 
     resolved: dict[str, DagManifest] = {}
     for ref in refs:
-        if ref in next_stack:
-            cycle = " -> ".join((*next_stack, ref))
+        canon_ref = _canonicalize_ref(ref)
+        if canon_ref and canon_ref in next_stack:
+            cycle = " -> ".join((*next_stack, canon_ref))
             msg = f"Nested use cycle detected: {cycle}"
             raise NestedUseCycleError(msg)
         child = loader(ref)
@@ -338,8 +398,9 @@ def topological_sort_steps(steps: list[DagNode]) -> list[DagNode]:
 def load_manifest_from_file(path: Path | str) -> DagManifest:
     """Load a DagManifest from a JSON file path."""
     file_path = Path(path)
-    data = json.loads(file_path.read_text(encoding="utf-8"))
+    data = json.loads(file_path.read_text(encoding="utf-8-sig"))
     manifest = DagManifest.from_dict(data)
+    manifest._source_path = str(file_path.resolve())
     if not manifest.id:
         stem = file_path.name
         if stem.endswith(".smartscript.json"):

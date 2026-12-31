@@ -30,8 +30,9 @@
     ],
     "steps": [
       {
-        "op": "Ref",
-        "ref": "depot://context/descend",
+        "op": "Invoke",
+        "kind": "local",
+        "target": "descend_context",
         "effects": [
           "read_only"
         ]
@@ -68,7 +69,7 @@
     {
       "id": "descend_context",
       "kind": "det",
-      "ref": "depot://context/descend",
+      "ref": "",
       "params": {
         "action": "descend",
         "include_ancestors": true
@@ -121,7 +122,7 @@
   ],
   "metadata": {
     "role": "meta",
-    "description": "Decision-scoped context slicing composing depot://context/descend >> Fence(airlock) with cone filtering and partial parameter binding.",
+    "description": "Decision-scoped context slicing composing local context descent >> Fence(airlock) with cone filtering and partial parameter binding.",
     "tags": [
       "meta",
       "context",
