@@ -1,5 +1,5 @@
 {
-  "schema_version": "smartscript.v2",
+  "schema_version": "smartscript.v2.1",
   "schema": "smartscript.v2",
   "id": "meta/smartscript-composer",
   "name": "SmartScript Composer",
@@ -50,7 +50,11 @@
       "params": {
         "action": "security_fence",
         "nonce_fenced": true,
-        "guards": ["injection", "airlock", "ast"]
+        "guards": [
+          "injection",
+          "airlock",
+          "ast"
+        ]
       },
       "depends_on": []
     },
@@ -61,7 +65,9 @@
         "threshold": 0.88,
         "on_hit": "parameterize_existing"
       },
-      "depends_on": ["s0_security_fence"]
+      "depends_on": [
+        "s0_security_fence"
+      ]
     },
     {
       "id": "s2_primitives_first_synthesize",
@@ -70,7 +76,9 @@
         "strategy": "primitives_first",
         "target_ir": "smartscript.v2.1"
       },
-      "depends_on": ["s1_semantic_dedup"]
+      "depends_on": [
+        "s1_semantic_dedup"
+      ]
     },
     {
       "id": "s0_validate_and_store_ephemeral",
@@ -80,7 +88,9 @@
         "ttl_days": 7,
         "promotion_min_usage_count": 3
       },
-      "depends_on": ["s2_primitives_first_synthesize"]
+      "depends_on": [
+        "s2_primitives_first_synthesize"
+      ]
     }
   ]
 }

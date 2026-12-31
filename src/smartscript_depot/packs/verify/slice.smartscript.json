@@ -1,5 +1,5 @@
 {
-  "schema_version": "smartscript.v2",
+  "schema_version": "smartscript.v2.1",
   "schema": "smartscript.v2",
   "id": "verify/slice",
   "name": "Verify Slice Nozzle",
@@ -42,7 +42,11 @@
       "kind": "det",
       "params": {
         "action": "syntax_and_airlock",
-        "checks": ["ast_syntax", "airlock", "injection"]
+        "checks": [
+          "ast_syntax",
+          "airlock",
+          "injection"
+        ]
       },
       "depends_on": []
     },
@@ -52,7 +56,9 @@
       "params": {
         "action": "targeted_checks"
       },
-      "depends_on": ["s0_syntax_and_airlock"]
+      "depends_on": [
+        "s0_syntax_and_airlock"
+      ]
     },
     {
       "id": "s0_sign_do_receipt",
@@ -62,7 +68,9 @@
         "algorithm": "HMAC-SHA256",
         "receipt_schema": "do.receipt.v1"
       },
-      "depends_on": ["s0_targeted_checks"]
+      "depends_on": [
+        "s0_targeted_checks"
+      ]
     }
   ]
 }

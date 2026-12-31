@@ -1,5 +1,5 @@
 {
-  "schema_version": "smartscript.v2",
+  "schema_version": "smartscript.v2.1",
   "schema": "smartscript.v2",
   "id": "meta/do",
   "name": "Meta Do Router",
@@ -54,7 +54,11 @@
       "kind": "det",
       "params": {
         "action": "airlock_and_stack_guard",
-        "guards": ["airlock", "do_stack_depth", "cycle_detection"]
+        "guards": [
+          "airlock",
+          "do_stack_depth",
+          "cycle_detection"
+        ]
       },
       "depends_on": []
     },
@@ -65,7 +69,9 @@
         "action": "precision_leaf_bypass",
         "bypass_target": "local"
       },
-      "depends_on": ["s0_airlock_and_stack_guard"]
+      "depends_on": [
+        "s0_airlock_and_stack_guard"
+      ]
     },
     {
       "id": "s1_six_meta_questions",
@@ -81,7 +87,9 @@
           "friction_fuel_worth_harvesting"
         ]
       },
-      "depends_on": ["s0_precision_leaf_bypass"]
+      "depends_on": [
+        "s0_precision_leaf_bypass"
+      ]
     },
     {
       "id": "s2_dispatch_or_compose",
@@ -90,7 +98,9 @@
         "mode": "dispatch_or_compose",
         "composer_ref": "depot://meta/smartscript-composer"
       },
-      "depends_on": ["s1_six_meta_questions"]
+      "depends_on": [
+        "s1_six_meta_questions"
+      ]
     },
     {
       "id": "s0_sign_receipt",
@@ -99,7 +109,9 @@
         "action": "sign_receipt",
         "receipt_schema": "do.receipt.v1"
       },
-      "depends_on": ["s2_dispatch_or_compose"]
+      "depends_on": [
+        "s2_dispatch_or_compose"
+      ]
     }
   ]
 }

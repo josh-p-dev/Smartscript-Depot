@@ -1,5 +1,5 @@
 {
-  "schema_version": "smartscript.v2",
+  "schema_version": "smartscript.v2.1",
   "id": "bases/mixin-airgap",
   "name": "mixin-airgap",
   "version": "0.1.0",
@@ -20,5 +20,6 @@
   "metadata": {
     "role": "mixin",
     "description": "Standalone airgap safety and secret/local-path redaction rules metadata."
-  }
+  },
+  "uri": "depot://bases/mixin-airgap"
 }

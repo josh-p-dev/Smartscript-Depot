@@ -4,7 +4,7 @@
     "depot://bases/3gear-core",
     "depot://bases/mixin-constitutional"
   ],
-  "id": "constitution-review",
+  "id": "constitution/constitution-review",
   "name": "Constitution Review Portal",
   "description": "Audits proposed artifacts, diffs, and packs against the active pinned N-1 constitution with airlock, injection fencing, and signed receipts.",
   "version": "1.0.0",
@@ -49,5 +49,7 @@
       "task": "resolve_contested_constitutional_review",
       "requires_signed_receipt": true
     }
-  }
+  },
+  "schema_version": "smartscript.v2.1",
+  "uri": "depot://constitution/constitution-review"
 }
