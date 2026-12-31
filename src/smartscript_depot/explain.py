@@ -64,7 +64,16 @@ except ImportError:  # pragma: no cover - fallback during parallel bootstrap
         return frozenset(combined)
 
 
-__all__ = ["explain_dict", "explain_pack", "infer_effects"]
+__all__ = [
+    "explain_dict",
+    "explain_pack",
+    "explain_pack_dict",
+    "explain_to_dict",
+    "format_dry_run_plan",
+    "format_execution_trace",
+    "infer_effects",
+    "trace_to_dict",
+]
 
 _EXTRA_NAMESPACES: tuple[str, ...] = ("org", "meta")
 
@@ -396,8 +405,8 @@ def _render_steps(
         lines.append(f"  - {' '.join(parts)} {_format_effects(eff)}")
 
 
-def explain_dict(data: dict[str, Any]) -> str:
-    """Render a SmartScript pack manifest dictionary as a readable text tree."""
+def _render_explanation(data: dict[str, Any]) -> tuple[str, tuple[str, ...]]:
+    """Build the readable tree text and aggregate effect tuple for a manifest dict."""
     pack_id = str(data.get("id") or "unknown")
     uri = str(data.get("uri") or f"depot://{pack_id}")
     name = str(data.get("name") or pack_id)
@@ -447,7 +456,65 @@ def explain_dict(data: dict[str, Any]) -> str:
     aggregate = _merge_effects(all_effects)
     lines.append(f"Aggregate Effects: {', '.join(aggregate)}")
 
-    return "\n".join(lines)
+    return "\n".join(lines), aggregate
+
+
+def explain_dict(data: dict[str, Any]) -> str:
+    """Render a SmartScript pack manifest dictionary as a readable text tree."""
+    explanation, _ = _render_explanation(data)
+    return explanation
+
+
+def _structure_step(raw_step: Any) -> dict[str, Any]:
+    """Normalize a raw manifest step into a structured dictionary."""
+    if not isinstance(raw_step, dict):
+        return {
+            "id": _format_value(raw_step),
+            "kind": "step",
+            "ref": None,
+            "depends_on": [],
+            "effects": ["read_only"],
+        }
+    deps = raw_step.get("depends_on") or []
+    if isinstance(deps, (list, tuple)):
+        depends_on = [str(d) for d in deps]
+    elif deps:
+        depends_on = [str(deps)]
+    else:
+        depends_on = []
+    ref = raw_step.get("ref") or raw_step.get("uri")
+    return {
+        "id": str(raw_step.get("id") or "unnamed"),
+        "kind": str(raw_step.get("kind") or raw_step.get("op") or raw_step.get("type") or "step"),
+        "ref": str(ref) if ref is not None else None,
+        "depends_on": depends_on,
+        "effects": list(infer_effects(raw_step)),
+    }
+
+
+def explain_to_dict(data: dict[str, Any]) -> dict[str, Any]:
+    """Return a structured explanation dictionary with parity to :func:`explain_dict`."""
+    pack_id = str(data.get("id") or "unknown")
+    uri = str(data.get("uri") or f"depot://{pack_id}")
+    name = str(data.get("name") or pack_id)
+    version = str(data.get("version") or "0.0.0")
+    schema_version = str(data.get("schema_version") or "unknown")
+    maturity = data.get("maturity") if data.get("maturity") is not None else data.get("maturity_meta")
+    raw_steps = data.get("steps")
+    steps = [_structure_step(step) for step in raw_steps] if isinstance(raw_steps, list) else []
+    explanation, aggregate = _render_explanation(data)
+    return {
+        "id": pack_id,
+        "uri": uri,
+        "name": name,
+        "version": version,
+        "schema_version": schema_version,
+        "maturity": dict(maturity) if isinstance(maturity, dict) else None,
+        "has_expr": "expr" in data and data["expr"] is not None,
+        "steps": steps,
+        "aggregate_effects": list(aggregate),
+        "explanation": explanation,
+    }
 
 
 def _build_default_registry() -> PackRegistry:
@@ -461,12 +528,287 @@ def _build_default_registry() -> PackRegistry:
     return registry
 
 
-def explain_pack(pack_uri_or_path: str | Path, registry: PackRegistry | None = None) -> str:
-    """Resolve a SmartScript pack URI or filesystem path and return its explained tree."""
+def _load_pack_dict(
+    pack_uri_or_path: str | Path,
+    registry: PackRegistry | None = None,
+) -> dict[str, Any]:
+    """Resolve a SmartScript pack URI or filesystem path and load its JSON object."""
     active_registry = registry if registry is not None else _build_default_registry()
     path = active_registry.resolve_uri(str(pack_uri_or_path))
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         msg = f"Expected JSON object in pack manifest: {pack_uri_or_path!r}"
         raise TypeError(msg)
-    return explain_dict(data)
+    return data
+
+
+def explain_pack(pack_uri_or_path: str | Path, registry: PackRegistry | None = None) -> str:
+    """Resolve a SmartScript pack URI or filesystem path and return its explained tree."""
+    return explain_dict(_load_pack_dict(pack_uri_or_path, registry))
+
+
+def explain_pack_dict(
+    pack_uri_or_path: str | Path,
+    registry: PackRegistry | None = None,
+) -> dict[str, Any]:
+    """Resolve a SmartScript pack URI or filesystem path and return its structured explanation."""
+    return explain_to_dict(_load_pack_dict(pack_uri_or_path, registry))
+
+
+def _normalize_receipt_dict(receipt: dict[str, Any] | Any) -> dict[str, Any]:
+    """Convert a receipt object with ``to_dict()`` or a mapping into a plain dict."""
+    if hasattr(receipt, "to_dict") and callable(receipt.to_dict):
+        raw = receipt.to_dict()
+        return raw if isinstance(raw, dict) else {}
+    return receipt if isinstance(receipt, dict) else {}
+
+
+def _extract_float(value: Any) -> float | None:
+    """Return *value* as a float when it is a non-boolean numeric value."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return None
+
+
+def _extract_verdict_text(raw_verdict: Any) -> str | None:
+    """Extract a concise verdict string from a verdict dict or scalar."""
+    if isinstance(raw_verdict, dict):
+        text = raw_verdict.get("verdict")
+        return str(text) if text else None
+    if raw_verdict:
+        return str(raw_verdict)
+    return None
+
+
+def _summarize_trace_step(
+    step: str,
+    kind: str,
+    status: str,
+    ref: str | None,
+    verdict: str | None,
+    error: str | None,
+) -> str:
+    """Build a crisp plain-English one-line summary for a traced step."""
+    parts = [f"{step} ({kind}): {status}"]
+    if ref:
+        parts.append(f"ref={ref}")
+    if verdict:
+        parts.append(f"verdict={verdict}")
+    if error:
+        parts.append(f"error={error}")
+    return ", ".join(parts)
+
+
+def _flatten_expr_trace(
+    trace_items: list[Any],
+    depth: int,
+    entries: list[dict[str, Any]],
+) -> None:
+    """Flatten inner expression trace entries at *depth*."""
+    for t_item in trace_items:
+        if isinstance(t_item, dict):
+            step = str(
+                t_item.get("step")
+                or t_item.get("node")
+                or t_item.get("op")
+                or t_item.get("label")
+                or "expr_node"
+            )
+            kind = str(t_item.get("kind") or t_item.get("op") or "expr")
+            status = str(t_item.get("status") or ("error" if t_item.get("error") else "ok"))
+            ref_raw = t_item.get("ref") or t_item.get("uri")
+            ref = str(ref_raw) if ref_raw else None
+            prov_raw = t_item.get("provenance")
+            provenance = str(prov_raw) if prov_raw else None
+            verdict = _extract_verdict_text(t_item.get("verdict"))
+            error = str(t_item["error"]) if t_item.get("error") else None
+            latency_ms = _extract_float(t_item.get("latency_ms"))
+            cost_usd = _extract_float(t_item.get("cost_usd"))
+        else:
+            step = str(t_item)
+            kind = "expr"
+            status = "ok"
+            ref = None
+            provenance = None
+            verdict = None
+            error = None
+            latency_ms = None
+            cost_usd = None
+
+        entries.append(
+            {
+                "index": len(entries) + 1,
+                "depth": depth,
+                "step": step,
+                "kind": kind,
+                "status": status,
+                "ref": ref,
+                "provenance": provenance,
+                "summary": _summarize_trace_step(step, kind, status, ref, verdict, error),
+                "latency_ms": latency_ms,
+                "cost_usd": cost_usd,
+            }
+        )
+
+
+def _flatten_step_receipts(
+    step_receipts: list[Any],
+    depth: int,
+    entries: list[dict[str, Any]],
+) -> None:
+    """Recursively flatten DAG step receipts, nested sub-receipts, and expr traces."""
+    for item in step_receipts:
+        if not isinstance(item, dict):
+            step = _format_value(item)
+            entries.append(
+                {
+                    "index": len(entries) + 1,
+                    "depth": depth,
+                    "step": step,
+                    "kind": "step",
+                    "status": "unknown",
+                    "ref": None,
+                    "provenance": None,
+                    "summary": _summarize_trace_step(step, "step", "unknown", None, None, None),
+                    "latency_ms": None,
+                    "cost_usd": None,
+                }
+            )
+            continue
+
+        output = item.get("output") if isinstance(item.get("output"), dict) else {}
+        step = str(item.get("step") or item.get("id") or "unnamed")
+        kind = str(item.get("kind") or item.get("op") or "step")
+        status = str(item.get("status") or "unknown")
+        ref_raw = item.get("ref") or item.get("uri")
+        ref = str(ref_raw) if ref_raw else None
+        prov_raw = item.get("provenance") or output.get("provenance") or output.get("backend")
+        provenance = str(prov_raw) if prov_raw else None
+        raw_verdict = item.get("verdict") if item.get("verdict") is not None else output.get("verdict")
+        verdict = _extract_verdict_text(raw_verdict)
+        raw_error = item.get("error") if item.get("error") is not None else output.get("error")
+        error = str(raw_error) if raw_error else None
+        raw_latency = item.get("latency_ms") if item.get("latency_ms") is not None else output.get("latency_ms")
+        raw_cost = item.get("cost_usd") if item.get("cost_usd") is not None else output.get("cost_usd")
+
+        entries.append(
+            {
+                "index": len(entries) + 1,
+                "depth": depth,
+                "step": step,
+                "kind": kind,
+                "status": status,
+                "ref": ref,
+                "provenance": provenance,
+                "summary": _summarize_trace_step(step, kind, status, ref, verdict, error),
+                "latency_ms": _extract_float(raw_latency),
+                "cost_usd": _extract_float(raw_cost),
+            }
+        )
+
+        sub_receipt = item.get("sub_receipt")
+        if isinstance(sub_receipt, dict):
+            sub_steps = sub_receipt.get("step_receipts")
+            if isinstance(sub_steps, list):
+                _flatten_step_receipts(sub_steps, depth + 1, entries)
+
+        expr_trace = item.get("trace")
+        if isinstance(expr_trace, list):
+            _flatten_expr_trace(expr_trace, depth + 1, entries)
+
+
+def trace_to_dict(receipt: dict[str, Any] | Any) -> list[dict[str, Any]]:
+    """Flatten a run receipt (dict or object with ``to_dict()``) into structured trace entries."""
+    data = _normalize_receipt_dict(receipt)
+    step_receipts = data.get("step_receipts")
+    if not isinstance(step_receipts, list):
+        return []
+    entries: list[dict[str, Any]] = []
+    _flatten_step_receipts(step_receipts, 0, entries)
+    return entries
+
+
+def format_execution_trace(receipt: dict[str, Any] | Any) -> str:
+    """Render a plain-English execution timeline from a SmartScript run receipt."""
+    data = _normalize_receipt_dict(receipt)
+    script_id = str(data.get("script_id") or "unknown")
+    status = str(data.get("status") or "unknown")
+    entries = trace_to_dict(data)
+
+    lines = [f"Execution Trace ({script_id}, status={status}):"]
+    if not entries:
+        lines.append("  (no steps executed)")
+    else:
+        for entry in entries:
+            indent = "  " * entry["depth"]
+            lines.append(f"{indent}{entry['index']}. {entry['summary']}")
+    lines.append(f"Summary: {len(entries)} step(s) traced, final status={status}")
+    return "\n".join(lines)
+
+
+def format_dry_run_plan(
+    manifest_dict: dict[str, Any],
+    ordered_steps: list[dict[str, Any]],
+) -> str:
+    """Render a plain-English dry-run execution plan for a manifest and ordered steps."""
+    pack_id = str(manifest_dict.get("id") or "unknown")
+    uri = str(manifest_dict.get("uri") or f"depot://{pack_id}")
+
+    lines: list[str] = [
+        f"Dry Run Plan: {uri} (id={pack_id})",
+        "Dry Run: 0 steps executed",
+    ]
+
+    uses = manifest_dict.get("uses")
+    if isinstance(uses, (list, tuple)) and uses:
+        lines.append(f"Uses: {', '.join(str(u) for u in uses)}")
+    elif isinstance(uses, str) and uses:
+        lines.append(f"Uses: {uses}")
+
+    has_expr = "expr" in manifest_dict and manifest_dict["expr"] is not None
+    if has_expr:
+        lines.append("Expression: present")
+
+    all_effects: list[tuple[str, ...]] = []
+    root_effects = (
+        manifest_dict.get("effect_row")
+        if manifest_dict.get("effect_row") is not None
+        else manifest_dict.get("effects")
+    )
+    if root_effects is not None:
+        all_effects.append(infer_effects({"effect_row": root_effects}))
+    if has_expr:
+        _render_expr_node(manifest_dict["expr"], 1, [], all_effects)
+
+    lines.append("Steps:")
+    if not ordered_steps:
+        lines.append("  (none)")
+    else:
+        for idx, raw_step in enumerate(ordered_steps, start=1):
+            if not isinstance(raw_step, dict):
+                eff = ("read_only",)
+                all_effects.append(eff)
+                lines.append(f"  {idx}. {_format_value(raw_step)} {_format_effects(eff)}")
+                continue
+            step_id = str(raw_step.get("id") or "unnamed")
+            kind = str(raw_step.get("kind") or raw_step.get("op") or raw_step.get("type") or "step")
+            ref = raw_step.get("ref") or raw_step.get("uri")
+            deps = raw_step.get("depends_on") or []
+            eff = infer_effects(raw_step)
+            all_effects.append(eff)
+
+            parts = [f"{step_id} [{kind}]"]
+            if ref:
+                parts.append(f"ref={ref}")
+            if deps:
+                dep_str = (
+                    ", ".join(str(d) for d in deps)
+                    if isinstance(deps, (list, tuple))
+                    else str(deps)
+                )
+                parts.append(f"depends_on=[{dep_str}]")
+            lines.append(f"  {idx}. {' '.join(parts)} {_format_effects(eff)}")
+
+    aggregate = _merge_effects(all_effects)
+    lines.append(f"Aggregate Effects: {', '.join(aggregate)}")
+    return "\n".join(lines)
