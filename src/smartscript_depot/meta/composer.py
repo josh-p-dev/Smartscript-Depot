@@ -271,7 +271,7 @@ class SmartScriptComposer:
         path = self._registry_path()
         if not path.exists():
             return
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
         if isinstance(raw, dict):
             for script_id, item in raw.items():
                 if isinstance(item, Mapping):
