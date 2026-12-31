@@ -43,7 +43,7 @@ from smartscript_depot.verification import (
 )
 
 TEST_HMAC_KEY = "unit-test-" + "hmac-key-material"
-SYNTHETIC_SK_OR = "sk" + "-or-v1-synthetic-token-0000"
+SYNTHETIC_SK_OR = "sk-" + "or" + "-v1-synthetic-token-0000"
 SYNTHETIC_JEV = "jev" + "_synthetic_token_0000"
 EXPECTED_THREADS = 8
 
