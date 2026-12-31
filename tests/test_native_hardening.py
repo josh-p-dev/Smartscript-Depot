@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
@@ -13,6 +14,7 @@ from typing import Any
 
 import pytest
 
+from smartscript_depot.constitution.kernel import canonical_json_bytes
 from smartscript_depot.native._subprocess import _silent_subprocess_kwargs
 from smartscript_depot.native.blood_bridge import BloodS0Accelerator
 from smartscript_depot.native.capability import (
@@ -283,13 +285,70 @@ def test_oneshot_nonzero_and_missing_binary_non_pure_op_fails_closed(tmp_path: P
     assert receipt_nonzero.get("error")
 
     receipt_missing = BloodS0Accelerator(binary_path="", timeout_seconds=10.0).run_s0(
-        "extract",
+        "unknown_native_op",
         {"text": "hello"},
     )
     assert receipt_missing["ok"] is False
     assert receipt_missing["used_native"] is False
     assert receipt_missing["backend"] == "python_fallback"
-    assert receipt_missing.get("error")
+    assert receipt_missing["error"] == "native_binary_unavailable"
+
+
+@pytest.mark.parametrize("action", ["hash_check", "hash"])
+def test_oneshot_missing_binary_builtin_hash_ops_execute_python_fallback(action: str) -> None:
+    """Missing binary executes hash_check and hash via genuine pure-Python SHA-256."""
+    payload: dict[str, Any] = {"step_id": "s1", "params": {"b": 2, "a": 1}}
+    receipt = BloodS0Accelerator(binary_path="", timeout_seconds=10.0).run_s0(action, payload)
+
+    expected_sha = hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+    assert receipt["ok"] is True
+    assert receipt["backend"] == "python_fallback"
+    assert receipt["used_native"] is False
+    assert receipt["action"] == action
+    assert receipt["result"]["sha256"] == expected_sha
+    assert receipt["result"]["verified"] is True
+
+
+def test_oneshot_missing_binary_builtin_extract_executes_python_fallback() -> None:
+    """Missing binary executes extract via pure-Python fallback with sorted keys and deps."""
+    payload: dict[str, Any] = {
+        "step_id": "step-extract-1",
+        "params": {"mode": "strict", "limit": 5},
+        "context": {"zeta": 1, "alpha": 2, "mid": 3},
+        "deps": {"dep_c": {"ok": True}, "dep_a": {"ok": True}, "dep_b": {"ok": True}},
+    }
+    receipt = BloodS0Accelerator(binary_path="", timeout_seconds=10.0).run_s0("extract", payload)
+
+    assert receipt["ok"] is True
+    assert receipt["backend"] == "python_fallback"
+    assert receipt["used_native"] is False
+    assert receipt["result"] == {
+        "step_id": "step-extract-1",
+        "params": {"mode": "strict", "limit": 5},
+        "context_keys": ["alpha", "mid", "zeta"],
+        "deps": ["dep_a", "dep_b", "dep_c"],
+    }
+
+
+@pytest.mark.parametrize("action", ["echo", "step_echo"])
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"step_id": "s-echo", "params": {"msg": "hello", "count": 2}},
+        {"msg": "direct", "flag": True},
+    ],
+)
+def test_oneshot_missing_binary_builtin_echo_ops_execute_python_fallback(
+    action: str,
+    payload: dict[str, Any],
+) -> None:
+    """Missing binary executes echo and step_echo with or without a params key."""
+    receipt = BloodS0Accelerator(binary_path="", timeout_seconds=10.0).run_s0(action, payload)
+
+    assert receipt["ok"] is True
+    assert receipt["backend"] == "python_fallback"
+    assert receipt["used_native"] is False
+    assert receipt["result"] == {"echo": payload.get("params", payload)}
 
 
 def test_oneshot_nonzero_and_missing_binary_pure_op_executes_python_fast_path(tmp_path: Path) -> None:

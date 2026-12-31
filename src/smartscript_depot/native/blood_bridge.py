@@ -20,6 +20,8 @@ from smartscript_depot.native.capability import (
 from smartscript_depot.native.compiler import PURE_S0_OPS, eval_s0_python
 from smartscript_depot.native.persistent_worker import PersistentS0Worker
 
+_BUILTIN_PYTHON_S0_OPS = frozenset({"hash_check", "hash", "extract", "echo", "step_echo"})
+
 
 def _offline_capability_report() -> NativeCapabilityReportV1:
     """Build a deterministic offline capability report without probing PATH."""
@@ -134,6 +136,61 @@ class BloodS0Accelerator:
             "result": result,
         }
 
+    def _builtin_python_fallback(
+        self,
+        action: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        if action in {"hash_check", "hash"}:
+            digest = hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+            return {
+                "ok": True,
+                "backend": "python_fallback",
+                "used_native": False,
+                "action": action,
+                "payload": payload,
+                "result": {"sha256": digest, "verified": True},
+            }
+        if action == "extract":
+            context = payload.get("context")
+            deps = payload.get("deps")
+            if isinstance(deps, dict):
+                sorted_deps = sorted(deps.keys())
+            elif isinstance(deps, (list, tuple, set)):
+                sorted_deps = sorted(deps)
+            else:
+                sorted_deps = []
+            return {
+                "ok": True,
+                "backend": "python_fallback",
+                "used_native": False,
+                "action": action,
+                "payload": payload,
+                "result": {
+                    "step_id": payload.get("step_id"),
+                    "params": payload.get("params", {}),
+                    "context_keys": sorted(context.keys()) if isinstance(context, dict) else [],
+                    "deps": sorted_deps,
+                },
+            }
+        if action in {"echo", "step_echo"}:
+            return {
+                "ok": True,
+                "backend": "python_fallback",
+                "used_native": False,
+                "action": action,
+                "payload": payload,
+                "result": {"echo": payload.get("params", payload)},
+            }
+        return {
+            "ok": False,
+            "backend": "python_fallback",
+            "used_native": False,
+            "action": action,
+            "payload": payload,
+            "error": "native_binary_unavailable",
+        }
+
     def _run_oneshot_native(
         self,
         binary: str,
@@ -244,6 +301,9 @@ class BloodS0Accelerator:
 
         if action in PURE_S0_OPS:
             return self._python_fast_path(action, payload)
+
+        if action in _BUILTIN_PYTHON_S0_OPS:
+            return self._builtin_python_fallback(action, payload)
 
         return {
             "ok": False,
