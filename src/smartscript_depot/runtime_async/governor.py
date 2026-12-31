@@ -117,6 +117,7 @@ class PressureSnapshot:
     platform: str
     ts_monotonic_ms: float
     source: str
+    cpu_load_supported: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -124,6 +125,7 @@ class PressureSnapshot:
             "memory_available_bytes": self.memory_available_bytes,
             "memory_total_bytes": self.memory_total_bytes,
             "cpu_load_ratio": self.cpu_load_ratio,
+            "cpu_load_supported": self.cpu_load_supported,
             "cpu_count": self.cpu_count,
             "platform": self.platform,
             "ts_monotonic_ms": self.ts_monotonic_ms,
@@ -193,6 +195,7 @@ class SystemPressureProbe:
                         platform=sys.platform,
                         ts_monotonic_ms=now_ms,
                         source="win32_global_memory_status_ex",
+                        cpu_load_supported=False,
                     )
             except (OSError, AttributeError, ValueError, TypeError):
                 logger.debug("Win32 GlobalMemoryStatusEx probe failed; falling back", exc_info=True)
@@ -228,8 +231,10 @@ class SystemPressureProbe:
                 try:
                     load_1m = os.getloadavg()[0]
                     cpu_load_ratio = max(0.0, float(load_1m) / float(cpu_count))
+                    cpu_load_supported = True
                 except (OSError, AttributeError):
                     cpu_load_ratio = 0.0
+                    cpu_load_supported = False
                 return PressureSnapshot(
                     memory_used_ratio=ratio,
                     memory_available_bytes=avail_bytes,
@@ -239,6 +244,7 @@ class SystemPressureProbe:
                     platform=sys.platform,
                     ts_monotonic_ms=now_ms,
                     source="linux_proc_meminfo",
+                    cpu_load_supported=cpu_load_supported,
                 )
             except (OSError, ValueError):
                 logger.debug("Linux /proc/meminfo probe failed; falling back", exc_info=True)
@@ -252,6 +258,7 @@ class SystemPressureProbe:
             platform=sys.platform,
             ts_monotonic_ms=now_ms,
             source="portable_fallback",
+            cpu_load_supported=False,
         )
 
 
@@ -394,6 +401,8 @@ class AdaptiveBackpressureGovernor:
         self._success_observations: int = 0
         self._last_probe_monotonic_ms: float = 0.0
         self._last_pressure: PressureSnapshot | None = None
+        self._last_pressure_epoch_ms: float | None = None
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
 
         self._listeners: list[Callable[[BackpressureAdjustment], None]] = []
         if on_adjust is not None:
@@ -482,19 +491,19 @@ class AdaptiveBackpressureGovernor:
                 await asyncio.sleep(self._cooldown_until_monotonic - now)
                 continue
 
-            now_ms = time.perf_counter() * 1000.0
-            if (
-                self._probe.has_custom_sampler
-                or self._last_pressure is None
-                or (now_ms - self._last_probe_monotonic_ms) >= self._probe_interval_ms
-            ):
-                snap = self._probe.sample()
-                self._last_probe_monotonic_ms = now_ms
-                self._last_pressure = snap
-                self.on_pressure(snap)
-
             cond = self._get_condition()
             async with cond:
+                now_ms = time.perf_counter() * 1000.0
+                if (
+                    self._probe.has_custom_sampler
+                    or self._last_pressure is None
+                    or (now_ms - self._last_probe_monotonic_ms) >= self._probe_interval_ms
+                ):
+                    snap = self._probe.sample()
+                    self._last_probe_monotonic_ms = now_ms
+                    self._last_pressure = snap
+                    self.on_pressure(snap)
+
                 if time.monotonic() < self._cooldown_until_monotonic:
                     continue
                 limit = self.effective_limit
@@ -531,7 +540,9 @@ class AdaptiveBackpressureGovernor:
         except RuntimeError:
             return
         if self._cond_pair[0] is loop and not loop.is_closed():
-            loop.create_task(self._notify_waiters())
+            task = loop.create_task(self._notify_waiters())
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
 
     def _baseline_limit(self) -> float:
         if self._target_limit is not None:
@@ -567,11 +578,15 @@ class AdaptiveBackpressureGovernor:
         reason: str | None = None
         if snap.memory_used_ratio >= self._memory_high_water:
             reason = "memory_pressure"
-        elif snap.cpu_load_ratio >= self._cpu_high_water:
+        elif snap.cpu_load_supported and snap.cpu_load_ratio >= self._cpu_high_water:
             reason = "cpu_pressure"
 
         if reason is None:
             return None
+
+        if self._last_pressure_epoch_ms is not None and snap.ts_monotonic_ms <= self._last_pressure_epoch_ms:
+            return None
+        self._last_pressure_epoch_ms = snap.ts_monotonic_ms
 
         old_limit = self._target_limit
         baseline = self._baseline_limit()
@@ -621,7 +636,8 @@ class AdaptiveBackpressureGovernor:
         if self._target_limit is not None:
             snap = self._probe.sample() if self._probe.has_custom_sampler else self._last_pressure
             if snap is not None and (
-                snap.memory_used_ratio >= self._memory_high_water or snap.cpu_load_ratio >= self._cpu_high_water
+                snap.memory_used_ratio >= self._memory_high_water
+                or (snap.cpu_load_supported and snap.cpu_load_ratio >= self._cpu_high_water)
             ):
                 return None
             old_limit = self._target_limit

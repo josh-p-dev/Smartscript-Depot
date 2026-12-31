@@ -22,6 +22,7 @@ from smartscript_depot.constitution.kernel import (
     sign_receipt,
     verify_receipt,
 )
+from smartscript_depot.meta._do_stack import child_env_with_do_stack
 
 DO_RECEIPT_SCHEMA_VERSION = "do.receipt.v1"
 DEFAULT_RECEIPT_SECRET_ENV = "SMARTSCRIPT_DO_RECEIPT_KEY"
@@ -151,7 +152,8 @@ def _run_file_checks(path: Path, display_name: str, checks: Sequence[str]) -> di
         return result
 
     try:
-        content = path.read_text(encoding="utf-8")
+        encoding = "utf-8-sig" if path.suffix.lower() == ".json" else "utf-8"
+        content = path.read_text(encoding=encoding)
     except (OSError, UnicodeDecodeError) as exc:
         result["passed"] = False
         result["errors"].append(f"failed to read file: {exc}")
@@ -205,6 +207,23 @@ def _run_file_checks(path: Path, display_name: str, checks: Sequence[str]) -> di
     return result
 
 
+def _windows_silent_subprocess_kwargs() -> dict[str, Any]:
+    if sys.platform != "win32":
+        return {}
+    kwargs: dict[str, Any] = {}
+    create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if create_no_window:
+        kwargs["creationflags"] = create_no_window
+    startupinfo_cls = getattr(subprocess, "STARTUPINFO", None)
+    startf_useshowwindow = getattr(subprocess, "STARTF_USESHOWWINDOW", 0)
+    if startupinfo_cls is not None and startf_useshowwindow:
+        startupinfo = startupinfo_cls()
+        startupinfo.dwFlags |= startf_useshowwindow
+        startupinfo.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+        kwargs["startupinfo"] = startupinfo
+    return kwargs
+
+
 def _run_pytest_command(
     resolved_paths: Sequence[Path],
     root: Path | None,
@@ -224,8 +243,12 @@ def _run_pytest_command(
             cwd=cwd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=child_env_with_do_stack(),
             timeout=timeout_seconds,
             check=False,
+            **_windows_silent_subprocess_kwargs(),
         )
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         return {

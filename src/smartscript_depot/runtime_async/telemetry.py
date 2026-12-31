@@ -5,13 +5,14 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import hmac
-import json
 import math
 import time
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
+
+from smartscript_depot.core.canonical import canonical_json_str
 
 __all__ = [
     "AsyncExecutionTelemetry",
@@ -24,7 +25,7 @@ __all__ = [
 
 def canonical_json_dumps(value: Any) -> str:
     """Serialize *value* into deterministic, compact canonical JSON."""
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+    return canonical_json_str(value)
 
 
 def compute_sha256_digest(data: Mapping[str, Any]) -> str:
@@ -186,6 +187,7 @@ class AsyncExecutionTelemetry:
         self._first_event_latency_ms: float = 0.0
         self._first_event_recorded: bool = False
         self._nodes: dict[str, _NodeBucket] = {}
+        self._active_node_counts: dict[str, int] = {}
 
     @property
     def run_id(self) -> str:
@@ -237,8 +239,24 @@ class AsyncExecutionTelemetry:
     def record_node_start(self, node_id: str) -> None:
         """Record that *node_id* has started executing."""
         self._get_or_create_bucket(node_id)
+        if node_id:
+            self._active_node_counts[node_id] = self._active_node_counts.get(node_id, 0) + 1
         self._inflight += 1
         self.update_inflight_high_water(self._inflight)
+
+    def release_active_node(self, node_id: str) -> bool:
+        """Decrement active tracking for *node_id* if currently running; return True if released."""
+        if not node_id:
+            return False
+        active = self._active_node_counts.get(node_id, 0)
+        if active <= 0:
+            return False
+        if active == 1:
+            del self._active_node_counts[node_id]
+        else:
+            self._active_node_counts[node_id] = active - 1
+        self._inflight = max(0, self._inflight - 1)
+        return True
 
     def record_node_done(
         self,
@@ -249,7 +267,8 @@ class AsyncExecutionTelemetry:
         cost_usd: float = 0.0,
     ) -> None:
         """Record completion of *node_id* with latency, outcome, and cost."""
-        self._inflight = max(0, self._inflight - 1)
+        if not self.release_active_node(node_id):
+            self._inflight = max(0, self._inflight - 1)
         bucket = self._get_or_create_bucket(node_id)
         safe_latency = max(0.0, _to_float(latency_ms, 0.0))
         safe_cost = max(0.0, _to_float(cost_usd, 0.0))
@@ -275,7 +294,7 @@ class AsyncExecutionTelemetry:
 
     def record_cancellation(self, node_id: str, *, saved_ms: float = 0.0) -> None:
         """Record cancellation of *node_id* and estimated milliseconds saved."""
-        self._inflight = max(0, self._inflight - 1)
+        self.release_active_node(node_id)
         self._cancelled_tasks += 1
         safe_saved = max(0.0, _to_float(saved_ms, 0.0))
         self._cancellation_saved_ms += safe_saved
