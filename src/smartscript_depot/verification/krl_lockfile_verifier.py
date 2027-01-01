@@ -10,7 +10,14 @@ import hashlib
 import hmac
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
+
+from smartscript_depot.registry.pack_rollback_manager import (
+    RollbackSnapshot,
+    capture_rollback_snapshot,
+    verify_rollback_snapshot,
+)
 
 LOCKFILE_SCHEMA_VERSION = "depot.lock.v1"
 KRL_SCHEMA_VERSION = "depot.krl.v1"
@@ -350,4 +357,77 @@ def verify_krl_and_lockfile(
         pack_id=pack_id if isinstance(pack_id, str) else None,
         key_id=resolved_key_id,
         verified_digests=verified_digests,
+    )
+
+
+def capture_verified_rollback_snapshot(
+    lockfile: Mapping[str, Any] | Path | str,
+    *,
+    krl: Mapping[str, Any] | None = None,
+    key_id: str | None = None,
+    snapshot_id: str | None = None,
+    created_at: str | None = None,
+) -> tuple[KrlLockfileVerificationResult, RollbackSnapshot | None]:
+    """Verify optional KRL and capture a SHA-384-sealed rollback snapshot."""
+    resolved_key_id: str | None = None
+    if krl is not None:
+        krl_result = verify_krl(krl, key_id)
+        if not krl_result.valid:
+            return (krl_result, None)
+        resolved_key_id = krl_result.key_id
+
+    try:
+        snapshot = capture_rollback_snapshot(
+            lockfile,
+            snapshot_id=snapshot_id,
+            created_at=created_at,
+        )
+    except (ValueError, TypeError, OSError) as exc:
+        return (
+            KrlLockfileVerificationResult(
+                valid=False,
+                error_code=LOCKFILE_MALFORMED,
+                reason=str(exc),
+                key_id=resolved_key_id,
+            ),
+            None,
+        )
+
+    return (
+        KrlLockfileVerificationResult(
+            valid=True,
+            error_code=None,
+            reason="Verified and captured rollback snapshot",
+            key_id=resolved_key_id,
+            verified_digests=("sha384",),
+        ),
+        snapshot,
+    )
+
+
+def verify_rollback_snapshot_integrity(
+    snapshot: RollbackSnapshot | Mapping[str, Any] | Path | str,
+    *,
+    blob_store: Path | str | Mapping[str, bytes | Path] | None = None,
+    krl: Mapping[str, Any] | None = None,
+    key_id: str | None = None,
+) -> KrlLockfileVerificationResult:
+    """Verify optional KRL and rollback snapshot cryptographic integrity."""
+    resolved_key_id: str | None = None
+    if krl is not None:
+        krl_result = verify_krl(krl, key_id)
+        if not krl_result.valid:
+            return krl_result
+        resolved_key_id = krl_result.key_id
+
+    ok, err_code, reason, _verified_ids = verify_rollback_snapshot(
+        snapshot,
+        blob_store=blob_store,
+    )
+    return KrlLockfileVerificationResult(
+        valid=ok,
+        error_code=err_code,
+        reason=reason,
+        key_id=resolved_key_id,
+        verified_digests=("sha384",) if ok else (),
     )
