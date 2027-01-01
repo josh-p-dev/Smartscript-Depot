@@ -17,12 +17,17 @@ from smartscript_depot.core.canonical import (
     sign_hmac,
     verify_hmac,
 )
+from smartscript_depot.feed.content_addressed_delta_sync import (
+    DeltaSyncPlan,
+    compute_delta_sync_plan,
+)
 from smartscript_depot.feed.index_manifest import _scan_hygiene_text
 
 __all__ = [
     "ATTESTATION_SCHEMA_VERSION",
     "AttestationVerificationReport",
     "build_bundle_attestation",
+    "compute_attestation_delta_sync_plan",
     "verify_bundle_attestation",
 ]
 
@@ -567,3 +572,57 @@ def verify_bundle_attestation(
         chain_length=chain_length,
         trust_tier=trust_tier,
     )
+
+
+def _extract_attestation_sha384_digests(
+    attestation: Mapping[str, Any],
+    *,
+    field_name: str,
+) -> dict[str, str]:
+    if not isinstance(attestation, Mapping):
+        msg = f"{field_name}: must be a mapping"
+        raise ValueError(msg)  # noqa: TRY004
+    packs = attestation.get("packs")
+    if not isinstance(packs, list):
+        msg = f"{field_name}.packs: must be a list"
+        raise ValueError(msg)  # noqa: TRY004
+    digests: dict[str, str] = {}
+    for idx, entry in enumerate(packs):
+        if not isinstance(entry, Mapping):
+            msg = f"{field_name}.packs[{idx}]: must be a mapping"
+            raise ValueError(msg)  # noqa: TRY004
+        pack_id = entry.get("pack_id")
+        if not isinstance(pack_id, str) or not pack_id.strip():
+            msg = f"{field_name}.packs[{idx}].pack_id: must be a non-empty string"
+            raise ValueError(msg)
+        sha384 = entry.get("sha384")
+        if not isinstance(sha384, str):
+            msg = f"{field_name}.packs[{idx}].sha384: must be a 96-character lowercase hex SHA-384 digest"
+            raise ValueError(msg)  # noqa: TRY004
+        digests[pack_id] = sha384
+    return digests
+
+
+def compute_attestation_delta_sync_plan(
+    local_attestation: Mapping[str, Any],
+    remote_attestation: Mapping[str, Any],
+    *,
+    local_sha384_digests: Mapping[str, str] | None = None,
+    remote_sha384_digests: Mapping[str, str] | None = None,
+) -> DeltaSyncPlan:
+    """Compute a SHA-384 delta sync plan between two bundle attestations."""
+    resolved_local = (
+        local_sha384_digests
+        if local_sha384_digests is not None
+        else _extract_attestation_sha384_digests(
+            local_attestation, field_name="local_attestation"
+        )
+    )
+    resolved_remote = (
+        remote_sha384_digests
+        if remote_sha384_digests is not None
+        else _extract_attestation_sha384_digests(
+            remote_attestation, field_name="remote_attestation"
+        )
+    )
+    return compute_delta_sync_plan(resolved_local, resolved_remote)
