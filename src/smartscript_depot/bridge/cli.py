@@ -162,6 +162,30 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     att_verify_p.add_argument("--json", action="store_true", help="Emit JSON output.")
 
+    rotate_p = sub.add_parser("rotate-key", help="Generate a new SLH-DSA signing keypair for the next epoch.")
+    rotate_p.add_argument("--key-dir", required=True, help="Directory to store key files.")
+    rotate_p.add_argument("--current-epoch", type=int, default=0, help="Current key epoch (default: 0).")
+    rotate_p.add_argument("--alg", default="slh-dsa-shake-256f", help="SLH-DSA algorithm (default: slh-dsa-shake-256f).")
+    rotate_p.add_argument("--key-id", default=None, help="Optional explicit key ID.")
+    rotate_p.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    sign_p = sub.add_parser("sign", help="Sign a SmartScript pack file into a PackEnvelopeV2 JSON envelope.")
+    sign_p.add_argument("pack_path", help="Path to the SmartScript pack file to sign.")
+    sign_p.add_argument("--key", required=True, help="Path to the SLH-DSA secret key JSON file.")
+    sign_p.add_argument("--out", default=None, help="Optional output path for the signed envelope JSON.")
+    sign_p.add_argument("--key-id", default=None, help="Optional key ID override.")
+    sign_p.add_argument("--alg", default=None, help="Optional SLH-DSA algorithm override.")
+    sign_p.add_argument("--digest-alg", default="sha384", help="Payload digest algorithm (default: sha384).")
+    sign_p.add_argument("--deterministic", action="store_true", help="Use deterministic SLH-DSA signing.")
+    sign_p.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    revoke_p = sub.add_parser("revoke-key", help="Append a key ID to a depot.krl.v1 Key Revocation List.")
+    revoke_p.add_argument("--krl", required=True, help="Path to the KRL JSON file.")
+    revoke_p.add_argument("--key-id", required=True, help="Key ID to revoke.")
+    revoke_p.add_argument("--reason", default="compromised", help="Revocation reason (default: compromised).")
+    revoke_p.add_argument("--epoch", type=int, default=None, help="Optional key epoch.")
+    revoke_p.add_argument("--json", action="store_true", help="Emit JSON output.")
+
     return parser
 
 
@@ -997,6 +1021,48 @@ def _cmd_attestation(args: argparse.Namespace, _registry: PackRegistry) -> int:
     return 0 if report.ok else 1
 
 
+def _cmd_rotate_key(args: argparse.Namespace, _registry: PackRegistry) -> int:
+    from smartscript_depot.verification.pqc_key_rotation import rotate_signing_epoch
+
+    receipt = rotate_signing_epoch(
+        args.key_dir,
+        current_epoch=args.current_epoch,
+        alg=args.alg,
+        key_id=args.key_id,
+    )
+    _emit(receipt, as_json=bool(args.json))
+    return 0
+
+
+def _cmd_sign(args: argparse.Namespace, _registry: PackRegistry) -> int:
+    from smartscript_depot.verification.pqc_key_rotation import sign_pack_file
+
+    receipt = sign_pack_file(
+        args.pack_path,
+        secret_key_path=args.key,
+        out_path=args.out,
+        key_id=args.key_id,
+        alg=args.alg,
+        digest_alg=args.digest_alg,
+        deterministic=bool(args.deterministic),
+    )
+    _emit(receipt, as_json=bool(args.json))
+    return 0
+
+
+def _cmd_revoke_key(args: argparse.Namespace, _registry: PackRegistry) -> int:
+    from smartscript_depot.verification.pqc_key_rotation import append_krl_revocation
+
+    receipt = append_krl_revocation(
+        args.krl,
+        key_id=args.key_id,
+        reason=args.reason,
+        epoch=args.epoch,
+    )
+    _emit(receipt, as_json=bool(args.json))
+    return 0
+
+
 def _cmd_mcp(_args: argparse.Namespace, _registry: PackRegistry) -> int:
     from smartscript_depot.bridge.mcp_server import run_stdio_server
 
@@ -1017,6 +1083,9 @@ _COMMAND_HANDLERS: dict[str, Callable[[argparse.Namespace, PackRegistry], int]] 
     "mcp": _cmd_mcp,
     "verify": _cmd_verify,
     "attestation": _cmd_attestation,
+    "rotate-key": _cmd_rotate_key,
+    "sign": _cmd_sign,
+    "revoke-key": _cmd_revoke_key,
 }
 
 
