@@ -1,0 +1,256 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "schema_version": "smartscript.v2.1",
+  "id": "library/rich-feedback-synthesis",
+  "extends": "depot://bases/3gear-core",
+  "uri": "depot://library/rich-feedback-synthesis",
+  "name": "Rich Feedback Synthesis",
+  "version": "1.0.0",
+  "description": "3-gear feedback synthesizer enforcing fail-closed anti-sparsity gating, explicit capability zero-effective outcome breakdowns, Bucket-A airlock redaction, and honest S1/S2 escalation.",
+  "maturity": {
+    "stage": 0,
+    "provenance": "s0_deterministic",
+    "fallback_ref": "depot://library/rich-feedback-synthesis",
+    "effect_row": [
+      "read_only"
+    ],
+    "usage_count": 0,
+    "reason": "Deterministic S0 anti-sparsity gate and Bucket-A airlock with optional S1 quality scoring and S2 recommendation synthesis"
+  },
+  "effect_row": [
+    "read_only"
+  ],
+  "expr": {
+    "op": "pipe",
+    "label": "rich_feedback_synthesis_pipeline",
+    "steps": [
+      {
+        "op": "fence",
+        "mode": "airlock",
+        "label": "airlock_bucket_a_inputs",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ],
+        "body": {
+          "op": "ref",
+          "ref": "rich_feedback_synthesis:redact_and_breakdown_s0",
+          "label": "redact_and_breakdown_s0",
+          "stage": "S0",
+          "effect_row": [
+            "read_only"
+          ]
+        }
+      },
+      {
+        "op": "fanout",
+        "label": "gate_score_and_synthesize",
+        "branches": [
+          {
+            "op": "ref",
+            "ref": "rich_feedback_synthesis:anti_sparsity_gate_s0",
+            "label": "anti_sparsity_gate_s0",
+            "stage": "S0",
+            "effect_row": [
+              "read_only"
+            ]
+          },
+          {
+            "op": "ref",
+            "ref": "rich_feedback_synthesis:score_and_recommend_s1_s2",
+            "label": "score_and_recommend_s1_s2",
+            "stage": "S1",
+            "fallback_ref": "depot://library/rich-feedback-synthesis",
+            "effect_row": [
+              "read_only"
+            ]
+          }
+        ]
+      },
+      {
+        "op": "store",
+        "label": "rich_feedback_store",
+        "key": "rich_feedback_synthesis:last_draft",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ]
+      }
+    ]
+  },
+  "abilities": [
+    "s0_local",
+    "s1_gate",
+    "s2_fast"
+  ],
+  "gears": {
+    "s0": {
+      "ability": "s0_local",
+      "purpose": "Enforce fail-closed Bucket-A airlock redaction, compute explicit capability outcome breakdowns, block generic placeholder titles and sparse or unexplained zero-counter dumps, and synthesize deterministic recommendations.",
+      "max_latency_ms": 20,
+      "steps": [
+        "redact_bucket_a_inputs",
+        "compute_capability_outcome_breakdown",
+        "evaluate_anti_sparsity_gate",
+        "auto_generate_descriptive_title_if_omitted",
+        "render_and_rescan_airlock_markdown",
+        "compute_canonical_digest_sha256"
+      ],
+      "fallback_behavior": "emit_s0_deterministic"
+    },
+    "s1": {
+      "ability": "s1_gate",
+      "purpose": "Score title_specificity, root_cause_depth, and counter_explanation when an S1 client/key is configured.",
+      "max_latency_ms": 180,
+      "confidence_threshold": 0.78,
+      "escalation_triggers": [
+        "multi_scar_feedback_bundle",
+        "zero_effective_capability_present"
+      ]
+    },
+    "s2": {
+      "ability": "s2_fast",
+      "purpose": "Synthesize ranked P0/P1/P2 recommendations from observed evidence, always re-scanned through the S0 Bucket-A airlock.",
+      "max_latency_ms": 1500,
+      "rules": [
+        "cite_only_observed_evidence_refs",
+        "always_rescan_output_through_s0_airlock",
+        "never_emit_generic_placeholder_titles"
+      ]
+    }
+  },
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "version": {
+        "type": "string",
+        "description": "Release or build version associated with the feedback bundle."
+      },
+      "title": {
+        "type": "string",
+        "description": "Optional explicit title; omitted titles are auto-generated from evidence."
+      },
+      "scars": {
+        "type": "array",
+        "description": "Observed execution scars or recurring failures."
+      },
+      "friction_candidates": {
+        "type": "array",
+        "description": "Observed workflow friction candidates."
+      },
+      "degraded_organs": {
+        "type": "array",
+        "description": "Degraded subsystems or organs."
+      },
+      "capability_ledger_entries": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        },
+        "description": "Capability invocation and outcome breakdown records."
+      },
+      "user_notes": {
+        "type": "string",
+        "description": "Optional operator notes."
+      },
+      "project_name": {
+        "type": "string",
+        "description": "Optional project name prefix."
+      },
+      "metadata": {
+        "type": "object",
+        "description": "Optional caller metadata."
+      }
+    }
+  },
+  "output_schema": {
+    "type": "object",
+    "required": [
+      "verdict",
+      "title",
+      "markdown_body",
+      "block_reasons",
+      "outcome_breakdown",
+      "recommendations",
+      "redaction_count",
+      "redacted_categories",
+      "digest_sha256",
+      "gear_used",
+      "provenance",
+      "s1_status",
+      "s2_status"
+    ],
+    "properties": {
+      "verdict": {
+        "type": "string",
+        "enum": [
+          "ALLOW_RICH",
+          "BLOCK_SPARSE"
+        ]
+      },
+      "title": {
+        "type": "string"
+      },
+      "markdown_body": {
+        "type": "string"
+      },
+      "block_reasons": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "outcome_breakdown": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        }
+      },
+      "recommendations": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        }
+      },
+      "redaction_count": {
+        "type": "integer"
+      },
+      "redacted_categories": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "digest_sha256": {
+        "type": "string"
+      },
+      "gear_used": {
+        "type": "string",
+        "enum": [
+          "s0_deterministic",
+          "s1_gate",
+          "s2_fast"
+        ]
+      },
+      "provenance": {
+        "type": "string"
+      },
+      "s1_status": {
+        "type": "string"
+      },
+      "s2_status": {
+        "type": "string"
+      },
+      "s1_scores": {
+        "type": "object"
+      }
+    }
+  },
+  "tags": [
+    "library",
+    "feedback",
+    "anti-sparsity",
+    "airlock",
+    "3gear"
+  ]
+}
