@@ -26,6 +26,10 @@ from pathlib import Path
 from typing import Any
 
 from smartscript_depot.core.dag import DagManifest
+from smartscript_depot.packaging.reproducible_pack_builder import (
+    diff_cyclonedx_sboms,
+    verify_reproducible_pack_tarball,
+)
 from smartscript_depot.verification import verify_manifest_static
 from smartscript_depot.verification.certificate import compute_manifest_sha256
 from smartscript_depot.verification.sbom_provenance_verifier import (
@@ -872,6 +876,72 @@ def _check_sbom_and_provenance_gate(
     ]
 
 
+def _check_sbom_diff_gate(
+    *,
+    baseline_sbom_data: Mapping[str, Any] | Path | str | None,
+    sbom_data: Mapping[str, Any] | Path | str | None,
+) -> list[ContributionFinding]:
+    """Run optional CycloneDX SBOM diff audit against a baseline SBOM."""
+    if baseline_sbom_data is None or sbom_data is None:
+        return []
+    diff_report = diff_cyclonedx_sboms(baseline_sbom_data, sbom_data)
+    if diff_report.ok:
+        return []
+    sbom_path = str(sbom_data) if isinstance(sbom_data, (Path, str)) else ""
+    code = (
+        "UNEXPECTED_THIRD_PARTY_DEPENDENCY"
+        if diff_report.unexpected_third_party
+        else "SBOM_DIFF_FAILED"
+    )
+    messages = diff_report.findings or ("CycloneDX SBOM diff audit failed.",)
+    return [
+        ContributionFinding(
+            gate="sbom_diff",
+            severity="error",
+            code=code,
+            message=msg,
+            path=sbom_path,
+        )
+        for msg in messages
+    ]
+
+
+def _check_reproducible_pack_gate(
+    *,
+    pack_archive_path: Path | str | None,
+    pack_source_dir: Path | str | None,
+    expected_archive_sha384: str | None,
+) -> list[ContributionFinding]:
+    """Run optional deterministic pack tarball reproducibility verification."""
+    if pack_archive_path is None or pack_source_dir is None:
+        return []
+    verif = verify_reproducible_pack_tarball(
+        pack_source_dir,
+        pack_archive_path,
+        expected_sha384=expected_archive_sha384,
+    )
+    if verif.ok:
+        return []
+    arch_str = str(pack_archive_path)
+    findings: list[ContributionFinding] = []
+    for err in verif.errors:
+        code = (
+            "ARCHIVE_SHA384_MISMATCH"
+            if "sha384 mismatch" in err.lower()
+            else "NON_REPRODUCIBLE_ARCHIVE"
+        )
+        findings.append(
+            ContributionFinding(
+                gate="reproducible_pack",
+                severity="error",
+                code=code,
+                message=err,
+                path=arch_str,
+            )
+        )
+    return findings
+
+
 def verify_contribution(
     pack_path: Path | str,
     *,
@@ -883,6 +953,10 @@ def verify_contribution(
     provenance_data: Mapping[str, Any] | Path | str | None = None,
     require_sbom_provenance: bool = False,
     artifacts_root: Path | str | None = None,
+    baseline_sbom_data: Mapping[str, Any] | Path | str | None = None,
+    pack_archive_path: Path | str | None = None,
+    pack_source_dir: Path | str | None = None,
+    expected_archive_sha384: str | None = None,
 ) -> ContributionGateReport:
     """Run all fail-closed contribution gates on a SmartScript pack."""
     pack = Path(pack_path)
@@ -949,6 +1023,23 @@ def verify_contribution(
             provenance_data=provenance_data,
             require_sbom_provenance=require_sbom_provenance,
             artifacts_root=artifacts_root,
+        )
+    )
+
+    # Gate 6: Optional CycloneDX SBOM diff audit.
+    findings.extend(
+        _check_sbom_diff_gate(
+            baseline_sbom_data=baseline_sbom_data,
+            sbom_data=sbom_data,
+        )
+    )
+
+    # Gate 7: Optional deterministic reproducible pack tarball verification.
+    findings.extend(
+        _check_reproducible_pack_gate(
+            pack_archive_path=pack_archive_path,
+            pack_source_dir=pack_source_dir,
+            expected_archive_sha384=expected_archive_sha384,
         )
     )
 
@@ -1064,6 +1155,26 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Fail closed if CycloneDX SBOM or SLSA provenance is missing.",
     )
     parser.add_argument(
+        "--baseline-sbom",
+        default=None,
+        help="Path to baseline CycloneDX SBOM JSON for diff auditing.",
+    )
+    parser.add_argument(
+        "--pack-archive",
+        default=None,
+        help="Path to reproducible pack .tar.gz archive to verify.",
+    )
+    parser.add_argument(
+        "--pack-source-dir",
+        default=None,
+        help="Path to pack source directory used to rebuild and verify --pack-archive.",
+    )
+    parser.add_argument(
+        "--expected-archive-sha384",
+        default=None,
+        help="Expected lowercase hex SHA-384 digest of --pack-archive.",
+    )
+    parser.add_argument(
         "--target-repo",
         default=DEFAULT_TARGET_REPO,
         help="Expected target repository name.",
@@ -1099,6 +1210,10 @@ def main(argv: list[str] | None = None) -> int:
         sbom_data=args.sbom,
         provenance_data=args.provenance,
         require_sbom_provenance=args.require_sbom_provenance,
+        baseline_sbom_data=args.baseline_sbom,
+        pack_archive_path=args.pack_archive,
+        pack_source_dir=args.pack_source_dir,
+        expected_archive_sha384=args.expected_archive_sha384,
     )
     if args.json:
         print(json.dumps(report.to_dict(), indent=2))
