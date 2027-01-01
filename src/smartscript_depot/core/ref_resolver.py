@@ -24,6 +24,11 @@ from smartscript_depot.core.dependency_resolver import (
 )
 from smartscript_depot.core.registry import PackNotFoundError
 from smartscript_depot.native.blood_bridge import BloodS0Accelerator
+from smartscript_depot.registry.federated_namespace_resolver import (
+    FederatedPackNotFoundError,
+    ResolvedPack,
+    parse_depot_uri,
+)
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _PYTEST_NODEID_RE = re.compile(r"\bFAILED\s+([^\s]+\.py::[^\s]+)")
@@ -334,6 +339,7 @@ class StepRefResolver:
         manifest: Any = None,
         bindings: Mapping[str, Any] | None = None,
         execute_manifest_fn: Callable[[str, dict[str, Any]], Any] | None = None,
+        federated_resolver: Any = None,
     ) -> None:
         self.registry = registry
         self.router = router
@@ -341,6 +347,23 @@ class StepRefResolver:
         self.manifest = manifest
         self.bindings: dict[str, Any] = dict(bindings) if bindings is not None else {}
         self.execute_manifest_fn = execute_manifest_fn
+        self.federated_resolver = federated_resolver
+
+    def resolve_federated_uri(
+        self,
+        uri: str,
+        *,
+        extra_constraints: Sequence[str] = (),
+        allow_external_override: bool = False,
+    ) -> ResolvedPack | None:
+        """Resolve a federated ``depot://`` URI if a federated resolver is attached."""
+        if self.federated_resolver is None:
+            return None
+        return self.federated_resolver.resolve(
+            uri,
+            extra_constraints=extra_constraints,
+            allow_external_override=allow_external_override,
+        )
 
     def get(self, ref: str, default: Any = None) -> Any:
         """Resolve *ref* without execution context, returning *default* if unresolved."""
@@ -448,6 +471,17 @@ class StepRefResolver:
 
         suffix = _extract_suffix(ref)
         step = _match_manifest_step(manifest, ref, suffix)
+        if self.federated_resolver is not None:
+            parsed = parse_depot_uri(ref)
+            if parsed.is_federated or parsed.constraint is not None:
+                try:
+                    resolved = self.federated_resolver.resolve(ref)
+                except FederatedPackNotFoundError:
+                    return None
+                if resolved.target is not None:
+                    return resolved.target
+                return resolved
+
         active_registry = getattr(ctx, "registry", None) or self.registry
         raw_json = _load_raw_manifest_json(manifest, registry=active_registry)
         step_kind = str(getattr(step, "kind", "")).lower() if step is not None else ""
@@ -763,6 +797,17 @@ class StepRefResolver:
                     if pack_fn is not None:
                         return pack_fn
                 return None
+
+        if self.federated_resolver is not None:
+            parsed = parse_depot_uri(ref)
+            if parsed.is_federated or parsed.constraint is not None:
+                try:
+                    resolved = self.federated_resolver.resolve(ref)
+                except FederatedPackNotFoundError:
+                    return None
+                if resolved.target is not None:
+                    return resolved.target
+                return resolved
 
         active_registry = getattr(ctx, "registry", None) or self.registry
         if active_registry is None:
