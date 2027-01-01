@@ -1,0 +1,239 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "schema_version": "smartscript.v2.1",
+  "id": "library/living-issue-memory-sync",
+  "extends": "depot://bases/3gear-core",
+  "uri": "depot://library/living-issue-memory-sync",
+  "name": "Living Issue Memory Sync",
+  "version": "1.0.0",
+  "description": "Idempotent 3-gear decision-log and memory patch engine for living GitHub issues with AIR-1..5 fail-closed airlock checks, PR/SHA/file receipt extraction, and honest offline S0 fallback.",
+  "maturity": {
+    "stage": 0,
+    "provenance": "s0_deterministic",
+    "fallback_ref": "depot://library/living-issue-memory-sync",
+    "effect_row": [
+      "read_only"
+    ],
+    "usage_count": 0,
+    "reason": "Deterministic S0 Markdown section patching, deduplication, and airlock validation with optional S1/S2 escalation"
+  },
+  "effect_row": [
+    "read_only"
+  ],
+  "expr": {
+    "op": "pipe",
+    "label": "living_issue_memory_sync_pipeline",
+    "steps": [
+      {
+        "op": "fence",
+        "mode": "airlock",
+        "label": "airlock_issue_notes",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ],
+        "body": {
+          "op": "ref",
+          "ref": "living_issue_memory_sync:run_airlock_checks",
+          "label": "airlock_checks_s0",
+          "stage": "S0",
+          "effect_row": [
+            "read_only"
+          ]
+        }
+      },
+      {
+        "op": "fanout",
+        "label": "extract_and_classify_memory",
+        "branches": [
+          {
+            "op": "ref",
+            "ref": "living_issue_memory_sync:extract_entries_s0",
+            "label": "extract_entries_s0",
+            "stage": "S0",
+            "effect_row": [
+              "read_only"
+            ]
+          },
+          {
+            "op": "ref",
+            "ref": "living_issue_memory_sync:classify_memory_s1_s2",
+            "label": "classify_memory_s1_s2",
+            "stage": "S1",
+            "fallback_ref": "depot://library/living-issue-memory-sync",
+            "effect_row": [
+              "read_only"
+            ]
+          }
+        ]
+      },
+      {
+        "op": "store",
+        "label": "receipt_store",
+        "key": "living_issue_memory_sync:last_patch",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ]
+      }
+    ]
+  },
+  "abilities": [
+    "s0_local",
+    "s1_gate",
+    "s2_fast"
+  ],
+  "gears": {
+    "s0": {
+      "ability": "s0_local",
+      "purpose": "Enforce AIR-1..5 fail-closed checks, parse issue Markdown sections without corrupting history, extract PR/SHA/file receipts and Decision/Invariant/Lesson/Supersedes markers, and deduplicate append-only entries.",
+      "max_latency_ms": 25,
+      "steps": [
+        "run_airlock_checks",
+        "split_h2_sections",
+        "extract_pr_sha_files_and_markers",
+        "deduplicate_against_decision_log",
+        "append_only_section_patch"
+      ],
+      "fallback_behavior": "emit_s0_deterministic_with_skipped_no_key"
+    },
+    "s1": {
+      "ability": "s1_gate",
+      "purpose": "Classify durable project memory versus transient chatter and flag contradictions against prior Decision Log entries.",
+      "max_latency_ms": 180,
+      "confidence_threshold": 0.78,
+      "escalation_triggers": [
+        "contradiction_with_prior_decision",
+        "low_classification_confidence",
+        "ambiguous_supersession_link"
+      ]
+    },
+    "s2": {
+      "ability": "s2_fast",
+      "purpose": "Synthesize concise append-only Decision Log entries with explicit Supersedes links when S1 detects contradictions or low confidence.",
+      "max_latency_ms": 1800,
+      "rules": [
+        "append_only_preserve_history",
+        "emit_explicit_supersedes_links",
+        "never_fabricate_pr_or_sha_receipts"
+      ]
+    }
+  },
+  "input_schema": {
+    "type": "object",
+    "required": [
+      "issue_markdown",
+      "notes_text"
+    ],
+    "properties": {
+      "issue_markdown": {
+        "type": "string",
+        "description": "Existing living GitHub issue Markdown body."
+      },
+      "notes_text": {
+        "type": "string",
+        "description": "Candidate notes or diff summary containing Decision/Invariant/Lesson/Supersedes markers."
+      },
+      "pr_url": {
+        "type": "string",
+        "description": "Optional pull request URL."
+      },
+      "pr_sha": {
+        "type": "string",
+        "description": "Optional commit SHA."
+      },
+      "changed_files": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Optional repo-relative changed file paths."
+      }
+    }
+  },
+  "output_schema": {
+    "type": "object",
+    "required": [
+      "changed",
+      "blocked",
+      "before_sha256",
+      "after_sha256",
+      "gear_used",
+      "provenance",
+      "s1_status",
+      "s2_status"
+    ],
+    "properties": {
+      "changed": {
+        "type": "boolean"
+      },
+      "blocked": {
+        "type": "boolean"
+      },
+      "before_sha256": {
+        "type": "string"
+      },
+      "after_sha256": {
+        "type": "string"
+      },
+      "updated_markdown": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "added_entries": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        }
+      },
+      "skipped_duplicates": {
+        "type": "integer"
+      },
+      "airlock_findings": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        }
+      },
+      "contradictions": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        }
+      },
+      "gear_used": {
+        "type": "string",
+        "enum": [
+          "s0_deterministic",
+          "s1_gate",
+          "s2_fast"
+        ]
+      },
+      "provenance": {
+        "type": "string",
+        "enum": [
+          "s0_deterministic",
+          "s1_gate",
+          "s2_fast"
+        ]
+      },
+      "s1_status": {
+        "type": "string"
+      },
+      "s2_status": {
+        "type": "string"
+      }
+    }
+  },
+  "tags": [
+    "library",
+    "memory",
+    "issue",
+    "decision-log",
+    "idempotent",
+    "airlock",
+    "3gear"
+  ]
+}
