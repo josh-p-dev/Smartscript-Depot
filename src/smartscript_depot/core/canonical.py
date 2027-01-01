@@ -15,8 +15,10 @@ __all__ = [
     "HMAC_KEY_ENV_VAR",
     "canonical_json_bytes",
     "canonical_json_str",
+    "canonicalize_and_verify_manifest",
     "resolve_hmac_key",
     "sha256_canonical",
+    "sha384_canonical",
     "sign_hmac",
     "verify_hmac",
 ]
@@ -93,6 +95,28 @@ def canonical_json_bytes(obj: Any) -> bytes:
 def sha256_canonical(obj: Any) -> str:
     """Return the hex-encoded SHA-256 digest of the canonical JSON of *obj*."""
     return hashlib.sha256(canonical_json_bytes(obj)).hexdigest()
+
+
+def sha384_canonical(obj: Any) -> str:
+    """Return the hex-encoded SHA-384 digest of the canonical JSON of *obj*."""
+    return hashlib.sha384(canonical_json_bytes(obj)).hexdigest()
+
+
+def canonicalize_and_verify_manifest(
+    manifest: Any,
+    *,
+    target_version: str = "v2.1",
+) -> tuple[str, dict[str, Any]]:
+    """Verify, migrate, and canonicalize a pack manifest to *target_version*."""
+    from smartscript_depot.packaging.schema_migration_verifier import (
+        verify_schema_migration_compatibility,
+    )
+
+    receipt = verify_schema_migration_compatibility(manifest, target_version=target_version)
+    if not receipt.compatible or receipt.migrated_manifest is None:
+        msg = f"Manifest schema migration failed: {'; '.join(receipt.errors)}"
+        raise ValueError(msg)
+    return (receipt.canonical_digest, receipt.migrated_manifest)
 
 
 def resolve_hmac_key(
