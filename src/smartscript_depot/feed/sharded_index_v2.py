@@ -33,10 +33,13 @@ __all__ = [
     "ShardedIndexVerificationReport",
     "build_sharded_depot_index_v2",
     "compute_shard_delta",
+    "load_single_shard_v2",
     "namespace_for_rel_path",
+    "profile_sharded_index_cold_start",
     "sha384_canonical",
     "verify_shard_manifest",
     "verify_sharded_depot_index_v2",
+    "write_sharded_depot_index_v2",
 ]
 
 DEPOT_INDEX_V2_SCHEMA_VERSION = "depot_index.v2"
@@ -732,4 +735,149 @@ def verify_sharded_depot_index_v2(
         shard_count=shard_count,
         pack_count=total_packs,
         etag=report_etag,
+    )
+
+
+def _validate_namespace(namespace: Any) -> str:
+    if not isinstance(namespace, str) or not namespace.strip():
+        msg = "namespace must be a non-empty string"
+        raise ValueError(msg)
+    if any(token in namespace for token in ("/", "\\", "..", ":", "\x00")):
+        msg = f"Invalid namespace {namespace!r}: contains forbidden path characters"
+        raise ValueError(msg)
+    if namespace == ".":
+        msg = f"Invalid namespace {namespace!r}: '.' is not permitted"
+        raise ValueError(msg)
+    return namespace
+
+
+def write_sharded_depot_index_v2(
+    manifest: Mapping[str, Any],
+    output_dir: Path | str,
+) -> Path:
+    """Write a ``depot_index.v2`` manifest tree to disk without embedded shards in root.
+
+    Each shard manifest is written to ``<output_dir>/shards/<ns>.index.v2.json``
+    and ``<output_dir>/index.v2.json`` omits ``shard_manifests`` so cold-start
+    loading of the root manifest is O(shards) rather than O(total_packs).
+    """
+    if not isinstance(manifest, Mapping):
+        msg = "manifest must be a mapping"
+        raise ValueError(msg)  # noqa: TRY004
+
+    shards = manifest.get("shards")
+    if not isinstance(shards, Mapping):
+        msg = "manifest['shards'] must be a mapping"
+        raise ValueError(msg)  # noqa: TRY004
+
+    shard_manifests = manifest.get("shard_manifests")
+    if not isinstance(shard_manifests, Mapping):
+        msg = "manifest['shard_manifests'] must be a mapping"
+        raise ValueError(msg)  # noqa: TRY004
+
+    for ns in shards:
+        _validate_namespace(ns)
+    validated_manifests: dict[str, Mapping[str, Any]] = {}
+    for ns, shard_obj in shard_manifests.items():
+        safe_ns = _validate_namespace(ns)
+        if not isinstance(shard_obj, Mapping):
+            msg = f"shard_manifests[{safe_ns!r}] must be a mapping"
+            raise ValueError(msg)  # noqa: TRY004
+        validated_manifests[safe_ns] = shard_obj
+
+    out_root = Path(output_dir).resolve()
+    shards_dir = (out_root / "shards").resolve()
+    shards_dir.mkdir(parents=True, exist_ok=True)
+
+    for ns, shard_obj in sorted(validated_manifests.items()):
+        shard_path = (shards_dir / f"{ns}.index.v2.json").resolve()
+        if not shard_path.is_relative_to(shards_dir):
+            msg = f"Resolved shard path escapes shards directory for namespace {ns!r}"
+            raise ValueError(msg)
+        shard_path.write_bytes(canonical_json_bytes(dict(shard_obj)))
+
+    root_only = {k: v for k, v in manifest.items() if k != "shard_manifests"}
+    (out_root / "index.v2.json").write_bytes(canonical_json_bytes(root_only))
+    return out_root
+
+
+def load_single_shard_v2(
+    index_dir: Path | str,
+    namespace: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Load only ``index.v2.json`` and the single shard file for *namespace*."""
+    safe_ns = _validate_namespace(namespace)
+    root_dir = Path(index_dir).resolve()
+    root_path = (root_dir / "index.v2.json").resolve()
+    if not root_path.is_relative_to(root_dir) or not root_path.is_file():
+        msg = "index.v2.json is missing or escapes index_dir"
+        raise ValueError(msg)
+
+    try:
+        root_manifest = json.loads(root_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        msg = f"Failed to read index.v2.json: {exc}"
+        raise ValueError(msg) from exc
+    if not isinstance(root_manifest, dict):
+        msg = "index.v2.json must contain a JSON object"
+        raise ValueError(msg)  # noqa: TRY004
+
+    shards = root_manifest.get("shards")
+    if not isinstance(shards, dict):
+        msg = "index.v2.json['shards'] must be a JSON object"
+        raise ValueError(msg)  # noqa: TRY004
+    if safe_ns not in shards:
+        msg = f"Namespace {safe_ns!r} is missing from index.v2.json['shards']"
+        raise ValueError(msg)
+
+    descriptor = shards[safe_ns]
+    if not isinstance(descriptor, dict):
+        msg = f"Shard descriptor for namespace {safe_ns!r} must be a JSON object"
+        raise ValueError(msg)  # noqa: TRY004
+
+    rel_path = descriptor.get("path")
+    path_err = _validate_relative_posix_path(rel_path)
+    if path_err is not None or not isinstance(rel_path, str):
+        msg = f"Invalid shard path for namespace {safe_ns!r}: {path_err}"
+        raise ValueError(msg)
+
+    shard_path = (root_dir / rel_path).resolve()
+    if not shard_path.is_relative_to(root_dir):
+        msg = f"Shard path escapes index_dir for namespace {safe_ns!r}"
+        raise ValueError(msg)
+    if not shard_path.is_file():
+        msg = f"Shard file missing for namespace {safe_ns!r}: {rel_path!r}"
+        raise ValueError(msg)
+
+    try:
+        shard_manifest = json.loads(shard_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        msg = f"Failed to read shard file {rel_path!r}: {exc}"
+        raise ValueError(msg) from exc
+    if not isinstance(shard_manifest, dict):
+        msg = f"Shard file {rel_path!r} must contain a JSON object"
+        raise ValueError(msg)  # noqa: TRY004
+
+    return root_manifest, shard_manifest
+
+
+def profile_sharded_index_cold_start(
+    index_dir: Path | str,
+    *,
+    target_namespace: str | None = None,
+    target_pack_id: str | None = None,
+    memory_budget_kb: float | None = None,
+    latency_budget_ms: float | None = None,
+) -> Any:
+    """Lazily delegate cold-start profiling to ``cold_start_memory_profiler``."""
+    from smartscript_depot.benchmarks.cold_start_memory_profiler import (
+        profile_sharded_cold_start,
+    )
+
+    return profile_sharded_cold_start(
+        index_dir=index_dir,
+        target_namespace=target_namespace,
+        target_pack_id=target_pack_id,
+        memory_budget_kb=memory_budget_kb,
+        latency_budget_ms=latency_budget_ms,
     )
