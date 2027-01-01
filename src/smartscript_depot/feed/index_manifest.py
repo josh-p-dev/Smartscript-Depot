@@ -26,15 +26,23 @@ from smartscript_depot.feed.catalog_builder_v2 import (
     CatalogBuildReceiptV2,
     build_sharded_catalog_v2,
 )
+from smartscript_depot.feed.sharded_index_query import (
+    IncrementalReindexReceipt,
+    ShardedIndexQueryEngine,
+    incremental_reindex_pack,
+)
 from smartscript_depot.feed.sharded_index_v2 import build_sharded_depot_index_v2
 
 __all__ = [
     "DEPOT_INDEX_SCHEMA_VERSION",
     "CatalogBuildReceiptV2",
     "DepotIndexVerificationReport",
+    "IncrementalReindexReceipt",
+    "ShardedIndexQueryEngine",
     "build_depot_index_manifest",
     "build_sharded_catalog_v2",
     "build_sharded_depot_index_v2",
+    "incremental_reindex_pack",
     "serialize_depot_index_manifest",
     "verify_depot_index_manifest",
 ]
