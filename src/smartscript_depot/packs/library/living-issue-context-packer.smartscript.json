@@ -1,0 +1,320 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "schema_version": "smartscript.v2.1",
+  "id": "library/living-issue-context-packer",
+  "extends": "depot://bases/3gear-core",
+  "uri": "depot://library/living-issue-context-packer",
+  "name": "Living Issue Context Packer",
+  "version": "1.0.0",
+  "description": "Hierarchical 3-gear context packer performing surgical role x level x relevance-filtered progressive disclosure with zero dangling code fences, transition-noise collapsing, and digest deduplication.",
+  "maturity": {
+    "stage": 0,
+    "provenance": "s0_deterministic",
+    "fallback_ref": "depot://library/living-issue-context-packer",
+    "effect_row": [
+      "read_only"
+    ],
+    "usage_count": 0,
+    "reason": "Deterministic S0 role-scoped progressive disclosure with optional S1 sibling ranking and S2 grounded header synthesis"
+  },
+  "effect_row": [
+    "read_only"
+  ],
+  "expr": {
+    "op": "pipe",
+    "label": "living_issue_context_packer_pipeline",
+    "steps": [
+      {
+        "op": "fence",
+        "mode": "airlock",
+        "label": "airlock_issue_payload",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ],
+        "body": {
+          "op": "ref",
+          "ref": "living_issue_context_packer:project_role_sections_s0",
+          "label": "project_role_sections_s0",
+          "stage": "S0",
+          "effect_row": [
+            "read_only"
+          ]
+        }
+      },
+      {
+        "op": "fanout",
+        "label": "filter_collapse_and_rank",
+        "branches": [
+          {
+            "op": "ref",
+            "ref": "living_issue_context_packer:collapse_transitions_and_filter_siblings_s0",
+            "label": "collapse_transitions_and_filter_siblings_s0",
+            "stage": "S0",
+            "effect_row": [
+              "read_only"
+            ]
+          },
+          {
+            "op": "ref",
+            "ref": "living_issue_context_packer:rank_and_synthesize_s1_s2",
+            "label": "rank_and_synthesize_s1_s2",
+            "stage": "S1",
+            "fallback_ref": "depot://library/living-issue-context-packer",
+            "effect_row": [
+              "read_only"
+            ]
+          }
+        ]
+      },
+      {
+        "op": "store",
+        "label": "context_pack_store",
+        "key": "living_issue_context_packer:last_pack",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ]
+      }
+    ]
+  },
+  "abilities": [
+    "s0_local",
+    "s1_gate",
+    "s2_fast"
+  ],
+  "gears": {
+    "s0": {
+      "ability": "s0_local",
+      "purpose": "Enforce strict tier char budgets, project only role-required sections, preserve atomic acceptance assertions, collapse status-transition comments, filter siblings by owned_files/related_issues intersection, and compute digest_sha256.",
+      "max_latency_ms": 20,
+      "steps": [
+        "parse_markdown_sections_fence_safe",
+        "project_role_scoped_sections",
+        "filter_relevant_siblings_by_overlap",
+        "collapse_transition_noise_comments",
+        "pack_priority_ordered_within_budget",
+        "compute_canonical_digest_sha256"
+      ],
+      "fallback_behavior": "emit_s0_deterministic"
+    },
+    "s1": {
+      "ability": "s1_gate",
+      "purpose": "Rank filtered sibling issues by semantic relevance to the target issue when an S1 client/key is configured.",
+      "max_latency_ms": 180,
+      "confidence_threshold": 0.78,
+      "escalation_triggers": [
+        "multiple_overlapping_siblings",
+        "ambiguous_file_boundary"
+      ]
+    },
+    "s2": {
+      "ability": "s2_fast",
+      "purpose": "Draft a concise grounded header summarizing the target issue and active drift flags without inventing assertions.",
+      "max_latency_ms": 1500,
+      "rules": [
+        "cite_only_observed_issue_fields",
+        "never_drop_atomic_acceptance_assertions",
+        "preserve_full_ref_pointer_when_truncated"
+      ]
+    }
+  },
+  "input_schema": {
+    "type": "object",
+    "required": [
+      "target_issue_number",
+      "title",
+      "body"
+    ],
+    "properties": {
+      "target_issue_number": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "Target GitHub issue number being packed."
+      },
+      "title": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Issue title."
+      },
+      "body": {
+        "type": "string",
+        "description": "Markdown issue body containing structured sections."
+      },
+      "level": {
+        "type": "string",
+        "enum": [
+          "L0",
+          "L1",
+          "L2",
+          "L3",
+          "worker"
+        ],
+        "default": "L3",
+        "description": "Hierarchy tier determining the default char budget."
+      },
+      "role": {
+        "type": "string",
+        "enum": [
+          "builder",
+          "verifier",
+          "chief_of_staff",
+          "architect",
+          "coordinator"
+        ],
+        "description": "Optional agent role controlling surgical section projection."
+      },
+      "char_budget": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "Optional explicit character budget overriding tier default."
+      },
+      "owned_files": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "File paths or globs owned by the target slice for sibling relevance filtering."
+      },
+      "related_issues": {
+        "type": "array",
+        "items": {
+          "type": "integer"
+        },
+        "description": "Explicitly linked issue numbers included during sibling filtering."
+      },
+      "drift_flags": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Active drift or maturity warning flags pinned near header."
+      },
+      "comments": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        },
+        "description": "Issue comments for transition-noise collapsing and decision retention."
+      },
+      "parent_epic": {
+        "type": "object",
+        "description": "Optional parent Epic record providing North Star context."
+      },
+      "siblings": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        },
+        "description": "Candidate sibling issues filtered by owned_files and related_issues."
+      },
+      "previous_digest_sha256": {
+        "type": "string",
+        "description": "Previous digest for zero-token steady-state deduplication."
+      },
+      "full_ref": {
+        "type": "string",
+        "description": "Progressive-disclosure pointer to the full untruncated record."
+      }
+    }
+  },
+  "output_schema": {
+    "type": "object",
+    "required": [
+      "packed_text",
+      "char_count",
+      "char_budget",
+      "digest_sha256",
+      "unchanged",
+      "truncated",
+      "full_ref",
+      "gear_used",
+      "provenance",
+      "s1_status",
+      "s2_status"
+    ],
+    "properties": {
+      "packed_text": {
+        "type": "string"
+      },
+      "char_count": {
+        "type": "integer"
+      },
+      "char_budget": {
+        "type": "integer"
+      },
+      "digest_sha256": {
+        "type": "string"
+      },
+      "unchanged": {
+        "type": "boolean"
+      },
+      "truncated": {
+        "type": "boolean"
+      },
+      "full_ref": {
+        "type": "string"
+      },
+      "citations": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "included_sections": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "excluded_sections": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "included_siblings": {
+        "type": "array",
+        "items": {
+          "type": "integer"
+        }
+      },
+      "dropped_siblings": {
+        "type": "array",
+        "items": {
+          "type": "integer"
+        }
+      },
+      "transitions_collapsed": {
+        "type": "integer"
+      },
+      "decisions_kept": {
+        "type": "integer"
+      },
+      "gear_used": {
+        "type": "string",
+        "enum": [
+          "s0_deterministic",
+          "s1_gate",
+          "s2_fast"
+        ]
+      },
+      "provenance": {
+        "type": "string"
+      },
+      "s1_status": {
+        "type": "string"
+      },
+      "s2_status": {
+        "type": "string"
+      }
+    }
+  },
+  "tags": [
+    "library",
+    "context-packing",
+    "progressive-disclosure",
+    "living-issues",
+    "3gear"
+  ]
+}
