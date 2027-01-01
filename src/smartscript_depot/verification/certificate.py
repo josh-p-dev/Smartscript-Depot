@@ -39,6 +39,16 @@ from smartscript_depot.verification.lifecycle_crucible import (
     LifecycleStageReceipt,
     run_pqc_krl_lifecycle_crucible,
 )
+from smartscript_depot.verification.pqc_dual_sig_migrator import (
+    POLICY_DUAL_OPTIONAL,
+    POLICY_DUAL_REQUIRED,
+    POLICY_PQC_ONLY,
+    SUPPORTED_MIGRATION_POLICIES,
+    DualSigBundle,
+    DualSigMigrationReceipt,
+    sign_dual_sig_bundle,
+    verify_dual_sig_migration,
+)
 from smartscript_depot.verification.pqc_envelope import (
     DEFAULT_DIGEST_ALG,
     DEFAULT_PQC_ALG,
@@ -333,6 +343,10 @@ class StaticProofCertificateV1:
         quorum_threshold_m: int | None = None,
         pqc_strict: bool = True,
         key_audit_chain: Any = None,
+        dual_sig_bundle: DualSigBundle | Mapping[str, Any] | None = None,
+        dual_sig_policy_mode: str | None = None,
+        dual_sig_ed25519_public_key: bytes | None = None,
+        dual_sig_slh_dsa_public_key: bytes | None = None,
     ) -> bool:
         """Verify schema, digests, HMAC signature, internal consistency, and policy/manifest bindings."""
         if self.schema_version != CERTIFICATE_SCHEMA_VERSION:
@@ -437,6 +451,32 @@ class StaticProofCertificateV1:
         if key_audit_chain is not None:
             audit_result = verify_key_audit_chain(key_audit_chain)
             if not audit_result.chain_valid:
+                return False
+
+        dual_sig_requested = (
+            dual_sig_bundle is not None
+            or dual_sig_policy_mode is not None
+            or dual_sig_ed25519_public_key is not None
+            or dual_sig_slh_dsa_public_key is not None
+        )
+        if dual_sig_requested:
+            if dual_sig_bundle is None:
+                return False
+            dual_sig_payload: Mapping[str, Any] = (
+                _manifest_to_mapping(manifest) if manifest is not None else self.to_dict()
+            )
+            dual_sig_receipt = verify_dual_sig_migration(
+                dual_sig_payload,
+                dual_sig_bundle,
+                policy_mode=(
+                    dual_sig_policy_mode
+                    if dual_sig_policy_mode is not None
+                    else POLICY_DUAL_REQUIRED
+                ),
+                ed25519_public_key=dual_sig_ed25519_public_key,
+                slh_dsa_public_key=dual_sig_slh_dsa_public_key,
+            )
+            if not dual_sig_receipt.valid:
                 return False
 
         return True
@@ -560,6 +600,10 @@ def verify_proof_certificate(
     quorum_threshold_m: int | None = None,
     pqc_strict: bool = True,
     key_audit_chain: Any = None,
+    dual_sig_bundle: DualSigBundle | Mapping[str, Any] | None = None,
+    dual_sig_policy_mode: str | None = None,
+    dual_sig_ed25519_public_key: bytes | None = None,
+    dual_sig_slh_dsa_public_key: bytes | None = None,
 ) -> bool:
     """Verify a ``StaticProofCertificateV1`` instance or serialized dict, failing closed."""
     if isinstance(cert, StaticProofCertificateV1):
@@ -583,6 +627,10 @@ def verify_proof_certificate(
         quorum_threshold_m=quorum_threshold_m,
         pqc_strict=pqc_strict,
         key_audit_chain=key_audit_chain,
+        dual_sig_bundle=dual_sig_bundle,
+        dual_sig_policy_mode=dual_sig_policy_mode,
+        dual_sig_ed25519_public_key=dual_sig_ed25519_public_key,
+        dual_sig_slh_dsa_public_key=dual_sig_slh_dsa_public_key,
     )
 
 
@@ -613,6 +661,31 @@ def verify_certificate_quorum(
     )
 
 
+def verify_certificate_dual_sig_migration(
+    cert: StaticProofCertificateV1 | Mapping[str, Any],
+    *,
+    bundle: DualSigBundle | Mapping[str, Any],
+    policy_mode: str = POLICY_DUAL_REQUIRED,
+    ed25519_public_key: bytes | None = None,
+    slh_dsa_public_key: bytes | None = None,
+    manifest: Mapping[str, Any] | DagManifest | None = None,
+) -> DualSigMigrationReceipt:
+    """Verify a dual-signature migration bundle against a certificate or its bound manifest."""
+    if manifest is not None:
+        payload: Mapping[str, Any] = _manifest_to_mapping(manifest)
+    elif isinstance(cert, StaticProofCertificateV1):
+        payload = cert.to_dict()
+    else:
+        payload = cert
+    return verify_dual_sig_migration(
+        payload,
+        bundle,
+        policy_mode=policy_mode,
+        ed25519_public_key=ed25519_public_key,
+        slh_dsa_public_key=slh_dsa_public_key,
+    )
+
+
 def certify_lifecycle_crucible(
     *,
     pack_id: str = "demo/lifecycle-crucible",
@@ -638,6 +711,12 @@ def certify_lifecycle_crucible(
 __all__ = [
     "CERTIFICATE_SCHEMA_VERSION",
     "GENESIS_PREV_SHA384",
+    "POLICY_DUAL_OPTIONAL",
+    "POLICY_DUAL_REQUIRED",
+    "POLICY_PQC_ONLY",
+    "SUPPORTED_MIGRATION_POLICIES",
+    "DualSigBundle",
+    "DualSigMigrationReceipt",
     "KeyAuditVerificationResult",
     "KeyLifecycleEvent",
     "KeyRotationAuditTrail",
@@ -651,7 +730,10 @@ __all__ = [
     "compute_policy_digest",
     "run_pqc_krl_lifecycle_crucible",
     "seal_proof_certificate",
+    "sign_dual_sig_bundle",
+    "verify_certificate_dual_sig_migration",
     "verify_certificate_quorum",
+    "verify_dual_sig_migration",
     "verify_key_audit_chain",
     "verify_pqc_quorum",
     "verify_proof_certificate",
