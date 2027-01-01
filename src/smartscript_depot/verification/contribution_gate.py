@@ -30,6 +30,10 @@ from smartscript_depot.packaging.reproducible_pack_builder import (
     diff_cyclonedx_sboms,
     verify_reproducible_pack_tarball,
 )
+from smartscript_depot.security.spdx_license_auditor import (
+    SPDXLicensePolicy,
+    audit_pack_spdx_licenses,
+)
 from smartscript_depot.verification import verify_manifest_static
 from smartscript_depot.verification.certificate import compute_manifest_sha256
 from smartscript_depot.verification.sbom_provenance_verifier import (
@@ -942,6 +946,42 @@ def _check_reproducible_pack_gate(
     return findings
 
 
+def _check_spdx_license_gate(
+    pack: Path,
+    *,
+    spdx_license_policy: SPDXLicensePolicy | None,
+    require_spdx_license: bool,
+    org_id: str | None,
+) -> list[ContributionFinding]:
+    """Run Gate 8 (multi-org SPDX license compliance) when provided or required."""
+    if spdx_license_policy is None and not require_spdx_license:
+        return []
+    if spdx_license_policy is None:
+        return [
+            ContributionFinding(
+                gate="spdx_license",
+                severity="error",
+                code="MISSING_SPDX_POLICY",
+                message="SPDX license policy is required for license compliance verification.",
+                path=str(pack),
+            )
+        ]
+    receipt = audit_pack_spdx_licenses([pack], spdx_license_policy, org_id=org_id)
+    if receipt.compliant:
+        return []
+    return [
+        ContributionFinding(
+            gate="spdx_license",
+            severity="error",
+            code="SPDX_LICENSE_NON_COMPLIANT",
+            message=f"{finding.pack_id}: {finding.reason}",
+            path=str(pack),
+        )
+        for finding in receipt.findings
+        if not finding.compliant
+    ]
+
+
 def verify_contribution(
     pack_path: Path | str,
     *,
@@ -957,6 +997,9 @@ def verify_contribution(
     pack_archive_path: Path | str | None = None,
     pack_source_dir: Path | str | None = None,
     expected_archive_sha384: str | None = None,
+    spdx_license_policy: SPDXLicensePolicy | None = None,
+    require_spdx_license: bool = False,
+    org_id: str | None = None,
 ) -> ContributionGateReport:
     """Run all fail-closed contribution gates on a SmartScript pack."""
     pack = Path(pack_path)
@@ -1040,6 +1083,16 @@ def verify_contribution(
             pack_archive_path=pack_archive_path,
             pack_source_dir=pack_source_dir,
             expected_archive_sha384=expected_archive_sha384,
+        )
+    )
+
+    # Gate 8: Optional or required multi-org SPDX license compliance verification.
+    findings.extend(
+        _check_spdx_license_gate(
+            pack,
+            spdx_license_policy=spdx_license_policy,
+            require_spdx_license=require_spdx_license,
+            org_id=org_id,
         )
     )
 
