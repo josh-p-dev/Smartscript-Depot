@@ -22,6 +22,15 @@ from smartscript_depot.core.canonical import (
     sign_hmac,
     verify_hmac,
 )
+from smartscript_depot.feed.airgap_mirror_bundle import (
+    AIRGAP_BUNDLE_SCHEMA_VERSION,
+    BUNDLE_MANIFEST_NAME,
+    AirgapBundleExportReceipt,
+    AirgapBundleVerificationReport,
+    export_airgap_mirror_bundle,
+    extract_airgap_mirror_bundle,
+    verify_airgap_mirror_bundle,
+)
 from smartscript_depot.feed.catalog_builder_v2 import (
     CatalogBuildReceiptV2,
     build_sharded_catalog_v2,
@@ -34,7 +43,11 @@ from smartscript_depot.feed.sharded_index_query import (
 from smartscript_depot.feed.sharded_index_v2 import build_sharded_depot_index_v2
 
 __all__ = [
+    "AIRGAP_BUNDLE_SCHEMA_VERSION",
+    "BUNDLE_MANIFEST_NAME",
     "DEPOT_INDEX_SCHEMA_VERSION",
+    "AirgapBundleExportReceipt",
+    "AirgapBundleVerificationReport",
     "CatalogBuildReceiptV2",
     "DepotIndexVerificationReport",
     "IncrementalReindexReceipt",
@@ -42,8 +55,11 @@ __all__ = [
     "build_depot_index_manifest",
     "build_sharded_catalog_v2",
     "build_sharded_depot_index_v2",
+    "export_airgap_mirror_bundle",
+    "extract_airgap_mirror_bundle",
     "incremental_reindex_pack",
     "serialize_depot_index_manifest",
+    "verify_airgap_mirror_bundle",
     "verify_depot_index_manifest",
 ]
 
