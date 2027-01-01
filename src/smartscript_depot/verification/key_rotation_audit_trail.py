@@ -17,6 +17,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from smartscript_depot.verification.revocation_epoch_auditor import (
+    EpochAuditReceipt,
+    RevocationEpochRecord,
+    audit_revocation_epochs,
+)
+
 KEY_AUDIT_SCHEMA_VERSION = "depot.pqc.key_audit.v1"
 GENESIS_PREV_SHA384 = "0" * 96
 VALID_KEY_ACTIONS: tuple[str, ...] = ("create", "escrow", "rotate", "revoke")
@@ -359,6 +365,31 @@ class KeyRotationAuditTrail:
         """Verify the integrity of this audit trail."""
         return verify_key_audit_chain(self._events, expected_genesis=expected_genesis)
 
+    def revoked_key_ids(self) -> frozenset[str]:
+        """Return all key IDs marked revoked in this audit trail."""
+        return frozenset(
+            event.key_id for event in self._events if event.action == "revoke"
+        )
+
+    def audit_revocation_epochs(
+        self,
+        records: Iterable[RevocationEpochRecord | Mapping[str, Any]],
+        *,
+        required_krl_epoch: int | None = None,
+        revoked_keys: Iterable[str] | None = None,
+        min_org_epochs: Mapping[str, int] | None = None,
+        audited_at_utc: str | None = None,
+    ) -> EpochAuditReceipt:
+        """Audit signature-chain records against this trail's revoked keys."""
+        return audit_revocation_epochs(
+            records,
+            required_krl_epoch=required_krl_epoch,
+            revoked_keys=revoked_keys,
+            key_audit_trail=self,
+            min_org_epochs=min_org_epochs,
+            audited_at_utc=audited_at_utc,
+        )
+
 
 def _fail_result(
     *,
@@ -518,9 +549,12 @@ __all__ = [
     "GENESIS_PREV_SHA384",
     "KEY_AUDIT_SCHEMA_VERSION",
     "VALID_KEY_ACTIONS",
+    "EpochAuditReceipt",
     "KeyAuditVerificationResult",
     "KeyLifecycleEvent",
     "KeyRotationAuditTrail",
+    "RevocationEpochRecord",
     "SecretMaterialError",
+    "audit_revocation_epochs",
     "verify_key_audit_chain",
 ]
