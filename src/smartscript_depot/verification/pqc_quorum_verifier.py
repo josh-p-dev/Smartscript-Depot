@@ -13,6 +13,11 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from smartscript_depot.security.key_rotation_ceremony import (
+    CeremonyVerificationReceipt,
+    KeyRotationCeremony,
+    verify_key_rotation_ceremony,
+)
 from smartscript_depot.verification.krl_lockfile_verifier import (
     KEY_REVOKED,
     KRL_MALFORMED,
@@ -349,6 +354,9 @@ __all__ = [
     "ERROR_MALFORMED_ENVELOPE",
     "ERROR_QUORUM_NOT_MET",
     "ERROR_UNKNOWN_SIGNER",
+    "CeremonyVerificationReceipt",
+    "KeyRotationCeremony",
     "PqcQuorumReport",
+    "verify_key_rotation_ceremony",
     "verify_pqc_quorum",
 ]
