@@ -28,6 +28,9 @@ from typing import Any
 from smartscript_depot.core.dag import DagManifest
 from smartscript_depot.verification import verify_manifest_static
 from smartscript_depot.verification.certificate import compute_manifest_sha256
+from smartscript_depot.verification.sbom_provenance_verifier import (
+    verify_sbom_and_provenance,
+)
 
 DEFAULT_TARGET_REPO = "josh-p-dev/Smartscript-Depot"
 REQUIRED_SCHEMA_VERSION = "smartscript.v2.1"
@@ -810,6 +813,65 @@ def _check_pack_schema_and_static(
     return canonical_sha, raw_sha, findings
 
 
+def _check_sbom_and_provenance_gate(
+    pack: Path,
+    *,
+    sbom_data: Mapping[str, Any] | Path | str | None,
+    provenance_data: Mapping[str, Any] | Path | str | None,
+    require_sbom_provenance: bool,
+    artifacts_root: Path | str | None,
+) -> list[ContributionFinding]:
+    """Run Gate 5 (CycloneDX SBOM & SLSA provenance) when provided or required."""
+    if sbom_data is None and provenance_data is None and not require_sbom_provenance:
+        return []
+
+    findings: list[ContributionFinding] = []
+    if sbom_data is None:
+        findings.append(
+            ContributionFinding(
+                gate="sbom_provenance",
+                severity="error",
+                code="MISSING_SBOM_FILE",
+                message="CycloneDX SBOM is required for supply-chain verification.",
+                path=str(pack),
+            )
+        )
+    if provenance_data is None:
+        findings.append(
+            ContributionFinding(
+                gate="sbom_provenance",
+                severity="error",
+                code="MISSING_PROVENANCE_FILE",
+                message="SLSA provenance statement is required for supply-chain verification.",
+                path=str(pack),
+            )
+        )
+    if findings:
+        return findings
+
+    assert sbom_data is not None
+    assert provenance_data is not None
+    expected_subjects: dict[str, bytes] | None = (
+        {pack.name: pack.read_bytes()} if pack.is_file() else None
+    )
+    sc_report = verify_sbom_and_provenance(
+        sbom_data,
+        provenance_data,
+        artifacts_root=artifacts_root or pack.parent,
+        expected_subjects=expected_subjects,
+    )
+    return [
+        ContributionFinding(
+            gate="sbom_provenance",
+            severity=finding.severity,
+            code=finding.code,
+            message=finding.message,
+            path=finding.path,
+        )
+        for finding in sc_report.findings
+    ]
+
+
 def verify_contribution(
     pack_path: Path | str,
     *,
@@ -817,8 +879,12 @@ def verify_contribution(
     consent_data: Mapping[str, Any] | Path | str | None = None,
     extra_files: Sequence[Path | str] = (),
     target_repo: str = DEFAULT_TARGET_REPO,
+    sbom_data: Mapping[str, Any] | Path | str | None = None,
+    provenance_data: Mapping[str, Any] | Path | str | None = None,
+    require_sbom_provenance: bool = False,
+    artifacts_root: Path | str | None = None,
 ) -> ContributionGateReport:
-    """Run all four fail-closed contribution gates on a SmartScript pack."""
+    """Run all fail-closed contribution gates on a SmartScript pack."""
     pack = Path(pack_path)
     findings: list[ContributionFinding] = []
 
@@ -827,6 +893,10 @@ def verify_contribution(
     checked_paths.extend(str(p) for p in extra_files)
     if isinstance(consent_data, (Path, str)):
         checked_paths.append(str(consent_data))
+    if isinstance(sbom_data, (Path, str)):
+        checked_paths.append(str(sbom_data))
+    if isinstance(provenance_data, (Path, str)):
+        checked_paths.append(str(provenance_data))
 
     # Gate 1: Real behavioral tests.
     if not test_paths:
@@ -854,6 +924,10 @@ def verify_contribution(
     hygiene_targets: list[Path | str] = list(scan_targets)
     if isinstance(consent_data, (Path, str)):
         hygiene_targets.append(consent_data)
+    if isinstance(sbom_data, (Path, str)):
+        hygiene_targets.append(sbom_data)
+    if isinstance(provenance_data, (Path, str)):
+        hygiene_targets.append(provenance_data)
     findings.extend(scan_bucket_a_hygiene(hygiene_targets))
 
     # Gate 4: Verbatim repo-name provenance-consent receipt bound to pack_sha256.
@@ -864,6 +938,17 @@ def verify_contribution(
             expected_pack_sha256=canonical_sha,
             expected_target_repo=target_repo,
             alternate_pack_sha256s=alternates,
+        )
+    )
+
+    # Gate 5: Optional or required CycloneDX SBOM & SLSA provenance verification.
+    findings.extend(
+        _check_sbom_and_provenance_gate(
+            pack,
+            sbom_data=sbom_data,
+            provenance_data=provenance_data,
+            require_sbom_provenance=require_sbom_provenance,
+            artifacts_root=artifacts_root,
         )
     )
 
@@ -968,6 +1053,17 @@ def _build_parser() -> argparse.ArgumentParser:
         "--consent", default=None, help="Path to provenance consent JSON receipt."
     )
     parser.add_argument(
+        "--sbom", default=None, help="Path to CycloneDX SBOM JSON file."
+    )
+    parser.add_argument(
+        "--provenance", default=None, help="Path to SLSA provenance JSON file."
+    )
+    parser.add_argument(
+        "--require-sbom-provenance",
+        action="store_true",
+        help="Fail closed if CycloneDX SBOM or SLSA provenance is missing.",
+    )
+    parser.add_argument(
         "--target-repo",
         default=DEFAULT_TARGET_REPO,
         help="Expected target repository name.",
@@ -1000,6 +1096,9 @@ def main(argv: list[str] | None = None) -> int:
         test_paths=args.tests,
         consent_data=args.consent,
         target_repo=args.target_repo,
+        sbom_data=args.sbom,
+        provenance_data=args.provenance,
+        require_sbom_provenance=args.require_sbom_provenance,
     )
     if args.json:
         print(json.dumps(report.to_dict(), indent=2))
