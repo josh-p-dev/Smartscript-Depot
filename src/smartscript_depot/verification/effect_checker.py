@@ -24,6 +24,9 @@ from smartscript_depot.core.effects import (
 from smartscript_depot.core.effects import (
     normalize_effect_row as _core_normalize_effect_row,
 )
+from smartscript_depot.verification.sandbox_capability_analyzer import (
+    analyze_pack_capabilities,
+)
 
 EFFECT_PRIVILEGE_RANK: dict[str, int] = {
     "read_only": 0,
@@ -732,6 +735,7 @@ def check_manifest_effects(
     allowed_effects: Iterable[str] | None = None,
     strict_unknown_effects: bool = False,
     manifest_loader: Callable[[str], Mapping[str, Any] | DagManifest] | None = None,
+    source_code: Mapping[str, str] | str | None = None,
 ) -> EffectCheckResult:
     """Infer and subtype-check algebraic effects for a SmartScript manifest."""
     start = time.perf_counter()
@@ -761,8 +765,6 @@ def check_manifest_effects(
             )
         )
 
-    inferred_row = join_effects(*inferred_parts) if inferred_parts else frozenset({"read_only"})
-
     lattice_declared, _ = _extract_lattice_declared_row(
         data,
         path="manifest",
@@ -770,6 +772,47 @@ def check_manifest_effects(
         violations=violations,
     )
     declared_tuple = _sorted_effects(lattice_declared) if lattice_declared is not None else None
+
+    sandbox_sources: Mapping[str, str] | None
+    if isinstance(source_code, str):
+        sandbox_sources = {"source_code": source_code}
+    else:
+        sandbox_sources = source_code
+    sandbox_declared = (
+        lattice_declared
+        if lattice_declared is not None
+        else (normalize_effect_row(allowed_effects) if allowed_effects is not None else None)
+    )
+    sandbox_result = analyze_pack_capabilities(
+        data,
+        sources=sandbox_sources,
+        declared_effects=sandbox_declared,
+    )
+    if sandbox_result.detected_capabilities:
+        canonical_detected = frozenset(
+            cap for cap in sandbox_result.detected_capabilities if cap in CANONICAL_EFFECTS
+        )
+        if canonical_detected:
+            inferred_parts.append(canonical_detected)
+    for cap_v in sandbox_result.violations:
+        inferred_cap = (cap_v.capability,) if cap_v.capability in CANONICAL_EFFECTS else ()
+        escalated_cap = (
+            (cap_v.capability,)
+            if cap_v.capability not in sandbox_result.declared_effects
+            else ()
+        )
+        violations.append(
+            EffectViolation(
+                code=cap_v.rule_id,
+                node_path=cap_v.node_path,
+                inferred_effects=inferred_cap,
+                allowed_effects=sandbox_result.declared_effects,
+                escalated_effects=escalated_cap,
+                message=cap_v.message,
+            )
+        )
+
+    inferred_row = join_effects(*inferred_parts) if inferred_parts else frozenset({"read_only"})
 
     if lattice_declared is not None and not is_effect_subtype(inferred_row, lattice_declared):
         esc = _escalated_effects(inferred_row, lattice_declared)
