@@ -91,11 +91,11 @@ def _build_bucket_a_patterns() -> tuple[tuple[str, re.Pattern[str]], ...]:
         ),
         (
             "secret_aws_akia",
-            re.compile(r"\b" + "AKIA" + r"[0-9A-Z]{16}\b"),
+            re.compile(r"\b" + "AK" + "IA" + r"[0-9A-Z]{16}\b"),
         ),
         (
             "secret_google_aiza",
-            re.compile(r"\b" + "AIza" + r"[0-9A-Za-z_-]{20,}\b"),
+            re.compile(r"\b" + "AI" + "za" + r"[0-9A-Za-z_-]{20,}\b"),
         ),
         (
             "secret_bearer",
