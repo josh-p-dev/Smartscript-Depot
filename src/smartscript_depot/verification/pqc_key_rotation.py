@@ -18,6 +18,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from smartscript_depot.verification.key_rotation_grace_gate import (
+    GraceGateVerdict,
+    RotationGraceWindow,
+    build_rotation_grace_window,
+    evaluate_key_rotation_grace_gate,
+)
 from smartscript_depot.verification.krl_lockfile_verifier import KRL_SCHEMA_VERSION
 from smartscript_depot.verification.pqc_envelope import (
     DEFAULT_DIGEST_ALG,
@@ -371,8 +377,12 @@ def append_krl_revocation(
 
 
 __all__ = [
+    "GraceGateVerdict",
+    "RotationGraceWindow",
     "append_krl_revocation",
+    "build_rotation_grace_window",
     "derive_key_id",
+    "evaluate_key_rotation_grace_gate",
     "load_public_key",
     "load_secret_key",
     "rotate_signing_epoch",
