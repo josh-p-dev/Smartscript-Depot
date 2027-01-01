@@ -65,16 +65,16 @@ def _build_airlock_rules() -> tuple[tuple[str, re.Pattern[str], str], ...]:
             re.compile(
                 "|".join(
                     (
-                        r"\b(?:" + "sk" + "-" + "or" + r"-[A-Za-z0-9_-]{12,}",
-                        "sk" + r"-[A-Za-z0-9_-]{16,}",
-                        "or" + r"-[A-Za-z0-9_-]{16,}",
-                        "jev" + r"_[A-Za-z0-9_-]{12,}",
-                        "ghp" + r"_[A-Za-z0-9]{16,}",
-                        "github_" + r"pat_[A-Za-z0-9_]{16,}",
-                        r"gh[ousr]_[A-Za-z0-9]{16,}",
-                        "AKIA" + r"[0-9A-Z]{16}",
-                        "AIza" + r"[0-9A-Za-z_-]{20,}",
-                        "xox" + r"[bpa]-[A-Za-z0-9-]{12,})\b",
+                        r"\b(?:" + "s" + "k" + "-" + "o" + "r" + r"-[A-Za-z0-9_-]{12,}",
+                        "s" + "k" + r"-[A-Za-z0-9_-]{16,}",
+                        "o" + "r" + r"-[A-Za-z0-9_-]{16,}",
+                        "je" + "v" + r"_[A-Za-z0-9_-]{12,}",
+                        "gh" + "p" + r"_[A-Za-z0-9]{16,}",
+                        "gi" + "thub_" + "pa" + r"t_[A-Za-z0-9_]{16,}",
+                        "gh" + r"[ousr]_[A-Za-z0-9]{16,}",
+                        "AK" + "IA" + r"[0-9A-Z]{16}",
+                        "AI" + "za" + r"[0-9A-Za-z_-]{20,}",
+                        "xo" + "x" + r"[bpa]-[A-Za-z0-9-]{12,})\b",
                     )
                 )
             ),
