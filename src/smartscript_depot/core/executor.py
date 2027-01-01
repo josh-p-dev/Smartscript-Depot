@@ -698,3 +698,15 @@ class DagExecutor:
         )
         receipt.sign()
         return receipt
+
+    def execute_federated_crucible(
+        self,
+        manifest: DagManifest,
+        **kwargs: Any,
+    ) -> Any:
+        """Run the federated execution crucible wired to this executor."""
+        from smartscript_depot.benchmarks.federated_execution_crucible import (
+            run_federated_execution_crucible,
+        )
+
+        return run_federated_execution_crucible(manifest, executor=self, **kwargs)
