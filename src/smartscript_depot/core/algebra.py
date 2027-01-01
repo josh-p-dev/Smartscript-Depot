@@ -30,7 +30,10 @@ Stage = Literal[0, 1, 2, 3]
 Provenance = Literal[
     "s0_deterministic",
     "s1_gate",
+    "s1_jev_live",
     "s2_router",
+    "s2_openrouter_live",
+    "s2_5_harness_live",
     "live_execution",
     "intelligence_unavailable",
 ]
@@ -59,7 +62,9 @@ _VALID_COMPOSE_VARIANTS: frozenset[str] = frozenset({"call", "extend", "mixin"})
 _VERDICT_SEVERITY: dict[str, int] = {
     "ALIGNED": 0,
     "ESCALATE_TO_CURIOUS_S2": 1,
+    "NEEDS_WORK": 2,
     "ESCALATE_TO_S2B": 2,
+    "UNRESOLVED_REF": 3,
     "INTELLIGENCE_UNAVAILABLE": 3,
     "VIOLATION": 4,
 }
@@ -240,7 +245,10 @@ class MaturityMeta:
         valid_provs = {
             "s0_deterministic",
             "s1_gate",
+            "s1_jev_live",
             "s2_router",
+            "s2_openrouter_live",
+            "s2_5_harness_live",
             "live_execution",
             "intelligence_unavailable",
         }
@@ -291,6 +299,8 @@ class ExecContext:
     registry: Any = None
     store: Any = None
     merkle_state: Any = None
+    resolver: Any = None
+    manifest: Any = None
 
 
 @runtime_checkable
@@ -1539,6 +1549,9 @@ def Compose(
     *,
     ref: str | None = None,
     target: Comb[Any, Any] | Callable[..., Any] | None = None,
+    stage: str | None = None,
+    label: str | None = None,
+    fallback_ref: str | None = None,
     meta: MaturityMeta = MaturityMeta(),
 ) -> Comb[Any, Any]:
     """Atomic Compose primitive with cycle detection over ctx.bindings['_compose_stack']."""
@@ -1572,18 +1585,44 @@ def Compose(
         if resolved_target is None and ref is not None:
             if ref in ctx.bindings:
                 resolved_target = ctx.bindings[ref]
-            elif isinstance(ctx.registry, Mapping) and ref in ctx.registry:
-                resolved_target = ctx.registry[ref]
-            elif ctx.registry is not None and hasattr(ctx.registry, "get"):
-                resolved_target = ctx.registry.get(ref)
+            elif ctx.resolver is not None:
+                resolved_target = ctx.resolver.resolve(
+                    ref,
+                    ctx=ctx,
+                    stage=stage,
+                    label=label,
+                    fallback_ref=fallback_ref,
+                )
+            elif ctx.registry is not None:
+                if isinstance(ctx.registry, Mapping) and ref in ctx.registry:
+                    resolved_target = ctx.registry[ref]
+                elif hasattr(ctx.registry, "get"):
+                    resolved_target = ctx.registry.get(ref)
+                if resolved_target is None:
+                    from smartscript_depot.core.ref_resolver import StepRefResolver
+
+                    resolver = StepRefResolver(
+                        registry=ctx.registry,
+                        router=ctx.router,
+                        manifest=ctx.manifest,
+                        bindings=ctx.bindings,
+                    )
+                    resolved_target = resolver.resolve(
+                        ref,
+                        ctx=ctx,
+                        stage=stage,
+                        label=label,
+                        fallback_ref=fallback_ref,
+                    )
 
         if resolved_target is None:
             res = AlgebraicResult(
                 value=None,
                 ok=False,
                 provenance="s0_deterministic",
-                verdict="VIOLATION",
-                error=f"Compose target not found for ref={frame_id!r}",
+                verdict="UNRESOLVED_REF",
+                error=f"UNRESOLVED_REF: Compose target not found for ref={frame_id!r}",
+                evidence_refs=(f"compose:unresolved_ref:{frame_id}",),
                 latency_ms=(time.perf_counter() - start) * 1000.0,
                 meta=meta,
             )
@@ -1640,6 +1679,12 @@ def Compose(
     compose_expr: dict[str, Any] = {"op": "compose", "variant": variant}
     if ref is not None:
         compose_expr["ref"] = ref
+    if stage is not None:
+        compose_expr["stage"] = stage
+    if label is not None:
+        compose_expr["label"] = label
+    if fallback_ref is not None:
+        compose_expr["fallback_ref"] = fallback_ref
     if isinstance(target, Comb):
         compose_expr["target"] = target.to_expr()
     return Comb(_run, op=op_name, meta=meta, expr_dict=compose_expr)
@@ -2354,7 +2399,7 @@ def compile_expr(expr_dict: dict[str, Any]) -> Comb[Any, Any]:
 
             fn = _declarative_local
         return Invoke(
-            kind=str(expr_dict.get("kind", "local")),
+            kind=str(expr_dict.get("kind", "local")).strip().lower(),
             fn=fn,
             argv=expr_dict.get("argv"),
             url=expr_dict.get("url"),
@@ -2372,7 +2417,7 @@ def compile_expr(expr_dict: dict[str, Any]) -> Comb[Any, Any]:
 
     if op == "resolve":
         return Resolve(
-            variant=str(expr_dict.get("variant", "ability")),
+            variant=str(expr_dict.get("variant", "ability")).strip().lower(),
             need=expr_dict.get("need"),
             ref=expr_dict.get("ref"),
             meta=meta,
@@ -2380,14 +2425,14 @@ def compile_expr(expr_dict: dict[str, Any]) -> Comb[Any, Any]:
 
     if op == "encode":
         return Encode(
-            codec=str(expr_dict.get("codec", "json")),
+            codec=str(expr_dict.get("codec", "json")).strip().lower(),
             schema=expr_dict.get("schema"),
             meta=meta,
         )
 
     if op == "decode":
         return Decode(
-            codec=str(expr_dict.get("codec", "json")),
+            codec=str(expr_dict.get("codec", "json")).strip().lower(),
             schema=expr_dict.get("schema"),
             meta=meta,
         )
@@ -2403,7 +2448,7 @@ def compile_expr(expr_dict: dict[str, Any]) -> Comb[Any, Any]:
 
             fallback_fn = _default_judge_fallback
         return Judge(
-            wire_type=str(expr_dict.get("wire_type", "choice")),
+            wire_type=str(expr_dict.get("wire_type", "choice")).strip().lower(),
             prompt=str(expr_dict.get("prompt") or schema_name or ""),
             options=expr_dict.get("options"),
             require_intelligence=require_intel,
@@ -2419,32 +2464,55 @@ def compile_expr(expr_dict: dict[str, Any]) -> Comb[Any, Any]:
         )
 
     if op == "store":
-        default_store_op = "put" if "target" in expr_dict and "key" not in expr_dict else "get"
+        key_val = expr_dict.get("key")
+        if "receipt" in str(expr_dict.get("label", "")).lower() or (
+            isinstance(key_val, str) and ":last_" in key_val
+        ):
+            default_store_op = "receipt"
+        elif "target" in expr_dict and "key" not in expr_dict:
+            default_store_op = "put"
+        else:
+            default_store_op = "get"
         return Store(
-            op=str(expr_dict.get("store_op") or expr_dict.get("variant") or default_store_op),
-            key=expr_dict.get("key") or expr_dict.get("target"),
+            op=str(expr_dict.get("store_op") or expr_dict.get("variant") or default_store_op)
+            .strip()
+            .lower(),
+            key=key_val or expr_dict.get("target"),
             ttl_s=expr_dict.get("ttl_s"),
             invalidation_hook=expr_dict.get("invalidation_hook"),
             meta=meta,
         )
 
     if op == "fence":
-        return Fence(
+        fence_comb = Fence(
             variant=str(
                 expr_dict.get("variant")
                 or expr_dict.get("mode")
                 or expr_dict.get("guard")
                 or "airlock"
-            ),
+            )
+            .strip()
+            .lower(),
             label=str(expr_dict.get("label") or expr_dict.get("name") or "untrusted"),
             meta=meta,
         )
+        body = expr_dict.get("body")
+        if isinstance(body, Mapping) and "op" in body:
+            return Pipe(fence_comb, compile_expr(dict(body)), meta=meta)
+        return fence_comb
 
     if op == "ref":
         ref = expr_dict.get("ref") or expr_dict.get("uri")
         if not isinstance(ref, str) or not ref.strip():
             raise AlgebraCompileError("ref expression requires a non-empty 'ref' or 'uri'")
-        return Compose(variant="call", ref=ref.strip(), meta=meta)
+        return Compose(
+            variant="call",
+            ref=ref.strip(),
+            stage=expr_dict.get("stage"),
+            label=expr_dict.get("label"),
+            fallback_ref=expr_dict.get("fallback_ref"),
+            meta=meta,
+        )
 
     if op == "call":
         ref = expr_dict.get("ref") or expr_dict.get("uri")
@@ -2501,9 +2569,12 @@ def compile_expr(expr_dict: dict[str, Any]) -> Comb[Any, Any]:
         target_spec = expr_dict.get("target")
         target: Any = compile_expr(dict(target_spec)) if isinstance(target_spec, Mapping) and "op" in target_spec else target_spec
         return Compose(
-            variant=str(expr_dict.get("variant", "call")),
+            variant=str(expr_dict.get("variant", "call")).strip().lower(),
             ref=expr_dict.get("ref"),
             target=target,
+            stage=expr_dict.get("stage"),
+            label=expr_dict.get("label"),
+            fallback_ref=expr_dict.get("fallback_ref"),
             meta=meta,
         )
 
