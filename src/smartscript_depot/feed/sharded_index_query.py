@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,6 +18,7 @@ from typing import Any
 
 from smartscript_depot.core.canonical import canonical_json_bytes, sha256_canonical
 from smartscript_depot.feed.sharded_index_v2 import (
+    _DIGEST_AND_SIG_FIELDS,
     DEPOT_INDEX_SHARD_V2_SCHEMA_VERSION,
     DEPOT_INDEX_V2_SCHEMA_VERSION,
     _attach_digests,
@@ -26,17 +27,143 @@ from smartscript_depot.feed.sharded_index_v2 import (
     _scan_hygiene_text,
     _validate_relative_posix_path,
     namespace_for_rel_path,
+    sha384_canonical,
 )
 
 __all__ = [
+    "FederatedMirrorRegistry",
     "IncrementalReindexReceipt",
+    "MirrorAttemptReceipt",
+    "MirrorResolutionReceipt",
+    "OrgMirrorEndpoint",
     "ShardedIndexQueryEngine",
     "incremental_reindex_pack",
+    "verify_sharded_manifest_sha384",
 ]
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_SHA384_HEX_RE = re.compile(r"^[0-9a-f]{96}$")
 _REQUIRED_PACK_STR_FIELDS = ("pack_id", "version", "trust_tier", "updated_utc", "etag")
 _DEPOT_SCHEME = "depot://"
+
+
+@dataclass(frozen=True)
+class OrgMirrorEndpoint:
+    """Federated organization mirror endpoint for ``depot_index.v2`` resolution."""
+
+    org_id: str
+    mirror_id: str
+    priority: int = 0
+    loader: Callable[[], Mapping[str, Any]] | None = None
+    root_manifest: Mapping[str, Any] | None = None
+    available: bool = True
+
+
+@dataclass(frozen=True)
+class MirrorAttemptReceipt:
+    """Audit record for a single federated mirror resolution attempt."""
+
+    org_id: str
+    mirror_id: str
+    ok: bool
+    root_sha384: str
+    failure_reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize attempt receipt to a JSON-compatible dictionary."""
+        return {
+            "org_id": self.org_id,
+            "mirror_id": self.mirror_id,
+            "ok": self.ok,
+            "root_sha384": self.root_sha384,
+            "failure_reason": self.failure_reason,
+        }
+
+
+@dataclass(frozen=True)
+class MirrorResolutionReceipt:
+    """Fail-closed resolution receipt across prioritized federated org mirrors."""
+
+    resolved: bool
+    selected_org_id: str | None
+    selected_mirror_id: str | None
+    root_sha384: str
+    expected_root_sha384: str | None
+    failover_triggered: bool
+    attempts: tuple[MirrorAttemptReceipt, ...]
+    failure_reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize resolution receipt to a JSON-compatible dictionary."""
+        return {
+            "resolved": self.resolved,
+            "selected_org_id": self.selected_org_id,
+            "selected_mirror_id": self.selected_mirror_id,
+            "root_sha384": self.root_sha384,
+            "expected_root_sha384": self.expected_root_sha384,
+            "failover_triggered": self.failover_triggered,
+            "attempts": [attempt.to_dict() for attempt in self.attempts],
+            "failure_reason": self.failure_reason,
+        }
+
+
+def _compute_canonical_sha384(payload: Mapping[str, Any]) -> str:
+    core = {k: v for k, v in payload.items() if k not in _DIGEST_AND_SIG_FIELDS}
+    return sha384_canonical(core)
+
+
+def _verify_shards_sha384(
+    shards: Mapping[str, Any],
+    shard_manifests: Mapping[str, Any],
+) -> str | None:
+    extra_namespaces = sorted(set(shard_manifests) - set(shards))
+    if extra_namespaces:
+        return f"unindexed_shard_manifests: {extra_namespaces[0]!r}"
+
+    for ns, desc in shards.items():
+        if not isinstance(desc, Mapping):
+            return f"invalid_shard_descriptor: {ns!r}"
+        shard_obj = shard_manifests.get(ns)
+        if not isinstance(shard_obj, Mapping):
+            return f"missing_or_invalid_shard_manifest: {ns!r}"
+        desc_digest = desc.get("sha384_canonical")
+        if not isinstance(desc_digest, str) or not _SHA384_HEX_RE.match(desc_digest):
+            return f"invalid_shard_descriptor_sha384: {ns!r}"
+        shard_digest = shard_obj.get("sha384_canonical")
+        if not isinstance(shard_digest, str) or not _SHA384_HEX_RE.match(shard_digest):
+            return f"invalid_shard_manifest_sha384: {ns!r}"
+        computed_shard = _compute_canonical_sha384(shard_obj)
+        if computed_shard != shard_digest:
+            return f"shard_manifest_sha384_mismatch: {ns!r}"
+        if computed_shard != desc_digest:
+            return f"shard_descriptor_sha384_mismatch: {ns!r}"
+    return None
+
+
+def verify_sharded_manifest_sha384(
+    root_manifest: Mapping[str, Any],
+    *,
+    expected_root_sha384: str | None = None,
+) -> tuple[bool, str, str | None]:
+    """Verify canonical SHA-384 digests across a root ``depot_index.v2`` manifest and all shards."""
+    try:
+        shards, shard_manifests = _validate_root_manifest(root_manifest)
+    except ValueError as exc:
+        return False, "", f"invalid_root_manifest: {exc}"
+
+    shard_err = _verify_shards_sha384(shards, shard_manifests)
+    if shard_err is not None:
+        return False, "", shard_err
+
+    computed_root = _compute_canonical_sha384(root_manifest)
+    declared_root = root_manifest.get("sha384_canonical")
+    if not isinstance(declared_root, str) or not _SHA384_HEX_RE.match(declared_root):
+        return False, computed_root, "invalid_root_sha384"
+    if computed_root != declared_root:
+        return False, computed_root, "root_sha384_mismatch"
+    if expected_root_sha384 is not None and computed_root != expected_root_sha384:
+        return False, computed_root, "expected_root_sha384_mismatch"
+    return True, computed_root, None
 
 
 @dataclass(frozen=True)
@@ -365,6 +492,22 @@ class ShardedIndexQueryEngine:
         root_data["shard_manifests"] = shard_manifests
         return cls(root_data)
 
+    @classmethod
+    def from_federated_mirrors(
+        cls,
+        mirrors: Sequence[OrgMirrorEndpoint],
+        *,
+        expected_root_sha384: str | None = None,
+    ) -> tuple[ShardedIndexQueryEngine, MirrorResolutionReceipt]:
+        """Resolve and verify a federated sharded index across prioritized org mirrors."""
+        engine, receipt = FederatedMirrorRegistry(mirrors).resolve(
+            expected_root_sha384=expected_root_sha384,
+        )
+        if engine is None:
+            msg = receipt.failure_reason or "all_mirrors_failed"
+            raise RuntimeError(msg)
+        return engine, receipt
+
     @property
     def pack_count(self) -> int:
         """Total number of indexed packs."""
@@ -582,3 +725,119 @@ class ShardedIndexQueryEngine:
             removed=remove,
             root_manifest=updated_root,
         )
+
+
+class FederatedMirrorRegistry:
+    """Priority-ordered multi-org mirror resolver with SHA-384 fail-closed verification."""
+
+    def __init__(self, mirrors: Sequence[OrgMirrorEndpoint]) -> None:
+        self._mirrors: tuple[OrgMirrorEndpoint, ...] = tuple(
+            sorted(mirrors, key=lambda m: (m.priority, m.org_id, m.mirror_id))
+        )
+
+    def resolve(
+        self,
+        *,
+        expected_root_sha384: str | None = None,
+    ) -> tuple[ShardedIndexQueryEngine | None, MirrorResolutionReceipt]:
+        """Resolve the highest-priority valid mirror, failing over on unavailable or corrupt mirrors."""
+        if not self._mirrors:
+            return None, MirrorResolutionReceipt(
+                resolved=False,
+                selected_org_id=None,
+                selected_mirror_id=None,
+                root_sha384="",
+                expected_root_sha384=expected_root_sha384,
+                failover_triggered=False,
+                attempts=(),
+                failure_reason="no_mirrors_configured",
+            )
+
+        attempts: list[MirrorAttemptReceipt] = []
+        for mirror in self._mirrors:
+            if not mirror.available:
+                attempts.append(
+                    MirrorAttemptReceipt(
+                        org_id=mirror.org_id,
+                        mirror_id=mirror.mirror_id,
+                        ok=False,
+                        root_sha384="",
+                        failure_reason="mirror_unavailable",
+                    )
+                )
+                continue
+
+            manifest, fetch_err = self._load_mirror_manifest(mirror)
+            if fetch_err is not None or manifest is None:
+                attempts.append(
+                    MirrorAttemptReceipt(
+                        org_id=mirror.org_id,
+                        mirror_id=mirror.mirror_id,
+                        ok=False,
+                        root_sha384="",
+                        failure_reason=fetch_err or "mirror_missing_manifest",
+                    )
+                )
+                continue
+
+            ok, computed_sha384, verify_err = verify_sharded_manifest_sha384(
+                manifest,
+                expected_root_sha384=expected_root_sha384,
+            )
+            if not ok:
+                attempts.append(
+                    MirrorAttemptReceipt(
+                        org_id=mirror.org_id,
+                        mirror_id=mirror.mirror_id,
+                        ok=False,
+                        root_sha384=computed_sha384,
+                        failure_reason=verify_err or "sha384_verification_failed",
+                    )
+                )
+                continue
+
+            engine = ShardedIndexQueryEngine(manifest)
+            attempts.append(
+                MirrorAttemptReceipt(
+                    org_id=mirror.org_id,
+                    mirror_id=mirror.mirror_id,
+                    ok=True,
+                    root_sha384=computed_sha384,
+                    failure_reason=None,
+                )
+            )
+            return engine, MirrorResolutionReceipt(
+                resolved=True,
+                selected_org_id=mirror.org_id,
+                selected_mirror_id=mirror.mirror_id,
+                root_sha384=computed_sha384,
+                expected_root_sha384=expected_root_sha384,
+                failover_triggered=len(attempts) > 1,
+                attempts=tuple(attempts),
+                failure_reason=None,
+            )
+
+        last_reason = attempts[-1].failure_reason or "all_mirrors_failed"
+        return None, MirrorResolutionReceipt(
+            resolved=False,
+            selected_org_id=None,
+            selected_mirror_id=None,
+            root_sha384="",
+            expected_root_sha384=expected_root_sha384,
+            failover_triggered=len(attempts) > 1,
+            attempts=tuple(attempts),
+            failure_reason=f"all_mirrors_failed: {last_reason}",
+        )
+
+    @staticmethod
+    def _load_mirror_manifest(
+        mirror: OrgMirrorEndpoint,
+    ) -> tuple[Mapping[str, Any] | None, str | None]:
+        if mirror.loader is not None:
+            try:
+                return mirror.loader(), None
+            except (OSError, RuntimeError, ValueError, TypeError) as exc:
+                return None, f"mirror_fetch_error: {exc}"
+        if mirror.root_manifest is not None:
+            return mirror.root_manifest, None
+        return None, "mirror_missing_manifest"
