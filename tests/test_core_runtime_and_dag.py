@@ -414,8 +414,27 @@ def test_pack_registry_resolution_custom_root_and_entry_points(
 
 
 def test_dag_executor_runs_3gear_core_and_nested_uses(tmp_path: Path) -> None:
+    class _StubRouter:
+        def gate_s1(self, step: Any = None, context: Any = None, step_outputs: Any = None) -> dict[str, Any]:
+            return {
+                "ok": True,
+                "verdict": "ALIGNED",
+                "escalate": False,
+                "provenance": "s1_stub",
+                "step_id": getattr(step, "id", "s1"),
+            }
+
+        def reason_s2(self, step: Any = None, context: Any = None, step_outputs: Any = None) -> dict[str, Any]:
+            return {
+                "ok": True,
+                "kind": getattr(step, "kind", "embedded_s2"),
+                "step_id": getattr(step, "id", "s2"),
+                "summary": "stubbed s2",
+                "provenance": "s2_stub",
+            }
+
     registry = PackRegistry()
-    executor = DagExecutor(registry=registry)
+    executor = DagExecutor(registry=registry, router=_StubRouter())
 
     base_receipt = executor.execute("depot://bases/3gear-core", context={"task": "smoke check"})
     assert isinstance(base_receipt, SmartScriptRunReceipt)

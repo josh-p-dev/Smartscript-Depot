@@ -266,7 +266,31 @@ def test_jsonrpc_server_serve_stdio_round_trip() -> None:
     assert parsed[2]["id"] == 12 and parsed[2]["error"]["code"] == -32601
 
 
-def test_cli_commands_json_output(capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_commands_json_output(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _StubRouter:
+        def gate_s1(self, step: Any = None, context: Any = None, step_outputs: Any = None) -> dict[str, Any]:
+            return {
+                "ok": True,
+                "verdict": "ALIGNED",
+                "escalate": False,
+                "provenance": "s1_stub",
+                "step_id": getattr(step, "id", "s1"),
+            }
+
+        def reason_s2(self, step: Any = None, context: Any = None, step_outputs: Any = None) -> dict[str, Any]:
+            return {
+                "ok": True,
+                "kind": getattr(step, "kind", "embedded_s2"),
+                "step_id": getattr(step, "id", "s2"),
+                "summary": "stubbed s2",
+                "provenance": "s2_stub",
+            }
+
+    monkeypatch.setattr("smartscript_depot.bridge.cli._try_default_router", _StubRouter)
+
     assert cli_main(["list", "--json"]) == 0
     list_data = json.loads(capsys.readouterr().out)
     assert "3gear-core" in json.dumps(list_data)
@@ -278,6 +302,7 @@ def test_cli_commands_json_output(capsys: pytest.CaptureFixture[str]) -> None:
     assert cli_main(["run", "depot://bases/3gear-core", "--json"]) == 0
     run_data = json.loads(capsys.readouterr().out)
     assert isinstance(run_data, dict)
+    assert run_data["status"] == "ok"
 
     assert cli_main(["init", "--json"]) == 0
     init_data = json.loads(capsys.readouterr().out)

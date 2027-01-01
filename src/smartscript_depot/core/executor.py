@@ -115,6 +115,7 @@ class _RunState:
     final_verdict: ConstitutionalVerdictV1 | dict[str, Any] | None = None
     last_provenance: str = "s0_deterministic"
     has_error: bool = False
+    offline: bool = False
 
 
 class DagExecutor:
@@ -125,12 +126,15 @@ class DagExecutor:
         registry: PackRegistry | None = None,
         router: Any = None,
         blood_accelerator: BloodS0Accelerator | None = None,
+        *,
+        offline: bool = False,
     ) -> None:
         self.registry = registry if registry is not None else PackRegistry()
         self.router = router
         self.blood_accelerator = (
             blood_accelerator if blood_accelerator is not None else BloodS0Accelerator()
         )
+        self.offline = bool(offline)
 
     def _resolve_manifest(
         self,
@@ -162,19 +166,11 @@ class DagExecutor:
         step_outputs: dict[str, Any],
         active_router: Any,
         *,
-        has_explicit_router: bool = True,
+        is_offline: bool = False,
     ) -> dict[str, Any]:
-        require_intel = bool(step.params.get("require_intelligence", False))
-        if not (has_explicit_router or require_intel):
-            return {
-                "ok": True,
-                "verdict": AlignmentVerdict.ALIGNED.value,
-                "escalate": False,
-                "provenance": "s1_deterministic_fallback",
-                "step_id": step.id,
-            }
         if active_router is None:
-            return _s1_unavailable(step.id, "No intelligence router attached")
+            reason = "Offline mode enabled" if is_offline else "No intelligence router attached"
+            return _s1_unavailable(step.id, reason)
 
         out, used_invoke, err = self._call_s1_router(step, context, step_outputs, active_router)
         if err is not None:
@@ -190,13 +186,20 @@ class DagExecutor:
             err_msg = str(out.get("error") or out.get("reason") or "S1 intelligence unavailable")
             return _s1_unavailable(step.id, err_msg)
 
+        out = dict(out)
+        jev_call_id = out.get("jev_call_id")
+        if not jev_call_id and isinstance(out.get("raw"), dict):
+            jev_call_id = out["raw"].get("jev_call_id")
+        if jev_call_id:
+            out["jev_call_id"] = jev_call_id
         if used_invoke:
-            out = dict(out)
             out.setdefault("ok", True)
             out.setdefault("verdict", AlignmentVerdict.ALIGNED.value)
             out.setdefault("escalate", False)
-            out.setdefault("provenance", "s1_invoke")
+            out.setdefault("provenance", "s1_jev_live" if jev_call_id else "s1_invoke")
             out.setdefault("step_id", step.id)
+        elif jev_call_id and out.get("provenance") in (None, "", "s1_invoke", "s1_gate"):
+            out["provenance"] = "s1_jev_live"
         return out
 
     def _call_s1_router(
@@ -228,19 +231,11 @@ class DagExecutor:
         step_outputs: dict[str, Any],
         active_router: Any,
         *,
-        has_explicit_router: bool = True,
+        is_offline: bool = False,
     ) -> dict[str, Any]:
-        require_intel = bool(step.params.get("require_intelligence", False))
-        if not (has_explicit_router or require_intel):
-            return {
-                "ok": True,
-                "kind": step.kind,
-                "step_id": step.id,
-                "summary": f"Completed {step.kind} step '{step.id}'",
-                "provenance": "s2_deterministic_fallback",
-            }
         if active_router is None:
-            return _s2_unavailable(step, "No intelligence router attached")
+            reason = "Offline mode enabled" if is_offline else "No intelligence router attached"
+            return _s2_unavailable(step, reason)
 
         out, err = self._call_s2_router(step, context, step_outputs, active_router)
         if err is not None:
@@ -282,6 +277,30 @@ class DagExecutor:
             return None, str(err)
         return None, "Router does not implement reason_s2 or invoke_s2"
 
+    def _build_step_ref_resolver(
+        self,
+        manifest: DagManifest,
+        state: _RunState,
+    ) -> Any:
+        try:
+            from smartscript_depot.core.ref_resolver import StepRefResolver  # type: ignore[import-not-found]
+        except ImportError:
+            return None
+        return StepRefResolver(
+            registry=self.registry,
+            router=state.active_router,
+            blood_accelerator=self.blood_accelerator,
+            manifest=manifest,
+            bindings=dict(manifest.params),
+            execute_manifest_fn=lambda sub_ref, sub_ctx: self.execute(
+                sub_ref,
+                context=sub_ctx,
+                router=state.active_router,
+                _seen=state.next_seen,
+                offline=state.offline,
+            ),
+        )
+
     def _execute_expr(
         self,
         manifest: DagManifest,
@@ -298,12 +317,23 @@ class DagExecutor:
             router=state.active_router,
             registry=self.registry,
         )
+        resolver = self._build_step_ref_resolver(manifest, state)
+        setattr(exec_ctx, "resolver", resolver)  # noqa: B010
+        setattr(exec_ctx, "manifest", manifest)  # noqa: B010
         res = comb(state.ctx, exec_ctx)
         raw_verdict = (
-            res.verdict if res.verdict in ALIGNMENT_VERDICTS else AlignmentVerdict.ALIGNED.value
+            res.verdict
+            if res.verdict in ALIGNMENT_VERDICTS or res.verdict == "UNRESOLVED_REF"
+            else AlignmentVerdict.ALIGNED.value
         )
+        error_code: str | None = None
         final_verdict: ConstitutionalVerdictV1 | dict[str, Any]
-        if raw_verdict == AlignmentVerdict.VIOLATION.value:
+        if raw_verdict == "UNRESOLVED_REF":
+            status = "error"
+            error_code = "UNRESOLVED_REF"
+            state.outputs["error_code"] = "UNRESOLVED_REF"
+            final_verdict = _needs_work_verdict(res.provenance, list(res.evidence_refs))
+        elif raw_verdict == AlignmentVerdict.VIOLATION.value:
             status = "violation"
             final_verdict = ConstitutionalVerdictV1(
                 verdict=raw_verdict,
@@ -340,22 +370,36 @@ class DagExecutor:
                 evidence_refs=list(res.evidence_refs),
             )
 
-        state.step_receipts.append(
-            {
-                "step": "expr",
-                "kind": "expr",
-                "op": manifest.expr.get("op") or manifest.expr.get("engine"),
-                "status": status,
-                "ok": res.ok,
-                "verdict": raw_verdict,
-                "provenance": res.provenance,
-                "cost_usd": res.cost_usd,
-                "latency_ms": res.latency_ms,
-                "evidence_refs": list(res.evidence_refs),
-                "error": res.error,
-                "trace": list(exec_ctx.trace),
-            }
-        )
+        jev_call_id: Any = None
+        if isinstance(res.value, dict) and res.value.get("jev_call_id"):
+            jev_call_id = res.value["jev_call_id"]
+        else:
+            for entry in exec_ctx.trace:
+                if isinstance(entry, dict) and entry.get("jev_call_id"):
+                    jev_call_id = entry["jev_call_id"]
+                    break
+
+        step_receipt: dict[str, Any] = {
+            "step": "expr",
+            "kind": "expr",
+            "op": manifest.expr.get("op") or manifest.expr.get("engine"),
+            "status": status,
+            "ok": res.ok,
+            "verdict": raw_verdict,
+            "provenance": res.provenance,
+            "cost_usd": res.cost_usd,
+            "latency_ms": res.latency_ms,
+            "evidence_refs": list(res.evidence_refs),
+            "error": res.error,
+            "trace": list(exec_ctx.trace),
+        }
+        if error_code is not None:
+            step_receipt["error_code"] = error_code
+        if jev_call_id:
+            step_receipt["jev_call_id"] = jev_call_id
+            state.outputs["jev_call_id"] = jev_call_id
+
+        state.step_receipts.append(step_receipt)
         state.outputs["value"] = res.value
         state.outputs["error"] = res.error
         receipt = SmartScriptRunReceipt(
@@ -425,7 +469,7 @@ class DagExecutor:
             state.ctx,
             state.outputs,
             state.active_router,
-            has_explicit_router=state.has_explicit_router,
+            is_offline=state.offline,
         )
         state.last_provenance = str(result.get("provenance") or "s1_gate")
         raw_verdict = result.get("verdict")
@@ -456,9 +500,14 @@ class DagExecutor:
             state.ctx,
             state.outputs,
             state.active_router,
-            has_explicit_router=state.has_explicit_router,
+            is_offline=state.offline,
         )
-        state.last_provenance = str(result.get("provenance") or "s2_deterministic_fallback")
+        default_prov = (
+            "s2_openrouter_live"
+            if result.get("model") or result.get("usage") or result.get("cache_hit") is not None
+            else "s2_router"
+        )
+        state.last_provenance = str(result.get("provenance") or default_prov)
         raw_verdict = result.get("verdict")
         if raw_verdict == AlignmentVerdict.INTELLIGENCE_UNAVAILABLE.value:
             state.final_verdict = ConstitutionalVerdictV1(
@@ -500,6 +549,7 @@ class DagExecutor:
             context=sub_ctx,
             router=state.explicit_router,
             _seen=state.next_seen,
+            offline=state.offline,
         )
         state.last_provenance = sub_receipt.provenance
         self._propagate_sub_receipt_failure(sub_receipt, state, on_error=step.on_error)
@@ -557,6 +607,8 @@ class DagExecutor:
         context: dict[str, Any] | None = None,
         router: Any = None,
         _seen: tuple[str, ...] | None = None,
+        *,
+        offline: bool | None = None,
     ) -> SmartScriptRunReceipt:
         """Execute a manifest or pack URI and return a signed SmartScriptRunReceipt."""
         manifest = self._resolve_manifest(uri_or_path_or_manifest)
@@ -567,10 +619,14 @@ class DagExecutor:
             msg = f"Nested execution cycle detected: {cycle}"
             raise NestedUseCycleError(msg)
 
+        is_offline = self.offline if offline is None else bool(offline)
         explicit_router = router if router is not None else self.router
-        active_router = (
-            explicit_router if explicit_router is not None else _try_create_default_router()
-        )
+        if is_offline:
+            active_router = explicit_router
+        else:
+            active_router = (
+                explicit_router if explicit_router is not None else _try_create_default_router()
+            )
         ctx: dict[str, Any] = dict(context) if context is not None else {}
         state = _RunState(
             script_id=script_id,
@@ -580,6 +636,7 @@ class DagExecutor:
             explicit_router=explicit_router,
             has_explicit_router=explicit_router is not None,
             next_seen=(*seen, script_id),
+            offline=is_offline,
         )
 
         # Execute manifest-level nested `uses` first
@@ -589,7 +646,11 @@ class DagExecutor:
                 msg = f"Nested use cycle detected: {cycle}"
                 raise NestedUseCycleError(msg)
             sub_receipt = self.execute(
-                use_ref, context=state.ctx, router=state.explicit_router, _seen=state.next_seen
+                use_ref,
+                context=state.ctx,
+                router=state.explicit_router,
+                _seen=state.next_seen,
+                offline=state.offline,
             )
             self._propagate_sub_receipt_failure(sub_receipt, state)
             state.step_receipts.append(
