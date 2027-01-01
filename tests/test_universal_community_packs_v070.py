@@ -98,5 +98,5 @@ def test_pack_canonical_json_roundtrip_and_sha256_determinism(pack_path: Path) -
 def test_pyproject_version_v070_and_zero_runtime_dependencies() -> None:
     pyproject_data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     project = pyproject_data["project"]
-    assert project["version"] == "0.21.0"
+    assert project["version"] == "0.22.0"
     assert project["dependencies"] == []
