@@ -17,9 +17,12 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from smartscript_depot.verification import pqc_slh_dsa
+
+if TYPE_CHECKING:
+    from smartscript_depot.mirror.mirror_integrity_healer import MirrorHealReceipt
 
 AIRGAP_MERKLE_SCHEMA_VERSION = "airgap_merkle_manifest.v1"
 DEFAULT_MERKLE_DIGEST_ALG = "sha384"
@@ -531,6 +534,84 @@ def verify_airgap_mirror_directory(
     )
 
 
+@dataclass(frozen=True)
+class AirgapVerifyAndHealResult:
+    """Combined verification and deterministic integrity healing result."""
+
+    verification: AirgapMerkleVerificationReceipt
+    heal_receipt: MirrorHealReceipt | None
+    healed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "verification": self.verification.to_dict(),
+            "heal_receipt": self.heal_receipt.to_dict() if self.heal_receipt is not None else None,
+            "healed": self.healed,
+        }
+
+
+def verify_and_heal_airgap_mirror_directory(
+    mirror_dir: Path | str,
+    manifest: Mapping[str, Any],
+    *,
+    replica_dirs: Sequence[Path | str] = (),
+    quarantine_dir: Path | str | None = None,
+    public_key: bytes | None = None,
+    mldsa_verifier: Callable[[bytes, bytes], bool] | None = None,
+    require_pqc: bool = True,
+    dry_run: bool = False,
+    raise_on_error: bool = False,
+    exclude_names: frozenset[str] = frozenset(),
+) -> AirgapVerifyAndHealResult:
+    """Verify an air-gapped mirror directory, healing Merkle drift from replicas if needed."""
+    initial = verify_airgap_mirror_directory(
+        mirror_dir,
+        manifest,
+        public_key=public_key,
+        mldsa_verifier=mldsa_verifier,
+        require_pqc=require_pqc,
+        raise_on_error=False,
+        exclude_names=exclude_names,
+    )
+    heal_receipt: MirrorHealReceipt | None = None
+    final = initial
+
+    if not initial.merkle_valid:
+        from smartscript_depot.mirror.mirror_integrity_healer import heal_offline_mirror_integrity
+
+        heal_receipt = heal_offline_mirror_integrity(
+            mirror_dir,
+            manifest,
+            replica_dirs=replica_dirs,
+            quarantine_dir=quarantine_dir,
+            dry_run=dry_run,
+        )
+        final = verify_airgap_mirror_directory(
+            mirror_dir,
+            manifest,
+            public_key=public_key,
+            mldsa_verifier=mldsa_verifier,
+            require_pqc=require_pqc,
+            raise_on_error=False,
+            exclude_names=exclude_names,
+        )
+
+    if raise_on_error and not final.ok:
+        if not final.merkle_valid:
+            raise MerkleRootMismatchError(
+                f"Air-gap mirror Merkle verification failed: {', '.join(final.errors)}"
+            )
+        raise PqcManifestSignatureError(
+            f"Air-gap mirror PQC signature verification failed: {', '.join(final.errors)}"
+        )
+
+    return AirgapVerifyAndHealResult(
+        verification=final,
+        heal_receipt=heal_receipt,
+        healed=bool(heal_receipt is not None and heal_receipt.healed_count > 0),
+    )
+
+
 __all__ = [
     "AIRGAP_MERKLE_SCHEMA_VERSION",
     "DEFAULT_MERKLE_DIGEST_ALG",
@@ -543,6 +624,7 @@ __all__ = [
     "SUPPORTED_SLH_DSA_ALGS",
     "AirgapMerkleVerificationReceipt",
     "AirgapMirrorError",
+    "AirgapVerifyAndHealResult",
     "MerkleInclusionProof",
     "MerkleLeaf",
     "MerkleProofStep",
@@ -557,5 +639,6 @@ __all__ = [
     "scan_mirror_leaves",
     "validate_relative_posix_path",
     "verify_airgap_mirror_directory",
+    "verify_and_heal_airgap_mirror_directory",
     "verify_inclusion_proof",
 ]
