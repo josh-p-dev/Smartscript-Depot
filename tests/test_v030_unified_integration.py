@@ -422,7 +422,7 @@ def test_cold_start_pep562_lazy_import_subprocess() -> None:
 import sys
 import smartscript_depot
 
-assert smartscript_depot.__version__ == "0.21.0", smartscript_depot.__version__
+assert smartscript_depot.__version__ == "0.22.0", smartscript_depot.__version__
 
 heavy_submodules = (
     "smartscript_depot.verification",
