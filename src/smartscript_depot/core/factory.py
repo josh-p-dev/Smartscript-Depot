@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, ClassVar
 
 from smartscript_depot.core.algebra import AlgebraicResult, Comb, ExecContext, MaturityMeta, Stage
 from smartscript_depot.core.base import SmartScript
 from smartscript_depot.core.mixins import PrivacyMixin, ReceiptingMixin, StageRatchetMixin
+from smartscript_depot.core.protocol_contract_verifier import (
+    ContractConformanceReceipt,
+    verify_factory_protocol_conformance,
+)
 from smartscript_depot.core.verdicts import (
     ALIGNMENT_VERDICTS,
     AlignmentVerdict,
@@ -100,6 +105,32 @@ class SmartScriptFactory:
     """Factory producing specialized, composed, and derived SmartScript subclasses."""
 
     @staticmethod
+    def verify_conformance(
+        target: Any = None,
+        *,
+        protocol: type[Any] | None = None,
+        required_members: Sequence[str] | None = None,
+        required_signatures: Mapping[str, Any] | None = None,
+        factory_callable: Callable[..., Any] | None = None,
+        factory_args: tuple[Any, ...] = (),
+        factory_kwargs: Mapping[str, Any] | None = None,
+        determinism_runs: int = 2,
+        protocol_name: str | None = None,
+    ) -> ContractConformanceReceipt:
+        """Verify runtime protocol conformance and deterministic factory instantiation."""
+        return verify_factory_protocol_conformance(
+            target,
+            protocol=protocol,
+            required_members=required_members,
+            required_signatures=required_signatures,
+            factory_callable=factory_callable,
+            factory_args=factory_args,
+            factory_kwargs=factory_kwargs,
+            determinism_runs=determinism_runs,
+            protocol_name=protocol_name,
+        )
+
+    @staticmethod
     def specialize(
         base: type[SmartScript] | str,
         *,
@@ -108,6 +139,7 @@ class SmartScriptFactory:
         mixins: tuple[type, ...] = (),
         bindings: dict[str, Any] | None = None,
         meta: MaturityMeta | None = None,
+        verify: bool = False,
     ) -> type[SmartScript]:
         """Specialize a SmartScript subclass or string base ref with mixins, bindings, and metadata."""
         if isinstance(base, str):
@@ -147,6 +179,13 @@ class SmartScriptFactory:
             "__doc__": f"Specialized SmartScript '{name}'.",
         }
         cls = type(_class_name(name), bases, namespace)
+        if verify:
+            receipt = verify_factory_protocol_conformance(cls)
+            if not receipt.conformant:
+                raise ValueError(
+                    f"Specialized SmartScript '{name}' failed contract conformance: "
+                    f"{'; '.join(receipt.failure_reasons)}"
+                )
         return cls  # type: ignore[return-value]
 
     @staticmethod
@@ -158,6 +197,7 @@ class SmartScriptFactory:
         meta: MaturityMeta | None = None,
         ability: str = "",
         version: str = "0.2.0",
+        verify: bool = False,
     ) -> type[SmartScript]:
         """Lift an algebraic Comb DAG into an executable SmartScript subclass."""
         if not isinstance(graph, Comb):
@@ -218,6 +258,13 @@ class SmartScriptFactory:
             "__doc__": f"Composed SmartScript '{name}' backed by {graph!r}.",
         }
         cls = type(_class_name(name), bases, namespace)
+        if verify:
+            receipt = verify_factory_protocol_conformance(cls)
+            if not receipt.conformant:
+                raise ValueError(
+                    f"Composed SmartScript '{name}' failed contract conformance: "
+                    f"{'; '.join(receipt.failure_reasons)}"
+                )
         return cls  # type: ignore[return-value]
 
     @staticmethod
@@ -229,6 +276,7 @@ class SmartScriptFactory:
         promote_stage: Stage | None = None,
         fallback_ref: str | None = None,
         reason: str = "",
+        verify: bool = False,
     ) -> type[SmartScript]:
         """Create a versioned derivative subclass inheriting from parent."""
         if not (isinstance(parent, type) and issubclass(parent, SmartScript)):
@@ -274,4 +322,11 @@ class SmartScriptFactory:
             "__doc__": f"Derived SmartScript '{name}' from '{getattr(parent, 'name', '')}'.",
         }
         cls = type(_class_name(name), (parent,), namespace)
+        if verify:
+            receipt = verify_factory_protocol_conformance(cls)
+            if not receipt.conformant:
+                raise ValueError(
+                    f"Derived SmartScript '{name}' failed contract conformance: "
+                    f"{'; '.join(receipt.failure_reasons)}"
+                )
         return cls  # type: ignore[return-value]
