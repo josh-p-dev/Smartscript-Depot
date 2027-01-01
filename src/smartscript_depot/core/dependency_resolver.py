@@ -589,6 +589,26 @@ def resolve_manifest_dependencies(
     return resolve_dependencies(specs, roots=roots)
 
 
+def verify_pack_compatibility_matrix(
+    specs: Sequence[object],
+    target_runtimes: Sequence[tuple[int, int]] = ((3, 11), (3, 12), (3, 13)),
+    *,
+    min_python_floor: tuple[int, int] = (3, 11),
+    strict: bool = False,
+) -> object:
+    """Lazy wrapper delegating to registry.compat_matrix_verifier.verify_compatibility_matrix."""
+    from smartscript_depot.registry.compat_matrix_verifier import (
+        verify_compatibility_matrix,
+    )
+
+    return verify_compatibility_matrix(
+        specs,  # type: ignore[arg-type]
+        target_runtimes=target_runtimes,
+        min_python_floor=min_python_floor,
+        strict=strict,
+    )
+
+
 __all__ = [
     "ConstraintClause",
     "DependencyCycleError",
@@ -606,4 +626,5 @@ __all__ = [
     "parse_pack_ref",
     "resolve_dependencies",
     "resolve_manifest_dependencies",
+    "verify_pack_compatibility_matrix",
 ]
