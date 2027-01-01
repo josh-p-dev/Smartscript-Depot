@@ -36,6 +36,16 @@ from smartscript_depot.library.living_issue_context_packer import (
     SiblingIssue,
     pack_issue_context,
 )
+from smartscript_depot.library.rich_feedback_synthesis import (
+    CapabilityOutcomeBreakdown,
+    FeedbackSynthesisRequest,
+    FeedbackSynthesisResult,
+    RecommendationItem,
+    RichFeedbackSynthesizer,
+    is_generic_placeholder_title,
+    redact_bucket_a,
+    synthesize_rich_feedback,
+)
 from smartscript_depot.library.taste_profiler import (
     StreamingEventV1,
     TasteProfile,
@@ -57,6 +67,8 @@ _OPTIONAL_SIBLING_MODULES: tuple[str, ...] = (
     "living_issue_author",
     "living_issue_auditor",
     "living_issue_memory_sync",
+    "role_evolver",
+    "discussion_triage_and_reply",
 )
 
 _OPTIONAL_EXPORTS_CACHE: dict[str, Any] = {}
@@ -87,17 +99,22 @@ __all__ = [
     "BackgroundJob",
     "BargeInEvent",
     "BargeInTurnSmartScript",
+    "CapabilityOutcomeBreakdown",
     "CommentRecord",
     "ConceptNode",
     "ContextPackRequest",
     "ContextPackResult",
     "DistilledIdeaGraph",
+    "FeedbackSynthesisRequest",
+    "FeedbackSynthesisResult",
     "IdeaDistillerSmartScript",
     "IntentRouteRequest",
     "IntentRouteResult",
     "IntentRouterSmartScript",
     "LivingIssueContextPacker",
     "ParentEpic",
+    "RecommendationItem",
+    "RichFeedbackSynthesizer",
     "SiblingIssue",
     "SkillDefinition",
     "StreamingEventV1",
@@ -111,6 +128,9 @@ __all__ = [
     "VoiceIOSmartScript",
     "VoiceSessionPipeline",
     "WakeWordDetector",
+    "is_generic_placeholder_title",
     "normalize_spotify_export_entry",
     "pack_issue_context",
+    "redact_bucket_a",
+    "synthesize_rich_feedback",
 ]
