@@ -25,6 +25,14 @@ from smartscript_depot.core.canonical import (
 )
 from smartscript_depot.core.dag import DagManifest
 from smartscript_depot.core.verdicts import canonical_json_dumps
+from smartscript_depot.verification.key_rotation_audit_trail import (
+    GENESIS_PREV_SHA384,
+    KeyAuditVerificationResult,
+    KeyLifecycleEvent,
+    KeyRotationAuditTrail,
+    SecretMaterialError,
+    verify_key_audit_chain,
+)
 from smartscript_depot.verification.krl_lockfile_verifier import verify_krl_and_lockfile
 from smartscript_depot.verification.lifecycle_crucible import (
     LifecycleCrucibleReceipt,
@@ -324,6 +332,7 @@ class StaticProofCertificateV1:
         quorum_trusted_public_keys: Mapping[str, bytes] | None = None,
         quorum_threshold_m: int | None = None,
         pqc_strict: bool = True,
+        key_audit_chain: Any = None,
     ) -> bool:
         """Verify schema, digests, HMAC signature, internal consistency, and policy/manifest bindings."""
         if self.schema_version != CERTIFICATE_SCHEMA_VERSION:
@@ -423,6 +432,11 @@ class StaticProofCertificateV1:
                 expected_sha384=pack_sha384,
             )
             if not krl_lock_result.valid:
+                return False
+
+        if key_audit_chain is not None:
+            audit_result = verify_key_audit_chain(key_audit_chain)
+            if not audit_result.chain_valid:
                 return False
 
         return True
@@ -545,6 +559,7 @@ def verify_proof_certificate(
     quorum_trusted_public_keys: Mapping[str, bytes] | None = None,
     quorum_threshold_m: int | None = None,
     pqc_strict: bool = True,
+    key_audit_chain: Any = None,
 ) -> bool:
     """Verify a ``StaticProofCertificateV1`` instance or serialized dict, failing closed."""
     if isinstance(cert, StaticProofCertificateV1):
@@ -567,6 +582,7 @@ def verify_proof_certificate(
         quorum_trusted_public_keys=quorum_trusted_public_keys,
         quorum_threshold_m=quorum_threshold_m,
         pqc_strict=pqc_strict,
+        key_audit_chain=key_audit_chain,
     )
 
 
@@ -621,9 +637,14 @@ def certify_lifecycle_crucible(
 
 __all__ = [
     "CERTIFICATE_SCHEMA_VERSION",
+    "GENESIS_PREV_SHA384",
+    "KeyAuditVerificationResult",
+    "KeyLifecycleEvent",
+    "KeyRotationAuditTrail",
     "LifecycleCrucibleReceipt",
     "LifecycleStageReceipt",
     "PqcQuorumReport",
+    "SecretMaterialError",
     "StaticProofCertificateV1",
     "certify_lifecycle_crucible",
     "compute_manifest_sha256",
@@ -631,6 +652,7 @@ __all__ = [
     "run_pqc_krl_lifecycle_crucible",
     "seal_proof_certificate",
     "verify_certificate_quorum",
+    "verify_key_audit_chain",
     "verify_pqc_quorum",
     "verify_proof_certificate",
 ]
