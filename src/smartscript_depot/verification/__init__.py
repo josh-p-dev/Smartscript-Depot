@@ -42,6 +42,24 @@ from smartscript_depot.verification.effect_checker import (
     normalize_effect_row,
     normalize_effect_tag,
 )
+from smartscript_depot.verification.pqc_envelope import (
+    DEFAULT_DIGEST_ALG,
+    DEFAULT_PQC_ALG,
+    PACK_ENVELOPE_SCHEMA_VERSION,
+    PackEnvelopeV2,
+    PackEnvelopeVerificationResult,
+    sign_pack_envelope,
+    verify_pack_envelope,
+)
+from smartscript_depot.verification.pqc_slh_dsa import (
+    SLH_DSA_SHA2_256F,
+    SLH_DSA_SHAKE_256F,
+    SUPPORTED_SLH_DSA_PARAMS,
+    SlhDsaParams,
+    generate_keypair,
+)
+from smartscript_depot.verification.pqc_slh_dsa import sign as slh_dsa_sign
+from smartscript_depot.verification.pqc_slh_dsa import verify as slh_dsa_verify
 from smartscript_depot.verification.taint_analyzer import (
     IFC_CONFIDENTIALITY_PUBLIC,
     IFC_CONFIDENTIALITY_SECRET,
@@ -211,12 +229,18 @@ def verify_manifest_static(
 __all__ = [
     "CANONICAL_EFFECTS",
     "CERTIFICATE_SCHEMA_VERSION",
+    "DEFAULT_DIGEST_ALG",
+    "DEFAULT_PQC_ALG",
     "EFFECT_PRIVILEGE_RANK",
     "IFC_CONFIDENTIALITY_PUBLIC",
     "IFC_CONFIDENTIALITY_SECRET",
     "IFC_INTEGRITY_TRUSTED",
     "IFC_INTEGRITY_UNTRUSTED",
+    "PACK_ENVELOPE_SCHEMA_VERSION",
     "SANITIZING_FENCE_VARIANTS",
+    "SLH_DSA_SHA2_256F",
+    "SLH_DSA_SHAKE_256F",
+    "SUPPORTED_SLH_DSA_PARAMS",
     "TAINT_PII_SECRET",
     "TAINT_SANITIZED",
     "TAINT_UNTRUSTED_EXTERNAL",
@@ -227,6 +251,9 @@ __all__ = [
     "EffectCheckResult",
     "EffectViolation",
     "IFCLabel",
+    "PackEnvelopeV2",
+    "PackEnvelopeVerificationResult",
+    "SlhDsaParams",
     "StaticProofCertificateV1",
     "StaticVerificationReport",
     "TaintAnalysisResult",
@@ -237,12 +264,17 @@ __all__ = [
     "check_manifest_effects",
     "compute_manifest_sha256",
     "compute_policy_digest",
+    "generate_keypair",
     "infer_expr_effects",
     "is_effect_subtype",
     "join_effects",
     "normalize_effect_row",
     "normalize_effect_tag",
     "seal_proof_certificate",
+    "sign_pack_envelope",
+    "slh_dsa_sign",
+    "slh_dsa_verify",
     "verify_manifest_static",
+    "verify_pack_envelope",
     "verify_proof_certificate",
 ]
