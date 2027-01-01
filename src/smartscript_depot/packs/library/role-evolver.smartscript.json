@@ -1,0 +1,244 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "schema_version": "smartscript.v2.1",
+  "id": "library/role-evolver",
+  "extends": "depot://bases/3gear-core",
+  "uri": "depot://library/role-evolver",
+  "name": "Role Evolver",
+  "version": "1.0.0",
+  "description": "3-gear specialist role minting, evolution, and autophagy SmartScript with fail-closed Immutable Kernel guard, frontmatter/ceiling validation, and honest offline S0 execution.",
+  "maturity": {
+    "stage": 0,
+    "provenance": "s0_deterministic",
+    "fallback_ref": "depot://library/role-evolver",
+    "effect_row": [
+      "read_only"
+    ],
+    "usage_count": 0,
+    "reason": "Deterministic S0 role minting, shadow-verified evolution, and autophagy with optional S1 ROI gating and S2 mandate drafting"
+  },
+  "effect_row": [
+    "read_only"
+  ],
+  "expr": {
+    "op": "pipe",
+    "label": "role_evolver_pipeline",
+    "steps": [
+      {
+        "op": "fence",
+        "mode": "airlock",
+        "label": "airlock_role_inputs",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ],
+        "body": {
+          "op": "ref",
+          "ref": "role_evolver:scan_friction_and_guard_s0",
+          "label": "scan_friction_and_guard_s0",
+          "stage": "S0",
+          "effect_row": [
+            "read_only"
+          ]
+        }
+      },
+      {
+        "op": "fanout",
+        "label": "evaluate_and_draft",
+        "branches": [
+          {
+            "op": "ref",
+            "ref": "role_evolver:validate_kernel_and_autophagy",
+            "label": "validate_kernel_and_autophagy",
+            "stage": "S0",
+            "effect_row": [
+              "read_only"
+            ]
+          },
+          {
+            "op": "ref",
+            "ref": "role_evolver:score_roi_and_draft",
+            "label": "score_roi_and_draft_s1_s2",
+            "stage": "S1",
+            "fallback_ref": "depot://library/role-evolver",
+            "effect_row": [
+              "read_only"
+            ]
+          }
+        ]
+      },
+      {
+        "op": "store",
+        "label": "receipt_store",
+        "key": "role_evolver:last_receipt",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ]
+      }
+    ]
+  },
+  "abilities": [
+    "s0_local",
+    "s1_gate",
+    "s2_fast"
+  ],
+  "gears": {
+    "s0": {
+      "ability": "s0_local",
+      "purpose": "Airlock-scrub inputs, detect high-friction domains lacking specialist roles, validate frontmatter (reason + expiry_utc) and <=1200-char ceiling, enforce fail-closed Immutable Kernel guard, and flag expired or zero-effective roles for autophagy.",
+      "max_latency_ms": 20,
+      "steps": [
+        "scrub_inputs_airlock",
+        "detect_high_friction_domains",
+        "validate_frontmatter_ceiling_and_immutable_kernel",
+        "evaluate_autophagy_and_shadow_verify"
+      ],
+      "fallback_behavior": "emit_s0_deterministic_with_skipped_no_key"
+    },
+    "s1": {
+      "ability": "s1_gate",
+      "purpose": "Score novelty, scar density, and domain cohesion; abstain when ROI is below threshold.",
+      "max_latency_ms": 180,
+      "confidence_threshold": 0.65,
+      "escalation_triggers": [
+        "roi_above_threshold",
+        "high_scar_density_uncovered_domain"
+      ]
+    },
+    "s2": {
+      "ability": "s2_fast",
+      "purpose": "Draft crisp <=1000-char specialist mandate prose or surgical vN->vN+1 diff grounded strictly in supplied repo files and scars.",
+      "max_latency_ms": 1800,
+      "rules": [
+        "stay_within_1000_char_mandate_ceiling",
+        "cite_only_supplied_repo_files_and_scars",
+        "never_mutate_immutable_kernel_or_safety_rails"
+      ]
+    }
+  },
+  "input_schema": {
+    "type": "object",
+    "required": [
+      "mode"
+    ],
+    "properties": {
+      "mode": {
+        "type": "string",
+        "enum": [
+          "mint",
+          "evolve",
+          "autophagy"
+        ]
+      },
+      "repo_files": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "scar_records": {
+        "type": "array"
+      },
+      "role_outcomes": {
+        "type": "array"
+      },
+      "candidate_role": {
+        "type": "object"
+      },
+      "existing_role": {
+        "type": "object"
+      },
+      "now_utc": {
+        "type": "string"
+      }
+    }
+  },
+  "output_schema": {
+    "type": "object",
+    "required": [
+      "mode",
+      "candidates",
+      "autophagy_decisions",
+      "high_friction_domains",
+      "gear_used",
+      "provenance",
+      "s1_status",
+      "s2_status",
+      "airlock"
+    ],
+    "properties": {
+      "mode": {
+        "type": "string",
+        "enum": [
+          "mint",
+          "evolve",
+          "autophagy"
+        ]
+      },
+      "candidates": {
+        "type": "array"
+      },
+      "shadow_verify": {
+        "type": [
+          "object",
+          "null"
+        ]
+      },
+      "autophagy_decisions": {
+        "type": "array"
+      },
+      "high_friction_domains": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "gear_used": {
+        "type": "string",
+        "enum": [
+          "s0_deterministic",
+          "s1_gate",
+          "s2_fast"
+        ]
+      },
+      "provenance": {
+        "type": "string",
+        "enum": [
+          "s0_deterministic",
+          "s1_gate",
+          "s2_fast"
+        ]
+      },
+      "s1_status": {
+        "type": "string",
+        "enum": [
+          "skipped_no_key",
+          "evaluated",
+          "error"
+        ]
+      },
+      "s2_status": {
+        "type": "string",
+        "enum": [
+          "skipped_no_key",
+          "completed",
+          "not_needed",
+          "abstained",
+          "error"
+        ]
+      },
+      "airlock": {
+        "type": "object"
+      }
+    }
+  },
+  "tags": [
+    "library",
+    "roles",
+    "evolution",
+    "autophagy",
+    "airlock",
+    "3gear"
+  ]
+}
