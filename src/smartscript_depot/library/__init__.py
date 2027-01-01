@@ -69,6 +69,7 @@ _OPTIONAL_SIBLING_MODULES: tuple[str, ...] = (
     "living_issue_memory_sync",
     "role_evolver",
     "discussion_triage_and_reply",
+    "selective_context_router",
 )
 
 _OPTIONAL_EXPORTS_CACHE: dict[str, Any] = {}

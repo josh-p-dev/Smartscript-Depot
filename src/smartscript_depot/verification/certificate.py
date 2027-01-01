@@ -24,6 +24,7 @@ from smartscript_depot.core.canonical import (
 )
 from smartscript_depot.core.dag import DagManifest
 from smartscript_depot.core.verdicts import canonical_json_dumps
+from smartscript_depot.verification.krl_lockfile_verifier import verify_krl_and_lockfile
 
 CERTIFICATE_SCHEMA_VERSION = "static_proof_certificate.v1"
 
@@ -300,6 +301,10 @@ class StaticProofCertificateV1:
         key: str | bytes | None = None,
         expected_policy_digest: str | None = None,
         allow_insecure_default_key: bool = False,
+        krl: Mapping[str, Any] | None = None,
+        lockfile: Mapping[str, Any] | None = None,
+        key_id: str | None = None,
+        pack_sha384: str | None = None,
     ) -> bool:
         """Verify schema, digests, HMAC signature, internal consistency, and policy/manifest bindings."""
         if self.schema_version != CERTIFICATE_SCHEMA_VERSION:
@@ -360,6 +365,18 @@ class StaticProofCertificateV1:
             except (ValueError, TypeError):
                 return False
             if not hmac.compare_digest(expected_manifest_sha, self.manifest_sha256):
+                return False
+
+        if krl is not None or lockfile is not None:
+            krl_lock_result = verify_krl_and_lockfile(
+                pack_id=self.manifest_id,
+                krl=krl,
+                key_id=key_id,
+                lockfile=lockfile,
+                expected_sha256=self.manifest_sha256 if lockfile is not None else None,
+                expected_sha384=pack_sha384,
+            )
+            if not krl_lock_result.valid:
                 return False
 
         return True
@@ -474,6 +491,10 @@ def verify_proof_certificate(
     key: str | bytes | None = None,
     expected_policy_digest: str | None = None,
     allow_insecure_default_key: bool = False,
+    krl: Mapping[str, Any] | None = None,
+    lockfile: Mapping[str, Any] | None = None,
+    key_id: str | None = None,
+    pack_sha384: str | None = None,
 ) -> bool:
     """Verify a ``StaticProofCertificateV1`` instance or serialized dict, failing closed."""
     if isinstance(cert, StaticProofCertificateV1):
@@ -488,4 +509,8 @@ def verify_proof_certificate(
         key=key,
         expected_policy_digest=expected_policy_digest,
         allow_insecure_default_key=allow_insecure_default_key,
+        krl=krl,
+        lockfile=lockfile,
+        key_id=key_id,
+        pack_sha384=pack_sha384,
     )
