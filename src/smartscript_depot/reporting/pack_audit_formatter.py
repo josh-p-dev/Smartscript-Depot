@@ -488,3 +488,16 @@ def build_pack_audit_summary_from_entry(
         namespace=namespace,
         audited_utc=audited_utc,
     )
+
+
+def format_org_health_scorecard_report(
+    scorecards: Sequence[Any],
+    *,
+    strict: bool = False,
+) -> str:
+    """Format organization health scorecards using a lazy import to avoid cycles."""
+    from smartscript_depot.reporting.org_health_scorecard import (
+        export_goose_org_health_summary,
+    )
+
+    return export_goose_org_health_summary(scorecards, strict=strict)
