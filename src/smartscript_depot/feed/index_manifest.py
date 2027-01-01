@@ -68,13 +68,29 @@ from smartscript_depot.mirror.cdn_shard_verifier import (
     generate_cdn_shard_range_proof,
     verify_cdn_shard_range_proof,
 )
+from smartscript_depot.mirror.offline_delta_patcher import (
+    DELTA_MANIFEST_NAME,
+    OFFLINE_DELTA_PATCH_SCHEMA_VERSION,
+    DeltaApplyReceipt,
+    DeltaBaseMismatchError,
+    DeltaBuildReceipt,
+    DeltaIntegrityError,
+    DeltaPatchError,
+    DeltaPathSecurityError,
+    DeltaTargetMismatchError,
+    apply_offline_delta_patch,
+    build_offline_delta_patch,
+    compute_mirror_root_sha384,
+)
 
 __all__ = [
     "AIRGAP_BUNDLE_SCHEMA_VERSION",
     "AIRGAP_MERKLE_SCHEMA_VERSION",
     "BUNDLE_MANIFEST_NAME",
     "CDN_SHARD_PROOF_SCHEMA_VERSION",
+    "DELTA_MANIFEST_NAME",
     "DEPOT_INDEX_SCHEMA_VERSION",
+    "OFFLINE_DELTA_PATCH_SCHEMA_VERSION",
     "AirgapBundleExportReceipt",
     "AirgapBundleVerificationReport",
     "AirgapMerkleVerificationReceipt",
@@ -82,6 +98,13 @@ __all__ = [
     "CatalogBuildReceiptV2",
     "CdnShardRangeProof",
     "CdnShardVerificationReceipt",
+    "DeltaApplyReceipt",
+    "DeltaBaseMismatchError",
+    "DeltaBuildReceipt",
+    "DeltaIntegrityError",
+    "DeltaPatchError",
+    "DeltaPathSecurityError",
+    "DeltaTargetMismatchError",
     "DepotIndexVerificationReport",
     "IncrementalReindexReceipt",
     "MerkleInclusionProof",
@@ -92,11 +115,16 @@ __all__ = [
     "PqcManifestSignatureError",
     "RangeProofNode",
     "ShardedIndexQueryEngine",
+    "apply_manifest_offline_delta_patch",
+    "apply_offline_delta_patch",
     "build_airgap_merkle_manifest",
     "build_depot_index_manifest",
+    "build_manifest_offline_delta_patch",
+    "build_offline_delta_patch",
     "build_sharded_catalog_v2",
     "build_sharded_depot_index_v2",
     "compute_merkle_root",
+    "compute_mirror_root_sha384",
     "compute_shard_leaf_hash",
     "compute_shard_merkle_root",
     "export_airgap_mirror_bundle",
@@ -585,4 +613,56 @@ def verify_manifest_shard_range_proof(
         shard_packs,
         range_proof,
         verified_at_utc=verified_at_utc,
+    )
+
+
+def build_manifest_offline_delta_patch(
+    base_dir: Path | str,
+    target_dir: Path | str,
+    output_patch_path: Path | str,
+    *,
+    created_utc: str | None = None,
+) -> DeltaBuildReceipt:
+    """Build a deterministic offline delta patch archive between two mirror directories."""
+    return build_offline_delta_patch(
+        base_dir,
+        target_dir,
+        output_patch_path,
+        created_utc=created_utc,
+    )
+
+
+def apply_manifest_offline_delta_patch(
+    mirror_dir: Path | str,
+    patch_path: Path | str,
+    *,
+    base_manifest: Mapping[str, Any] | None = None,
+    target_manifest: Mapping[str, Any] | None = None,
+    expected_base_root_sha384: str | None = None,
+    expected_target_root_sha384: str | None = None,
+    applied_utc: str | None = None,
+) -> DeltaApplyReceipt:
+    """Apply an offline delta patch using optional depot index manifests for root pinning."""
+    resolved_base = expected_base_root_sha384
+    if resolved_base is None and base_manifest is not None:
+        raw_base = base_manifest.get("merkle_root")
+        if not isinstance(raw_base, str) or not raw_base.strip():
+            msg = "base_manifest is missing a non-empty string 'merkle_root'"
+            raise DeltaBaseMismatchError(msg)
+        resolved_base = raw_base
+
+    resolved_target = expected_target_root_sha384
+    if resolved_target is None and target_manifest is not None:
+        raw_target = target_manifest.get("merkle_root")
+        if not isinstance(raw_target, str) or not raw_target.strip():
+            msg = "target_manifest is missing a non-empty string 'merkle_root'"
+            raise DeltaTargetMismatchError(msg)
+        resolved_target = raw_target
+
+    return apply_offline_delta_patch(
+        mirror_dir,
+        patch_path,
+        expected_base_root_sha384=resolved_base,
+        expected_target_root_sha384=resolved_target,
+        applied_utc=applied_utc,
     )
