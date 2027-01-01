@@ -42,11 +42,57 @@
         "s1"
       ],
       "on_error": "fail"
+    },
+    {
+      "id": "s2_5",
+      "kind": "harness_s2_5",
+      "ref": "",
+      "params": {
+        "ability": "s2_5_harness",
+        "escalation_only": true,
+        "airlock_required": true,
+        "provenance": "s2_5_harness_live",
+        "capture": [
+          "exit_code",
+          "wall_ms",
+          "stdout_summary"
+        ],
+        "argv_templates": {
+          "codex": [
+            "codex",
+            "exec",
+            "{prompt}"
+          ],
+          "gemini": [
+            "gemini",
+            "-p",
+            "{prompt}"
+          ]
+        }
+      },
+      "depends_on": [
+        "s2"
+      ],
+      "on_error": "continue"
     }
   ],
   "metadata": {
     "role": "base",
-    "description": "Canonical S0 -> S1 -> S2 3-gear SmartScript base manifest."
+    "description": "Canonical S0 -> S1 -> S2 -> S2.5 (optional harness escalation) SmartScript base manifest.",
+    "tiers": [
+      "s0_exact",
+      "s1_gate",
+      "s2_fast",
+      "s2_5_harness"
+    ],
+    "harness_ability": "s2_5_harness",
+    "airlock_required": true,
+    "provenance_ladder": [
+      "s0_deterministic",
+      "s1_jev_live",
+      "s2_openrouter_live",
+      "s2_5_harness_live"
+    ]
   },
   "uri": "depot://bases/3gear-core"
 }
