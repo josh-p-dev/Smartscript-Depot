@@ -24,6 +24,11 @@ from smartscript_depot.constitution.kernel import (
     fence_untrusted_content,
 )
 from smartscript_depot.core.canonical import canonical_json_bytes
+from smartscript_depot.core.composition_algebra_gate import (
+    AlgebraLawReceipt,
+    CompositionAlgebraLawError,
+    verify_pack_composition_algebra,
+)
 from smartscript_depot.core.mixins import AirgapSafeMixin
 
 Stage = Literal[0, 1, 2, 3]
@@ -2586,10 +2591,12 @@ __all__ = [
     "VALID_EFFECT_ROWS",
     "Adapt",
     "AlgebraCompileError",
+    "AlgebraLawReceipt",
     "AlgebraicResult",
     "Branch",
     "Comb",
     "Compose",
+    "CompositionAlgebraLawError",
     "Decode",
     "EffectRow",
     "Encode",
@@ -2614,4 +2621,5 @@ __all__ = [
     "compile_expr",
     "ctx_var",
     "from_output",
+    "verify_pack_composition_algebra",
 ]
