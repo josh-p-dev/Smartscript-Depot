@@ -15,7 +15,7 @@ from smartscript_depot.constitution.kernel import (
     detect_prompt_injection,
 )
 from smartscript_depot.core.algebra import AlgebraicResult, Comb, ExecContext, compile_expr
-from smartscript_depot.core.dag import DagNode
+from smartscript_depot.core.dag import DagNode, NestedUseCycleError
 from smartscript_depot.core.registry import PackNotFoundError
 from smartscript_depot.native.blood_bridge import BloodS0Accelerator
 
@@ -277,6 +277,21 @@ def _match_manifest_step(manifest: Any, ref: str, suffix: str) -> DagNode | None
         if ref in (step_id, step_ref) or step_id == suffix:
             return step
     return None
+
+
+def _is_self_manifest_uri(base_uri: str, manifest: Any) -> bool:
+    normalized = base_uri.strip().rstrip("/")
+    if not normalized:
+        return False
+    candidates: set[str] = set()
+    manifest_uri = getattr(manifest, "uri", None)
+    if isinstance(manifest_uri, str) and manifest_uri.strip():
+        candidates.add(manifest_uri.strip().rstrip("/"))
+    manifest_id = getattr(manifest, "id", None)
+    if isinstance(manifest_id, str) and manifest_id.strip():
+        clean_id = manifest_id.strip().rstrip("/")
+        candidates.add(clean_id if clean_id.startswith("depot://") else f"depot://{clean_id}")
+    return normalized in candidates
 
 
 def _wrap_receipt_as_result(receipt: Any, ref: str) -> AlgebraicResult[Any]:
@@ -717,6 +732,19 @@ class StepRefResolver:
         return None, "Router does not implement invoke_harness or invoke_process"
 
     def _resolve_depot_uri(self, ref: str, *, ctx: ExecContext | None) -> Any | None:
+        if "#" in ref:
+            base_uri, fragment = ref.split("#", 1)
+            active_manifest = getattr(ctx, "manifest", None) or self.manifest
+            if active_manifest is not None and _is_self_manifest_uri(base_uri, active_manifest):
+                if fragment:
+                    builtin = self._resolve_builtin_s0(fragment)
+                    if builtin is not None:
+                        return builtin
+                    pack_fn = self._resolve_pack_step_or_gear(fragment, ctx=ctx, stage=None)
+                    if pack_fn is not None:
+                        return pack_fn
+                return None
+
         active_registry = getattr(ctx, "registry", None) or self.registry
         if active_registry is None:
             return None
@@ -728,7 +756,17 @@ class StepRefResolver:
                 child_ctx = dict(call_ctx.inputs)
                 if isinstance(inp, Mapping):
                     child_ctx.update(inp)
-                receipt = exec_fn(ref, child_ctx)
+                try:
+                    receipt = exec_fn(ref, child_ctx)
+                except NestedUseCycleError as exc:
+                    return AlgebraicResult(
+                        value=None,
+                        ok=False,
+                        provenance="s0_deterministic",
+                        verdict="VIOLATION",
+                        error=f"Compose cycle detected: {exc}",
+                        evidence_refs=(f"compose:cycle:{ref}",),
+                    )
                 return _wrap_receipt_as_result(receipt, ref)
 
             return _run_via_executor

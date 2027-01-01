@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from smartscript_depot.core import DagExecutor, NestedUseCycleError, SmartScriptRunReceipt
 from smartscript_depot.core.algebra import (
     AlgebraicResult,
     Compose,
@@ -607,3 +608,34 @@ def test_full_ci_failure_triage_pack_executes_end_to_end_with_stub_s1_router() -
     assert res.verdict == "ALIGNED"
     assert len(router.s1_calls) >= 1
     assert "jev:jcall-ci-triage-777" in res.evidence_refs
+
+
+# ---------------------------------------------------------------------------
+# 8. Self-fragment depot:// URI & NestedUseCycleError handling
+# ---------------------------------------------------------------------------
+
+
+def test_self_fragment_depot_uri_cone_context_executes_without_cycle_error() -> None:
+    """Executing depot://meta/cone-context via DagExecutor does not raise NestedUseCycleError."""
+    registry = PackRegistry()
+    executor = DagExecutor(registry=registry)
+    receipt = executor.execute("depot://meta/cone-context", {})
+    assert isinstance(receipt, SmartScriptRunReceipt)
+
+
+def test_nested_use_cycle_error_from_execute_manifest_fn_converts_to_violation() -> None:
+    """A genuine NestedUseCycleError from execute_manifest_fn is caught and converted to VIOLATION."""
+    registry = PackRegistry(include_defaults=False, discover_plugins=False)
+
+    def _raising_exec(uri: str, _child_ctx: dict[str, Any]) -> Any:
+        raise NestedUseCycleError(f"Nested execution cycle detected: {uri} -> {uri}")
+
+    resolver = StepRefResolver(registry=registry, execute_manifest_fn=_raising_exec)
+    ctx = ExecContext(registry=registry, resolver=resolver)
+
+    res = Compose(ref="depot://test/recursive-pack")({"x": 1}, ctx)
+    assert res.ok is False
+    assert res.verdict == "VIOLATION"
+    assert res.error is not None
+    assert "Compose cycle detected:" in res.error
+    assert "compose:cycle:depot://test/recursive-pack" in res.evidence_refs
