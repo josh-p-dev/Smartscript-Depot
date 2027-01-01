@@ -11,7 +11,7 @@ import hmac
 import json
 import math
 import os
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -31,7 +31,15 @@ from smartscript_depot.verification.lifecycle_crucible import (
     LifecycleStageReceipt,
     run_pqc_krl_lifecycle_crucible,
 )
-from smartscript_depot.verification.pqc_envelope import DEFAULT_DIGEST_ALG, DEFAULT_PQC_ALG
+from smartscript_depot.verification.pqc_envelope import (
+    DEFAULT_DIGEST_ALG,
+    DEFAULT_PQC_ALG,
+    PackEnvelopeV2,
+)
+from smartscript_depot.verification.pqc_quorum_verifier import (
+    PqcQuorumReport,
+    verify_pqc_quorum,
+)
 
 CERTIFICATE_SCHEMA_VERSION = "static_proof_certificate.v1"
 
@@ -312,6 +320,10 @@ class StaticProofCertificateV1:
         lockfile: Mapping[str, Any] | None = None,
         key_id: str | None = None,
         pack_sha384: str | None = None,
+        quorum_envelopes: Iterable[PackEnvelopeV2 | Mapping[str, Any]] | None = None,
+        quorum_trusted_public_keys: Mapping[str, bytes] | None = None,
+        quorum_threshold_m: int | None = None,
+        pqc_strict: bool = True,
     ) -> bool:
         """Verify schema, digests, HMAC signature, internal consistency, and policy/manifest bindings."""
         if self.schema_version != CERTIFICATE_SCHEMA_VERSION:
@@ -374,10 +386,37 @@ class StaticProofCertificateV1:
             if not hmac.compare_digest(expected_manifest_sha, self.manifest_sha256):
                 return False
 
-        if krl is not None or lockfile is not None:
+        quorum_requested = (
+            quorum_envelopes is not None
+            or quorum_trusted_public_keys is not None
+            or quorum_threshold_m is not None
+        )
+        if quorum_requested:
+            if (
+                quorum_envelopes is None
+                or quorum_trusted_public_keys is None
+                or quorum_threshold_m is None
+            ):
+                return False
+            quorum_payload: Mapping[str, Any] = (
+                _manifest_to_mapping(manifest) if manifest is not None else self.to_dict()
+            )
+            quorum_report = verify_pqc_quorum(
+                quorum_payload,
+                quorum_envelopes,
+                quorum_trusted_public_keys,
+                quorum_threshold_m,
+                krl=krl,
+                pqc_strict=pqc_strict,
+            )
+            if not quorum_report.ok:
+                return False
+
+        run_single_krl = krl is not None and (not quorum_requested or key_id is not None)
+        if run_single_krl or lockfile is not None:
             krl_lock_result = verify_krl_and_lockfile(
                 pack_id=self.manifest_id,
-                krl=krl,
+                krl=krl if run_single_krl else None,
                 key_id=key_id,
                 lockfile=lockfile,
                 expected_sha256=self.manifest_sha256 if lockfile is not None else None,
@@ -502,6 +541,10 @@ def verify_proof_certificate(
     lockfile: Mapping[str, Any] | None = None,
     key_id: str | None = None,
     pack_sha384: str | None = None,
+    quorum_envelopes: Iterable[PackEnvelopeV2 | Mapping[str, Any]] | None = None,
+    quorum_trusted_public_keys: Mapping[str, bytes] | None = None,
+    quorum_threshold_m: int | None = None,
+    pqc_strict: bool = True,
 ) -> bool:
     """Verify a ``StaticProofCertificateV1`` instance or serialized dict, failing closed."""
     if isinstance(cert, StaticProofCertificateV1):
@@ -520,6 +563,37 @@ def verify_proof_certificate(
         lockfile=lockfile,
         key_id=key_id,
         pack_sha384=pack_sha384,
+        quorum_envelopes=quorum_envelopes,
+        quorum_trusted_public_keys=quorum_trusted_public_keys,
+        quorum_threshold_m=quorum_threshold_m,
+        pqc_strict=pqc_strict,
+    )
+
+
+def verify_certificate_quorum(
+    cert: StaticProofCertificateV1 | Mapping[str, Any],
+    *,
+    envelopes: Iterable[PackEnvelopeV2 | Mapping[str, Any]],
+    trusted_public_keys: Mapping[str, bytes],
+    threshold_m: int,
+    manifest: Mapping[str, Any] | DagManifest | None = None,
+    krl: Mapping[str, Any] | None = None,
+    pqc_strict: bool = True,
+) -> PqcQuorumReport:
+    """Verify an M-of-N PQC quorum against a certificate or its bound manifest."""
+    if manifest is not None:
+        payload: Mapping[str, Any] = _manifest_to_mapping(manifest)
+    elif isinstance(cert, StaticProofCertificateV1):
+        payload = cert.to_dict()
+    else:
+        payload = cert
+    return verify_pqc_quorum(
+        payload,
+        envelopes,
+        trusted_public_keys,
+        threshold_m,
+        krl=krl,
+        pqc_strict=pqc_strict,
     )
 
 
@@ -549,11 +623,14 @@ __all__ = [
     "CERTIFICATE_SCHEMA_VERSION",
     "LifecycleCrucibleReceipt",
     "LifecycleStageReceipt",
+    "PqcQuorumReport",
     "StaticProofCertificateV1",
     "certify_lifecycle_crucible",
     "compute_manifest_sha256",
     "compute_policy_digest",
     "run_pqc_krl_lifecycle_crucible",
     "seal_proof_certificate",
+    "verify_certificate_quorum",
+    "verify_pqc_quorum",
     "verify_proof_certificate",
 ]
