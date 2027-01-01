@@ -25,14 +25,24 @@ from typing import Any
 
 import smartscript_depot
 from smartscript_depot.core.canonical import canonical_json_bytes
+from smartscript_depot.mirror.mirror_gc_compactor import (
+    MirrorGCPlan,
+    MirrorGCReceipt,
+    compact_offline_mirror,
+    plan_mirror_gc,
+)
 
 __all__ = [
     "AIRGAP_BUNDLE_SCHEMA_VERSION",
     "BUNDLE_MANIFEST_NAME",
     "AirgapBundleExportReceipt",
     "AirgapBundleVerificationReport",
+    "MirrorGCPlan",
+    "MirrorGCReceipt",
+    "compact_offline_mirror",
     "export_airgap_mirror_bundle",
     "extract_airgap_mirror_bundle",
+    "plan_mirror_gc",
     "verify_airgap_mirror_bundle",
 ]
 
