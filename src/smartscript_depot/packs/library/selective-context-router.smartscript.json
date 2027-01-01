@@ -1,0 +1,266 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "schema_version": "smartscript.v2.1",
+  "id": "library/selective-context-router",
+  "extends": "depot://bases/3gear-core",
+  "uri": "depot://library/selective-context-router",
+  "name": "Selective Context Router",
+  "version": "1.0.0",
+  "description": "3-gear deterministic router that filters mixed living-issue memory items and specialist role cards scoped to (role_id, task_family, touched_globs) and compacts cleanly on section/word or JSON boundaries within a configurable character budget (default 600).",
+  "maturity": {
+    "stage": 0,
+    "provenance": "s0_deterministic",
+    "fallback_ref": "depot://library/selective-context-router",
+    "effect_row": [
+      "read_only"
+    ],
+    "usage_count": 0,
+    "reason": "Deterministic S0 role/task/glob matcher and boundary-safe compactor with optional S1 reranking and S2 bounded compaction"
+  },
+  "effect_row": [
+    "read_only"
+  ],
+  "expr": {
+    "op": "pipe",
+    "label": "selective_context_router_pipeline",
+    "steps": [
+      {
+        "op": "fence",
+        "mode": "airlock",
+        "label": "airlock_context_items",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ],
+        "body": {
+          "op": "ref",
+          "ref": "selective_context_router:match_and_score_s0",
+          "label": "match_and_score_s0",
+          "stage": "S0",
+          "effect_row": [
+            "read_only"
+          ]
+        }
+      },
+      {
+        "op": "fanout",
+        "label": "compact_and_rerank",
+        "branches": [
+          {
+            "op": "ref",
+            "ref": "selective_context_router:compact_boundaries_s0",
+            "label": "compact_boundaries_s0",
+            "stage": "S0",
+            "effect_row": [
+              "read_only"
+            ]
+          },
+          {
+            "op": "ref",
+            "ref": "selective_context_router:rerank_and_compact_s1_s2",
+            "label": "rerank_and_compact_s1_s2",
+            "stage": "S1",
+            "fallback_ref": "depot://library/selective-context-router",
+            "effect_row": [
+              "read_only"
+            ]
+          }
+        ]
+      },
+      {
+        "op": "store",
+        "label": "routed_context_store",
+        "key": "selective_context_router:last_route",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ]
+      }
+    ]
+  },
+  "abilities": [
+    "s0_local",
+    "s1_gate",
+    "s2_fast"
+  ],
+  "gears": {
+    "s0": {
+      "ability": "s0_local",
+      "purpose": "Deterministically score living-issue memory items and specialist role cards against (role_id, task_family, touched_globs), deduplicate, and compact on strict section/word or valid JSON boundaries within <=600 chars by default.",
+      "max_latency_ms": 15,
+      "steps": [
+        "score_role_task_glob_relevance",
+        "deduplicate_and_sort_deterministic",
+        "compact_on_section_word_or_json_boundary",
+        "compute_canonical_digest_sha256"
+      ],
+      "fallback_behavior": "emit_s0_deterministic_with_skipped_no_key"
+    },
+    "s1": {
+      "ability": "s1_gate",
+      "purpose": "Optionally rerank matched candidate IDs by semantic task relevance when an S1 ranker is configured.",
+      "max_latency_ms": 150,
+      "confidence_threshold": 0.75,
+      "escalation_triggers": [
+        "multiple_tied_candidates",
+        "ambiguous_glob_overlap"
+      ]
+    },
+    "s2": {
+      "ability": "s2_fast",
+      "purpose": "Optionally produce a tighter bounded synthesis strictly inside char_budget while preserving valid JSON when output_format is json.",
+      "max_latency_ms": 1200,
+      "rules": [
+        "never_exceed_char_budget",
+        "never_cut_mid_word_or_emit_broken_json",
+        "cite_only_supplied_items"
+      ]
+    }
+  },
+  "input_schema": {
+    "type": "object",
+    "required": [
+      "role_id",
+      "task_family",
+      "items"
+    ],
+    "properties": {
+      "role_id": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Target specialist or tier role identifier."
+      },
+      "task_family": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Target task family used for deterministic relevance matching."
+      },
+      "items": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        },
+        "description": "Mixed living-issue memory items and specialist role cards."
+      },
+      "touched_globs": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "File paths or globs touched by the current task."
+      },
+      "char_budget": {
+        "type": "integer",
+        "minimum": 1,
+        "default": 600,
+        "description": "Maximum character budget for routed output."
+      },
+      "output_format": {
+        "type": "string",
+        "enum": [
+          "sections",
+          "json"
+        ],
+        "default": "sections",
+        "description": "Output serialization mode (boundary-safe sections or guaranteed-valid JSON)."
+      }
+    }
+  },
+  "output_schema": {
+    "type": "object",
+    "required": [
+      "routed_text",
+      "char_count",
+      "char_budget",
+      "output_format",
+      "included_item_ids",
+      "dropped_item_ids",
+      "matched_count",
+      "truncated",
+      "digest_sha256",
+      "gear_used",
+      "provenance",
+      "s1_status",
+      "s2_status"
+    ],
+    "properties": {
+      "routed_text": {
+        "type": "string"
+      },
+      "char_count": {
+        "type": "integer"
+      },
+      "char_budget": {
+        "type": "integer"
+      },
+      "output_format": {
+        "type": "string",
+        "enum": [
+          "sections",
+          "json"
+        ]
+      },
+      "included_item_ids": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "dropped_item_ids": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "matched_count": {
+        "type": "integer"
+      },
+      "truncated": {
+        "type": "boolean"
+      },
+      "digest_sha256": {
+        "type": "string"
+      },
+      "gear_used": {
+        "type": "string",
+        "enum": [
+          "s0_deterministic",
+          "s1_gate",
+          "s2_fast"
+        ]
+      },
+      "provenance": {
+        "type": "string",
+        "enum": [
+          "s0_deterministic",
+          "s1_gate",
+          "s2_fast"
+        ]
+      },
+      "s1_status": {
+        "type": "string",
+        "enum": [
+          "skipped_no_key",
+          "evaluated",
+          "error"
+        ]
+      },
+      "s2_status": {
+        "type": "string",
+        "enum": [
+          "skipped_no_key",
+          "completed",
+          "error"
+        ]
+      }
+    }
+  },
+  "tags": [
+    "library",
+    "context-routing",
+    "selective-disclosure",
+    "living-issues",
+    "roles",
+    "3gear"
+  ]
+}
