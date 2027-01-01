@@ -17,6 +17,18 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from smartscript_depot.verification.attestation_chain_exporter import (
+    APPROVED_DIGEST_ALGS,
+    APPROVED_SIGNATURE_ALGS,
+    ATTESTATION_CHAIN_SCHEMA_VERSION,
+    GENESIS_PARENT_DIGEST_SHA384,
+    AttestationAuditExport,
+    AttestationChainVerificationResult,
+    AttestationLink,
+    compute_link_digest_sha384,
+    export_transparency_audit,
+    verify_attestation_chain,
+)
 from smartscript_depot.verification.pqc_slh_dsa import (
     SUPPORTED_SLH_DSA_PARAMS,
     resolve_slh_dsa_params,
@@ -308,15 +320,25 @@ def verify_pack_envelope(
 
 
 __all__ = [
+    "APPROVED_DIGEST_ALGS",
+    "APPROVED_SIGNATURE_ALGS",
+    "ATTESTATION_CHAIN_SCHEMA_VERSION",
     "DEFAULT_DIGEST_ALG",
     "DEFAULT_PQC_ALG",
     "DEPRECATED_ALGS",
+    "GENESIS_PARENT_DIGEST_SHA384",
     "PACK_ENVELOPE_SCHEMA_VERSION",
     "SUPPORTED_DIGEST_ALGS",
+    "AttestationAuditExport",
+    "AttestationChainVerificationResult",
+    "AttestationLink",
     "PackEnvelopeV2",
     "PackEnvelopeVerificationResult",
     "canonicalize_pack_payload",
+    "compute_link_digest_sha384",
     "compute_payload_digest",
+    "export_transparency_audit",
     "sign_pack_envelope",
+    "verify_attestation_chain",
     "verify_pack_envelope",
 ]
