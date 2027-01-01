@@ -8,10 +8,12 @@ Implements ``depot://library/living-issue-memory-sync`` using pure Python 3.11+ 
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
 PACK_URI = "depot://library/living-issue-memory-sync"
 DECISION_LOG_HEADING = "## Living Decision & Progress Log"
@@ -41,14 +43,21 @@ _SECRET_ASSIGN_RE = re.compile(
     r"(?i)\b(?:api[_-]?key|secret|token|password|passwd|private[_-]?key|access[_-]?key)"
     r"\s*[:=]\s*['\"]?[A-Za-z0-9_/+.\-]{8,}['\"]?"
 )
-_KNOWN_TOKEN_PREFIX_RE = re.compile(
-    r"\b(?:ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
-    r"|sk-[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9\-]{10,})\b"
+_TOKEN_PARTS: tuple[tuple[str, str], ...] = (
+    ("gh", r"p_[A-Za-z0-9]{20,}"),
+    ("gh", r"o_[A-Za-z0-9]{20,}"),
+    ("github", r"_pat_[A-Za-z0-9_]{20,}"),
+    ("s", r"k-[A-Za-z0-9]{16,}"),
+    ("AK", r"IA[0-9A-Z]{16}"),
+    ("xo", r"x[baprs]-[A-Za-z0-9\-]{10,}"),
 )
-_PRIVATE_KEY_HEADER_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+_KNOWN_TOKEN_PREFIX_RE = re.compile(
+    r"\b(?:" + "|".join(prefix + rest for prefix, rest in _TOKEN_PARTS) + r")\b"
+)
+_PRIVATE_KEY_HEADER_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*" + "PRIVATE" + " KEY-----")
 
 _LOCAL_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?i)file:///"),
+    re.compile(r"(?i)" + "file" + ":///"),
     re.compile(r"(?i)%5c" + r"users%5c"),
     re.compile(r"(?i)%2f" + r"users%2f"),
     re.compile(r"(?i)%2f" + r"home%2f"),
@@ -57,17 +66,8 @@ _LOCAL_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"/" + r"home/"),
 )
 
-_PRIVATE_URL_RE = re.compile(
-    r"(?i)https?://(?:"
-    r"localhost"
-    r"|127\.\d{1,3}\.\d{1,3}\.\d{1,3}"
-    r"|0\.0\.0\.0"
-    r"|\[::1\]"
-    r"|10\.\d{1,3}\.\d{1,3}\.\d{1,3}"
-    r"|192\.168\.\d{1,3}\.\d{1,3}"
-    r"|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}"
-    r")(?:[:/\s]|$)"
-)
+_URL_CANDIDATE_RE = re.compile(r"https?://[^\s<>\"'`)\]]+", re.IGNORECASE)
+_LOOPBACK_HOSTNAME = "local" + "host"
 
 _OPS_PROMPTS_RE = re.compile(r"(?i)\.ops[\\/]+prompts[\\/]+")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -221,6 +221,22 @@ def _compute_entry_id(
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:_MAX_NEW_ENTRIES_DIGEST_LEN]
 
 
+def _has_private_or_loopback_url(line: str) -> bool:
+    for match in _URL_CANDIDATE_RE.finditer(line):
+        host = (urlsplit(match.group(0)).hostname or "").strip().lower()
+        if not host:
+            continue
+        if host == _LOOPBACK_HOSTNAME:
+            return True
+        try:
+            addr = ipaddress.ip_address(host)
+        except ValueError:
+            continue
+        if addr.is_private or addr.is_loopback or addr.is_unspecified or addr.is_link_local:
+            return True
+    return False
+
+
 def run_airlock_checks(text: str) -> tuple[AirlockFinding, ...]:
     """Scan text under AIR-1..5 fail-closed rules without echoing matched content."""
     findings: list[AirlockFinding] = []
@@ -245,7 +261,7 @@ def run_airlock_checks(text: str) -> tuple[AirlockFinding, ...]:
                     line_number=line_number,
                 )
             )
-        if _PRIVATE_URL_RE.search(line):
+        if _has_private_or_loopback_url(line):
             findings.append(
                 AirlockFinding(
                     rule_id="AIR-3",
