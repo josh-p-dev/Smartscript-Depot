@@ -16,6 +16,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from smartscript_depot.core.dag import DagManifest
+from smartscript_depot.verification.taint_policy_gate import (  # noqa: F401
+    TaintFlowEdge,
+    TaintGateVerdict,
+    evaluate_taint_policy_gate,
+)
 
 TAINT_UNTRUSTED_EXTERNAL = "untrusted_external"
 TAINT_PII_SECRET = "pii_secret"
@@ -968,3 +973,4 @@ def analyze_manifest_taint(
         elapsed_ms=elapsed_ms,
         node_ifc_labels=node_ifc_labels,
     )
+
