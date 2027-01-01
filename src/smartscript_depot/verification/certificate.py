@@ -11,7 +11,7 @@ import hmac
 import json
 import math
 import os
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -25,6 +25,14 @@ from smartscript_depot.core.canonical import (
 )
 from smartscript_depot.core.dag import DagManifest
 from smartscript_depot.core.verdicts import canonical_json_dumps
+from smartscript_depot.security.revocation_transparency_log import (
+    ConsistencyProofError,
+    InclusionProofError,
+    TransparencyLogCheckpoint,
+    TransparencyLogError,
+    verify_consistency_proof,
+    verify_inclusion_proof,
+)
 from smartscript_depot.verification.key_rotation_audit_trail import (
     GENESIS_PREV_SHA384,
     KeyAuditVerificationResult,
@@ -347,6 +355,14 @@ class StaticProofCertificateV1:
         dual_sig_policy_mode: str | None = None,
         dual_sig_ed25519_public_key: bytes | None = None,
         dual_sig_slh_dsa_public_key: bytes | None = None,
+        revocation_log_checkpoint: TransparencyLogCheckpoint | Mapping[str, Any] | None = None,
+        revocation_log_previous_checkpoint: (
+            TransparencyLogCheckpoint | Mapping[str, Any] | None
+        ) = None,
+        revocation_log_consistency_proof: Sequence[str] | None = None,
+        revocation_log_inclusion_leaf: bytes | str | Mapping[str, Any] | None = None,
+        revocation_log_inclusion_index: int | None = None,
+        revocation_log_inclusion_proof: Sequence[str] | None = None,
     ) -> bool:
         """Verify schema, digests, HMAC signature, internal consistency, and policy/manifest bindings."""
         if self.schema_version != CERTIFICATE_SCHEMA_VERSION:
@@ -479,6 +495,26 @@ class StaticProofCertificateV1:
             if not dual_sig_receipt.valid:
                 return False
 
+        if any(
+            arg is not None
+            for arg in (
+                revocation_log_checkpoint,
+                revocation_log_previous_checkpoint,
+                revocation_log_consistency_proof,
+                revocation_log_inclusion_leaf,
+                revocation_log_inclusion_index,
+                revocation_log_inclusion_proof,
+            )
+        ):
+            return verify_certificate_revocation_transparency(
+                revocation_log_checkpoint=revocation_log_checkpoint,
+                revocation_log_previous_checkpoint=revocation_log_previous_checkpoint,
+                revocation_log_consistency_proof=revocation_log_consistency_proof,
+                revocation_log_inclusion_leaf=revocation_log_inclusion_leaf,
+                revocation_log_inclusion_index=revocation_log_inclusion_index,
+                revocation_log_inclusion_proof=revocation_log_inclusion_proof,
+            )
+
         return True
 
 
@@ -604,6 +640,14 @@ def verify_proof_certificate(
     dual_sig_policy_mode: str | None = None,
     dual_sig_ed25519_public_key: bytes | None = None,
     dual_sig_slh_dsa_public_key: bytes | None = None,
+    revocation_log_checkpoint: TransparencyLogCheckpoint | Mapping[str, Any] | None = None,
+    revocation_log_previous_checkpoint: (
+        TransparencyLogCheckpoint | Mapping[str, Any] | None
+    ) = None,
+    revocation_log_consistency_proof: Sequence[str] | None = None,
+    revocation_log_inclusion_leaf: bytes | str | Mapping[str, Any] | None = None,
+    revocation_log_inclusion_index: int | None = None,
+    revocation_log_inclusion_proof: Sequence[str] | None = None,
 ) -> bool:
     """Verify a ``StaticProofCertificateV1`` instance or serialized dict, failing closed."""
     if isinstance(cert, StaticProofCertificateV1):
@@ -631,6 +675,12 @@ def verify_proof_certificate(
         dual_sig_policy_mode=dual_sig_policy_mode,
         dual_sig_ed25519_public_key=dual_sig_ed25519_public_key,
         dual_sig_slh_dsa_public_key=dual_sig_slh_dsa_public_key,
+        revocation_log_checkpoint=revocation_log_checkpoint,
+        revocation_log_previous_checkpoint=revocation_log_previous_checkpoint,
+        revocation_log_consistency_proof=revocation_log_consistency_proof,
+        revocation_log_inclusion_leaf=revocation_log_inclusion_leaf,
+        revocation_log_inclusion_index=revocation_log_inclusion_index,
+        revocation_log_inclusion_proof=revocation_log_inclusion_proof,
     )
 
 
@@ -659,6 +709,72 @@ def verify_certificate_quorum(
         krl=krl,
         pqc_strict=pqc_strict,
     )
+
+
+def verify_certificate_revocation_transparency(
+    *,
+    revocation_log_checkpoint: TransparencyLogCheckpoint | Mapping[str, Any] | None = None,
+    revocation_log_previous_checkpoint: (
+        TransparencyLogCheckpoint | Mapping[str, Any] | None
+    ) = None,
+    revocation_log_consistency_proof: Sequence[str] | None = None,
+    revocation_log_inclusion_leaf: bytes | str | Mapping[str, Any] | None = None,
+    revocation_log_inclusion_index: int | None = None,
+    revocation_log_inclusion_proof: Sequence[str] | None = None,
+) -> bool:
+    """Verify optional revocation transparency log consistency and inclusion proofs."""
+    try:
+        checkpoint: TransparencyLogCheckpoint | None = None
+        if revocation_log_checkpoint is not None:
+            if isinstance(revocation_log_checkpoint, TransparencyLogCheckpoint):
+                checkpoint = revocation_log_checkpoint
+            elif isinstance(revocation_log_checkpoint, Mapping):
+                checkpoint = TransparencyLogCheckpoint.from_dict(revocation_log_checkpoint)
+            else:
+                return False
+
+        consistency_requested = (
+            revocation_log_previous_checkpoint is not None
+            or revocation_log_consistency_proof is not None
+        )
+        if consistency_requested:
+            if (
+                revocation_log_previous_checkpoint is None
+                or checkpoint is None
+                or revocation_log_consistency_proof is None
+            ):
+                return False
+            verify_consistency_proof(
+                revocation_log_previous_checkpoint,
+                checkpoint,
+                revocation_log_consistency_proof,
+                raise_on_error=True,
+            )
+
+        inclusion_requested = (
+            revocation_log_inclusion_leaf is not None
+            or revocation_log_inclusion_index is not None
+            or revocation_log_inclusion_proof is not None
+        )
+        if inclusion_requested:
+            if (
+                revocation_log_inclusion_leaf is None
+                or revocation_log_inclusion_index is None
+                or revocation_log_inclusion_proof is None
+                or checkpoint is None
+            ):
+                return False
+            verify_inclusion_proof(
+                revocation_log_inclusion_leaf,
+                revocation_log_inclusion_index,
+                checkpoint.tree_size,
+                revocation_log_inclusion_proof,
+                checkpoint.root_hash,
+                raise_on_error=True,
+            )
+    except (TransparencyLogError, ValueError, TypeError):
+        return False
+    return True
 
 
 def verify_certificate_dual_sig_migration(
@@ -715,8 +831,10 @@ __all__ = [
     "POLICY_DUAL_REQUIRED",
     "POLICY_PQC_ONLY",
     "SUPPORTED_MIGRATION_POLICIES",
+    "ConsistencyProofError",
     "DualSigBundle",
     "DualSigMigrationReceipt",
+    "InclusionProofError",
     "KeyAuditVerificationResult",
     "KeyLifecycleEvent",
     "KeyRotationAuditTrail",
@@ -725,6 +843,8 @@ __all__ = [
     "PqcQuorumReport",
     "SecretMaterialError",
     "StaticProofCertificateV1",
+    "TransparencyLogCheckpoint",
+    "TransparencyLogError",
     "certify_lifecycle_crucible",
     "compute_manifest_sha256",
     "compute_policy_digest",
@@ -733,7 +853,10 @@ __all__ = [
     "sign_dual_sig_bundle",
     "verify_certificate_dual_sig_migration",
     "verify_certificate_quorum",
+    "verify_certificate_revocation_transparency",
+    "verify_consistency_proof",
     "verify_dual_sig_migration",
+    "verify_inclusion_proof",
     "verify_key_audit_chain",
     "verify_pqc_quorum",
     "verify_proof_certificate",
