@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -58,17 +58,30 @@ from smartscript_depot.mirror.airgap_merkle_verifier import (
     verify_airgap_mirror_directory,
     verify_inclusion_proof,
 )
+from smartscript_depot.mirror.cdn_shard_verifier import (
+    CDN_SHARD_PROOF_SCHEMA_VERSION,
+    CdnShardRangeProof,
+    CdnShardVerificationReceipt,
+    RangeProofNode,
+    compute_shard_leaf_hash,
+    compute_shard_merkle_root,
+    generate_cdn_shard_range_proof,
+    verify_cdn_shard_range_proof,
+)
 
 __all__ = [
     "AIRGAP_BUNDLE_SCHEMA_VERSION",
     "AIRGAP_MERKLE_SCHEMA_VERSION",
     "BUNDLE_MANIFEST_NAME",
+    "CDN_SHARD_PROOF_SCHEMA_VERSION",
     "DEPOT_INDEX_SCHEMA_VERSION",
     "AirgapBundleExportReceipt",
     "AirgapBundleVerificationReport",
     "AirgapMerkleVerificationReceipt",
     "AirgapMirrorError",
     "CatalogBuildReceiptV2",
+    "CdnShardRangeProof",
+    "CdnShardVerificationReceipt",
     "DepotIndexVerificationReport",
     "IncrementalReindexReceipt",
     "MerkleInclusionProof",
@@ -77,21 +90,28 @@ __all__ = [
     "MerkleRootMismatchError",
     "PathHygieneError",
     "PqcManifestSignatureError",
+    "RangeProofNode",
     "ShardedIndexQueryEngine",
     "build_airgap_merkle_manifest",
     "build_depot_index_manifest",
     "build_sharded_catalog_v2",
     "build_sharded_depot_index_v2",
     "compute_merkle_root",
+    "compute_shard_leaf_hash",
+    "compute_shard_merkle_root",
     "export_airgap_mirror_bundle",
     "extract_airgap_mirror_bundle",
+    "generate_cdn_shard_range_proof",
     "generate_inclusion_proof",
+    "generate_manifest_shard_range_proof",
     "incremental_reindex_pack",
     "serialize_depot_index_manifest",
     "verify_airgap_mirror_bundle",
     "verify_airgap_mirror_directory",
+    "verify_cdn_shard_range_proof",
     "verify_depot_index_manifest",
     "verify_inclusion_proof",
+    "verify_manifest_shard_range_proof",
 ]
 
 DEPOT_INDEX_SCHEMA_VERSION = "depot_index.v1"
@@ -251,6 +271,7 @@ def build_depot_index_manifest(
     default_trust_tier: str = "official",
     hmac_key: str | bytes | None = None,
     include_merkle_root: bool = False,
+    include_shard_merkle_root: bool = False,
 ) -> dict[str, Any]:
     """Build a deterministic depot index manifest from ``**/*.smartscript.json``.
 
@@ -324,6 +345,8 @@ def build_depot_index_manifest(
     }
     if include_merkle_root:
         manifest["merkle_root"] = compute_merkle_root(scan_mirror_leaves(root))
+    if include_shard_merkle_root:
+        manifest["shard_merkle_root"] = compute_shard_merkle_root(packs)
     manifest["manifest_sha256"] = sha256_canonical(manifest)
 
     if hmac_key is not None:
@@ -529,4 +552,37 @@ def verify_depot_index_manifest(
         errors=tuple(errors),
         pack_count=pack_count,
         etag=report_etag,
+    )
+
+
+def generate_manifest_shard_range_proof(
+    manifest: Mapping[str, Any],
+    start_index: int,
+    end_index: int,
+) -> CdnShardRangeProof:
+    """Generate a CDN shard Merkle range proof for ``manifest['packs'][start_index:end_index]``."""
+    packs = manifest.get("packs")
+    if not isinstance(packs, list):
+        msg = "manifest['packs'] must be a list"
+        raise TypeError(msg)
+    return generate_cdn_shard_range_proof(packs, start_index, end_index)
+
+
+def verify_manifest_shard_range_proof(
+    expected_root_sha384: str,
+    total_entries: int,
+    start_index: int,
+    shard_packs: Sequence[Mapping[str, Any]],
+    range_proof: CdnShardRangeProof | Mapping[str, Any],
+    *,
+    verified_at_utc: str | None = None,
+) -> CdnShardVerificationReceipt:
+    """Verify a shard slice of manifest packs against ``expected_root_sha384``."""
+    return verify_cdn_shard_range_proof(
+        expected_root_sha384,
+        total_entries,
+        start_index,
+        shard_packs,
+        range_proof,
+        verified_at_utc=verified_at_utc,
     )
