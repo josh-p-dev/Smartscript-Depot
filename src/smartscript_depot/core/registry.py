@@ -177,3 +177,24 @@ class PackRegistry:
                         }
                     )
         return entries
+
+    def measure_discovery_latency(
+        self,
+        *,
+        cold_iterations: int = 3,
+        warm_iterations: int = 10,
+        router_iterations: int = 10,
+        budget_ms: float | None = None,
+    ) -> Any:
+        """Run the router/discovery latency regression benchmark against this registry."""
+        from smartscript_depot.benchmarks.router_discovery_regression import (
+            run_router_discovery_benchmark,
+        )
+
+        return run_router_discovery_benchmark(
+            registry=self,
+            cold_iterations=cold_iterations,
+            warm_iterations=warm_iterations,
+            router_iterations=router_iterations,
+            budget_ms=budget_ms,
+        )
