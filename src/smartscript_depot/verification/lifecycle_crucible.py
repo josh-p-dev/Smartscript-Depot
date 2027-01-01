@@ -38,10 +38,21 @@ _DO_ROUTER_MAX_LOC = 250
 _REQUIRED_STAGE_COUNT = 6
 
 __all__ = [
+    "AirgapCrucibleReceipt",  # noqa: F822
     "LifecycleCrucibleReceipt",
     "LifecycleStageReceipt",
+    "run_airgap_install_crucible",  # noqa: F822
     "run_pqc_krl_lifecycle_crucible",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily re-export air-gap install crucible symbols to avoid import cycles."""
+    if name in {"AirgapCrucibleReceipt", "run_airgap_install_crucible"}:
+        from smartscript_depot.benchmarks import airgap_install_crucible as _airgap
+
+        return getattr(_airgap, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 @dataclass(frozen=True)
