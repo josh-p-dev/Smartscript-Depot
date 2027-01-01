@@ -21,6 +21,7 @@ from smartscript_depot.mirror.airgap_merkle_verifier import (
     INTERNAL_DOMAIN_PREFIX,
     compute_internal_hash,
 )
+from smartscript_depot.mirror.mirror_backpressure_controller import BackpressureDecision
 
 CDN_SHARD_PROOF_SCHEMA_VERSION = "cdn_shard_merkle_range_proof.v1"
 CDN_SHARD_LEAF_DOMAIN_PREFIX = b"\x03cdn-shard-leaf\x00"
@@ -389,9 +390,24 @@ def verify_cdn_shard_range_proof(
     range_proof: CdnShardRangeProof | Mapping[str, Any],
     *,
     verified_at_utc: str | None = None,
+    backpressure_decision: BackpressureDecision | None = None,
 ) -> CdnShardVerificationReceipt:
     """Verify a CDN index shard slice against ``expected_root_sha384`` fail-closed."""
     timestamp = verified_at_utc or datetime.now(UTC).isoformat()
+    if backpressure_decision is not None and not backpressure_decision.allow:
+        entry_count = len(entries) if hasattr(entries, "__len__") else 0
+        end_index = start_index + entry_count if _is_strict_int(start_index) else -1
+        return CdnShardVerificationReceipt(
+            valid=False,
+            computed_root_sha384="",
+            expected_root_sha384=expected_root_sha384 if isinstance(expected_root_sha384, str) else "",
+            total_entries=total_entries if _is_strict_int(total_entries) else 0,
+            start_index=start_index if _is_strict_int(start_index) else -1,
+            end_index=end_index,
+            verified_entry_count=0,
+            verified_at_utc=timestamp,
+            errors=(f"MIRROR_BACKPRESSURE_ACTIVE:{backpressure_decision.reason}",),
+        )
     errors: list[str] = []
 
     if not _is_valid_sha384_hex(expected_root_sha384):
