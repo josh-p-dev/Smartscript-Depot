@@ -22,11 +22,13 @@ from smartscript_depot.core.canonical import (
     sign_hmac,
     verify_hmac,
 )
+from smartscript_depot.feed.sharded_index_v2 import build_sharded_depot_index_v2
 
 __all__ = [
     "DEPOT_INDEX_SCHEMA_VERSION",
     "DepotIndexVerificationReport",
     "build_depot_index_manifest",
+    "build_sharded_depot_index_v2",
     "serialize_depot_index_manifest",
     "verify_depot_index_manifest",
 ]
