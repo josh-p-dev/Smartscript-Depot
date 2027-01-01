@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import copy
 import graphlib
+import hashlib
+import heapq
 import json
 import os
 from collections.abc import Callable
@@ -393,6 +395,133 @@ def topological_sort_steps(steps: list[DagNode]) -> list[DagNode]:
         raise DagValidationError(msg) from exc
 
     return [by_id[step_id] for step_id in ordered_ids]
+
+
+def canonical_topological_sort_steps(steps: list[DagNode]) -> list[DagNode]:
+    """Sort *steps* deterministically using lexicographical Kahn's algorithm."""
+    by_id: dict[str, DagNode] = {}
+    for step in steps:
+        if step.id in by_id:
+            msg = f"Duplicate DAG step id: {step.id!r}"
+            raise DagValidationError(msg)
+        by_id[step.id] = step
+
+    in_degree: dict[str, int] = dict.fromkeys(by_id, 0)
+    dependents: dict[str, list[str]] = {sid: [] for sid in by_id}
+    for sid, step in by_id.items():
+        unique_deps = set(step.depends_on)
+        for dep in unique_deps:
+            if dep not in by_id:
+                msg = f"Step {sid!r} depends on unknown step {dep!r}"
+                raise DagValidationError(msg)
+            dependents[dep].append(sid)
+        in_degree[sid] = len(unique_deps)
+
+    ready = [sid for sid, deg in in_degree.items() if deg == 0]
+    heapq.heapify(ready)
+    ordered_ids: list[str] = []
+
+    while ready:
+        current = heapq.heappop(ready)
+        ordered_ids.append(current)
+        for nxt in dependents[current]:
+            in_degree[nxt] -= 1
+            if in_degree[nxt] == 0:
+                heapq.heappush(ready, nxt)
+
+    if len(ordered_ids) != len(by_id):
+        remaining = sorted(set(by_id) - set(ordered_ids))
+        msg = f"Cycle detected in DAG steps: {remaining}"
+        raise DagValidationError(msg)
+
+    return [by_id[sid] for sid in ordered_ids]
+
+
+def canonical_dag_digest(steps: list[DagNode]) -> str:
+    """Return the deterministic SHA-384 hex digest of a canonicalized DAG."""
+    ordered = canonical_topological_sort_steps(steps)
+    payload = [
+        {
+            "id": step.id,
+            "kind": step.kind,
+            "ref": step.ref,
+            "params": copy.deepcopy(step.params),
+            "depends_on": sorted(set(step.depends_on)),
+            "on_error": step.on_error,
+        }
+        for step in ordered
+    ]
+    raw = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    return hashlib.sha384(raw).hexdigest()
+
+
+def _normalize_step_copy(step: DagNode) -> DagNode:
+    deps = sorted(set(step.depends_on))
+    return DagNode(
+        id=step.id,
+        kind=step.kind,
+        ref=step.ref,
+        params=copy.deepcopy(step.params),
+        depends_on=deps,
+        on_error=step.on_error,
+        _depends_on_explicit=bool(step._depends_on_explicit or step.depends_on),
+    )
+
+
+def _index_unique_steps(steps: list[DagNode]) -> dict[str, DagNode]:
+    indexed: dict[str, DagNode] = {}
+    for step in steps:
+        if step.id in indexed:
+            msg = f"Duplicate DAG step id: {step.id!r}"
+            raise DagValidationError(msg)
+        indexed[step.id] = step
+    return indexed
+
+
+def compose_dags(left: list[DagNode], right: list[DagNode]) -> list[DagNode]:
+    """Deterministically and associatively compose two DAG step lists."""
+    left_map = _index_unique_steps(left)
+    right_map = _index_unique_steps(right)
+    merged: list[DagNode] = []
+
+    for sid in (*left_map, *(k for k in right_map if k not in left_map)):
+        if sid in left_map and sid in right_map:
+            a = left_map[sid]
+            b = right_map[sid]
+            if (
+                a.kind != b.kind
+                or a.ref != b.ref
+                or a.on_error != b.on_error
+                or a.params != b.params
+            ):
+                msg = f"Conflicting DAG step definition for id {sid!r}"
+                raise DagValidationError(msg)
+            merged.append(
+                DagNode(
+                    id=sid,
+                    kind=a.kind,
+                    ref=a.ref,
+                    params=copy.deepcopy(a.params),
+                    depends_on=sorted(set(a.depends_on) | set(b.depends_on)),
+                    on_error=a.on_error,
+                    _depends_on_explicit=bool(
+                        a._depends_on_explicit
+                        or b._depends_on_explicit
+                        or a.depends_on
+                        or b.depends_on
+                    ),
+                )
+            )
+        else:
+            step = left_map[sid] if sid in left_map else right_map[sid]
+            merged.append(_normalize_step_copy(step))
+
+    return canonical_topological_sort_steps(merged)
 
 
 def load_manifest_from_file(path: Path | str) -> DagManifest:
