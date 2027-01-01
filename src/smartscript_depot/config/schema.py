@@ -32,9 +32,101 @@ ALL_BUILTIN_ABILITY_NAMES: tuple[str, ...] = (
     *BUILTIN_ABILITY_NAMES,
     "s1_vision_still",
     "s2_video",
+    "s2_5_harness",
 )
 
 DEFAULT_S2_MODEL = "deepseek/deepseek-v4.1-flash-1214"
+DEFAULT_S2_5_HARNESS_PROVIDER = "codex_ephemeral"
+DEFAULT_S2_5_HARNESS_MODEL = "codex-ephemeral"
+S2_5_HARNESS_PROVENANCE = "s2_5_harness_live"
+HARNESS_ARGV_TEMPLATES: dict[str, tuple[str, ...]] = {
+    "codex": ("codex", "exec", "{prompt}"),
+    "gemini": ("gemini", "-p", "{prompt}"),
+    "custom": ("{binary}", "{prompt}"),
+}
+
+
+def _validate_argv_sequence(argv: tuple[str, ...] | list[str]) -> tuple[str, ...]:
+    """Validate that an argv template is a non-empty sequence of non-empty strings."""
+    if not isinstance(argv, (tuple, list)) or not argv:
+        msg = "argv_template must be a non-empty sequence of non-empty strings"
+        raise ValueError(msg)
+    for item in argv:
+        if not isinstance(item, str) or not item:
+            msg = "argv_template elements must be non-empty strings"
+            raise ValueError(msg)
+    return tuple(argv)
+
+
+@dataclass(frozen=True)
+class HarnessSpec:
+    """Typed specification for an ephemeral Tier 2.5 CLI harness."""
+
+    name: str
+    argv_template: tuple[str, ...]
+    timeout_s: float = 120.0
+    local: bool = False
+    airlock_required: bool = True
+    provenance: str = S2_5_HARNESS_PROVENANCE
+    capture_fields: tuple[str, ...] = ("exit_code", "wall_ms", "stdout_summary")
+
+    def render_argv(
+        self,
+        prompt: str,
+        *,
+        binary: str | None = None,
+        model: str | None = None,
+        extra_args: tuple[str, ...] | list[str] = (),
+    ) -> list[str]:
+        """Render the argv template with placeholder substitution and no shell."""
+        template = _validate_argv_sequence(self.argv_template)
+        rendered: list[str] = []
+        for elem in template:
+            token = elem.replace("{prompt}", prompt)
+            if binary is not None:
+                token = token.replace("{binary}", binary)
+            if model is not None:
+                token = token.replace("{model}", model)
+            if "{binary}" in token:
+                msg = "unresolved {binary} placeholder in argv_template"
+                raise ValueError(msg)
+            if "{model}" in token:
+                msg = "unresolved {model} placeholder in argv_template"
+                raise ValueError(msg)
+            rendered.append(token)
+        for arg in extra_args:
+            if not isinstance(arg, str) or not arg:
+                msg = "extra_args elements must be non-empty strings"
+                raise ValueError(msg)
+            rendered.append(arg)
+        return rendered
+
+    @classmethod
+    def for_harness(
+        cls,
+        harness: str,
+        *,
+        argv_template: tuple[str, ...] | list[str] | None = None,
+        timeout_s: float = 120.0,
+        local: bool = False,
+    ) -> HarnessSpec:
+        """Build a validated HarnessSpec for a named or custom harness."""
+        if timeout_s <= 0:
+            msg = "timeout_s must be positive"
+            raise ValueError(msg)
+        raw_template: tuple[str, ...] | list[str] | None = argv_template
+        if raw_template is None:
+            raw_template = HARNESS_ARGV_TEMPLATES.get(harness)
+        if raw_template is None:
+            msg = f"unknown harness {harness!r} without explicit argv_template"
+            raise ValueError(msg)
+        validated = _validate_argv_sequence(raw_template)
+        return cls(
+            name=harness,
+            argv_template=validated,
+            timeout_s=timeout_s,
+            local=local,
+        )
 
 
 @dataclass
@@ -153,6 +245,36 @@ def default_depot_config() -> DepotConfig:
             api_key_env="OPENROUTER_API_KEY",
             local=False,
         ),
+        "codex_ephemeral": ProviderConfig(
+            name="codex_ephemeral",
+            kind="process",
+            base_url="",
+            api_key_env=None,
+            local=False,
+            timeout_s=120.0,
+            argv=["codex", "exec", "{prompt}"],
+            extra={
+                "harness": "codex",
+                "ephemeral": True,
+                "airlock_required": True,
+                "provenance": S2_5_HARNESS_PROVENANCE,
+            },
+        ),
+        "gemini_cli_ephemeral": ProviderConfig(
+            name="gemini_cli_ephemeral",
+            kind="process",
+            base_url="",
+            api_key_env=None,
+            local=False,
+            timeout_s=120.0,
+            argv=["gemini", "-p", "{prompt}"],
+            extra={
+                "harness": "gemini",
+                "ephemeral": True,
+                "airlock_required": True,
+                "provenance": S2_5_HARNESS_PROVENANCE,
+            },
+        ),
     }
 
     abilities: dict[str, AbilityConfig] = {
@@ -211,6 +333,24 @@ def default_depot_config() -> DepotConfig:
             latency="background",
             privacy="cloud_ok",
             fallbacks=["local_openai"],
+        ),
+        "s2_5_harness": AbilityConfig(
+            name="s2_5_harness",
+            provider=DEFAULT_S2_5_HARNESS_PROVIDER,
+            model=DEFAULT_S2_5_HARNESS_MODEL,
+            latency="background",
+            privacy="cloud_ok",
+            fallbacks=["gemini_cli_ephemeral"],
+            extra={
+                "tier": "s2_5",
+                "provenance": S2_5_HARNESS_PROVENANCE,
+                "airlock_required": True,
+                "capture": ["exit_code", "wall_ms", "stdout_summary"],
+                "argv_templates": {
+                    "codex": list(HARNESS_ARGV_TEMPLATES["codex"]),
+                    "gemini": list(HARNESS_ARGV_TEMPLATES["gemini"]),
+                },
+            },
         ),
         "local_stt": AbilityConfig(
             name="local_stt",
