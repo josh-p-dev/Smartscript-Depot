@@ -23,6 +23,15 @@ from pathlib import Path
 from typing import Any
 
 from smartscript_depot.mirror.airgap_merkle_verifier import AirgapMirrorError
+from smartscript_depot.mirror.smartscript_version_bloat_pruner import (
+    VERSION_BLOAT_PRUNE_SCHEMA_VERSION,
+    VersionBloatPruneError,
+    VersionBloatPrunePlan,
+    VersionBloatPruneReceipt,
+    VersionRetentionPolicy,
+    plan_version_bloat_prune,
+    prune_and_verify_version_bloat,
+)
 
 MIRROR_GC_RECEIPT_SCHEMA_VERSION = "mirror_gc_receipt.v1"
 
@@ -469,10 +478,17 @@ def compact_offline_mirror(
 
 __all__ = [
     "MIRROR_GC_RECEIPT_SCHEMA_VERSION",
+    "VERSION_BLOAT_PRUNE_SCHEMA_VERSION",
     "MirrorGCError",
     "MirrorGCPlan",
     "MirrorGCReceipt",
     "MirrorGCRootIntegrityError",
+    "VersionBloatPruneError",
+    "VersionBloatPrunePlan",
+    "VersionBloatPruneReceipt",
+    "VersionRetentionPolicy",
     "compact_offline_mirror",
     "plan_mirror_gc",
+    "plan_version_bloat_prune",
+    "prune_and_verify_version_bloat",
 ]
