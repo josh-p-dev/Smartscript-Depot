@@ -14,6 +14,7 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from smartscript_depot.core.canonical import (
@@ -25,6 +26,12 @@ from smartscript_depot.core.canonical import (
 from smartscript_depot.core.dag import DagManifest
 from smartscript_depot.core.verdicts import canonical_json_dumps
 from smartscript_depot.verification.krl_lockfile_verifier import verify_krl_and_lockfile
+from smartscript_depot.verification.lifecycle_crucible import (
+    LifecycleCrucibleReceipt,
+    LifecycleStageReceipt,
+    run_pqc_krl_lifecycle_crucible,
+)
+from smartscript_depot.verification.pqc_envelope import DEFAULT_DIGEST_ALG, DEFAULT_PQC_ALG
 
 CERTIFICATE_SCHEMA_VERSION = "static_proof_certificate.v1"
 
@@ -514,3 +521,39 @@ def verify_proof_certificate(
         key_id=key_id,
         pack_sha384=pack_sha384,
     )
+
+
+def certify_lifecycle_crucible(
+    *,
+    pack_id: str = "demo/lifecycle-crucible",
+    key_id: str = "key-crucible-v1",
+    alg: str = DEFAULT_PQC_ALG,
+    digest_alg: str = DEFAULT_DIGEST_ALG,
+    repo_root: Path | str | None = None,
+    seed: bytes | None = None,
+    deterministic: bool = True,
+) -> LifecycleCrucibleReceipt:
+    """Run and return the PQC + KRL + lockfile lifecycle crucible certification receipt."""
+    return run_pqc_krl_lifecycle_crucible(
+        pack_id=pack_id,
+        key_id=key_id,
+        alg=alg,
+        digest_alg=digest_alg,
+        repo_root=repo_root,
+        seed=seed,
+        deterministic=deterministic,
+    )
+
+
+__all__ = [
+    "CERTIFICATE_SCHEMA_VERSION",
+    "LifecycleCrucibleReceipt",
+    "LifecycleStageReceipt",
+    "StaticProofCertificateV1",
+    "certify_lifecycle_crucible",
+    "compute_manifest_sha256",
+    "compute_policy_digest",
+    "run_pqc_krl_lifecycle_crucible",
+    "seal_proof_certificate",
+    "verify_proof_certificate",
+]
