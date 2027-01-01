@@ -275,12 +275,34 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Pretty-print the JSON receipt.",
     )
+    parser.add_argument(
+        "--certify",
+        action="store_true",
+        help="Run the end-to-end scale readiness certification suite.",
+    )
+    parser.add_argument(
+        "--certify-profile",
+        choices=("fast", "full"),
+        default="fast",
+        help="Certification suite profile when --certify is enabled (default: fast).",
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint emitting a JSON receipt and exiting non-zero on budget breach."""
     args = _build_parser().parse_args(argv)
+    if args.certify:
+        from smartscript_depot.benchmarks.scale_certification_suite import (
+            run_scale_certification_suite,
+        )
+
+        cert_receipt = run_scale_certification_suite(
+            profile=args.certify_profile,
+            fail_closed=False,
+        )
+        print(cert_receipt.to_canonical_json(indent=2 if args.pretty else None))
+        return 0 if cert_receipt.certified or args.no_fail_closed else 1
     budgets = ScaleBenchmarkBudgets(
         max_index_ms=args.max_index_ms,
         max_resolve_p99_ms=args.max_resolve_p99_ms,
