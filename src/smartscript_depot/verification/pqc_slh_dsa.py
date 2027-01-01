@@ -70,6 +70,27 @@ SLH_DSA_SHAKE_256F = SlhDsaParams(
     sig_bytes=49856,
 )
 
+SLH_DSA_SHAKE_256S = SlhDsaParams(
+    name="SLH-DSA-SHAKE-256s",
+    canonical_alg="slh-dsa-shake-256s",
+    hash_family="shake",
+    n=32,
+    h=64,
+    d=8,
+    hp=8,
+    a=14,
+    k=22,
+    lg_w=4,
+    w=16,
+    m=47,
+    len1=64,
+    len2=3,
+    len_wots=67,
+    pk_bytes=64,
+    sk_bytes=128,
+    sig_bytes=29792,
+)
+
 SLH_DSA_SHA2_256F = SlhDsaParams(
     name="SLH-DSA-SHA2-256f",
     canonical_alg="slh-dsa-sha2-256f",
@@ -93,8 +114,21 @@ SLH_DSA_SHA2_256F = SlhDsaParams(
 
 SUPPORTED_SLH_DSA_PARAMS: dict[str, SlhDsaParams] = {
     "slh-dsa-shake-256f": SLH_DSA_SHAKE_256F,
+    "slh-dsa-shake-256s": SLH_DSA_SHAKE_256S,
     "slh-dsa-sha2-256f": SLH_DSA_SHA2_256F,
 }
+
+
+def is_approved_slh_dsa_param_set(alg: str) -> bool:
+    """Return ``True`` if ``alg`` matches an approved FIPS 205 parameter set."""
+    if not isinstance(alg, str) or not alg.strip():
+        return False
+    return alg.strip().lower() in SUPPORTED_SLH_DSA_PARAMS
+
+
+def compute_public_key_fingerprint_sha384(public_key: bytes) -> str:
+    """Compute the SHA-384 hex fingerprint of an SLH-DSA public key."""
+    return hashlib.sha384(public_key).hexdigest()
 
 
 def resolve_slh_dsa_params(alg: str) -> SlhDsaParams:
@@ -722,9 +756,12 @@ def verify(
 __all__ = [
     "SLH_DSA_SHA2_256F",
     "SLH_DSA_SHAKE_256F",
+    "SLH_DSA_SHAKE_256S",
     "SUPPORTED_SLH_DSA_PARAMS",
     "SlhDsaParams",
+    "compute_public_key_fingerprint_sha384",
     "generate_keypair",
+    "is_approved_slh_dsa_param_set",
     "resolve_slh_dsa_params",
     "sign",
     "verify",
