@@ -41,31 +41,63 @@ from smartscript_depot.feed.sharded_index_query import (
     incremental_reindex_pack,
 )
 from smartscript_depot.feed.sharded_index_v2 import build_sharded_depot_index_v2
+from smartscript_depot.mirror.airgap_merkle_verifier import (
+    AIRGAP_MERKLE_SCHEMA_VERSION,
+    AirgapMerkleVerificationReceipt,
+    AirgapMirrorError,
+    MerkleInclusionProof,
+    MerkleLeaf,
+    MerkleProofStep,
+    MerkleRootMismatchError,
+    PathHygieneError,
+    PqcManifestSignatureError,
+    build_airgap_merkle_manifest,
+    compute_merkle_root,
+    generate_inclusion_proof,
+    scan_mirror_leaves,
+    verify_airgap_mirror_directory,
+    verify_inclusion_proof,
+)
 
 __all__ = [
     "AIRGAP_BUNDLE_SCHEMA_VERSION",
+    "AIRGAP_MERKLE_SCHEMA_VERSION",
     "BUNDLE_MANIFEST_NAME",
     "DEPOT_INDEX_SCHEMA_VERSION",
     "AirgapBundleExportReceipt",
     "AirgapBundleVerificationReport",
+    "AirgapMerkleVerificationReceipt",
+    "AirgapMirrorError",
     "CatalogBuildReceiptV2",
     "DepotIndexVerificationReport",
     "IncrementalReindexReceipt",
+    "MerkleInclusionProof",
+    "MerkleLeaf",
+    "MerkleProofStep",
+    "MerkleRootMismatchError",
+    "PathHygieneError",
+    "PqcManifestSignatureError",
     "ShardedIndexQueryEngine",
+    "build_airgap_merkle_manifest",
     "build_depot_index_manifest",
     "build_sharded_catalog_v2",
     "build_sharded_depot_index_v2",
+    "compute_merkle_root",
     "export_airgap_mirror_bundle",
     "extract_airgap_mirror_bundle",
+    "generate_inclusion_proof",
     "incremental_reindex_pack",
     "serialize_depot_index_manifest",
     "verify_airgap_mirror_bundle",
+    "verify_airgap_mirror_directory",
     "verify_depot_index_manifest",
+    "verify_inclusion_proof",
 ]
 
 DEPOT_INDEX_SCHEMA_VERSION = "depot_index.v1"
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_SHA384_HEX_RE = re.compile(r"^[0-9a-f]{96}$")
 _HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
 _REQUIRED_TOP_STR_FIELDS = ("schema_version", "depot_version", "generated_utc", "etag")
 _REQUIRED_PACK_STR_FIELDS = ("pack_id", "version", "trust_tier", "updated_utc", "etag")
@@ -218,6 +250,7 @@ def build_depot_index_manifest(
     generated_utc: str | None = None,
     default_trust_tier: str = "official",
     hmac_key: str | bytes | None = None,
+    include_merkle_root: bool = False,
 ) -> dict[str, Any]:
     """Build a deterministic depot index manifest from ``**/*.smartscript.json``.
 
@@ -289,6 +322,8 @@ def build_depot_index_manifest(
         "etag": top_etag,
         "packs": packs,
     }
+    if include_merkle_root:
+        manifest["merkle_root"] = compute_merkle_root(scan_mirror_leaves(root))
     manifest["manifest_sha256"] = sha256_canonical(manifest)
 
     if hmac_key is not None:
@@ -457,6 +492,17 @@ def verify_depot_index_manifest(
         expected_etag = sha256_canonical(packs_raw)
         if isinstance(etag_val, str) and etag_val != expected_etag:
             errors.append(f"etag: mismatch (expected {expected_etag}, got {etag_val})")
+
+    if "merkle_root" in manifest:
+        merkle_root = manifest.get("merkle_root")
+        if not isinstance(merkle_root, str) or not _SHA384_HEX_RE.match(merkle_root):
+            errors.append("merkle_root: must be a 96-character lowercase hex SHA-384 digest")
+        elif packs_root_resolved is not None:
+            actual_root = compute_merkle_root(scan_mirror_leaves(packs_root_resolved))
+            if actual_root != merkle_root:
+                errors.append(
+                    f"merkle_root: mismatch (expected {merkle_root}, got {actual_root})"
+                )
 
     if "manifest_sha256" in manifest:
         unsigned_core = {
