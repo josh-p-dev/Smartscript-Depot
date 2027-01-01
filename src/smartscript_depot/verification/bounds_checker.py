@@ -15,6 +15,21 @@ from typing import Any
 
 from smartscript_depot.core.dag import DagManifest
 from smartscript_depot.meta.do_router import DoCostLedger
+from smartscript_depot.verification.dag_resource_bounds_gate import (
+    DAGBoundsReceipt,
+    ResourceEnvelope,
+    evaluate_dag_resource_bounds,
+)
+
+__all__ = [
+    "BoundsCheckResult",
+    "BoundsViolation",
+    "CostModel",
+    "DAGBoundsReceipt",
+    "ResourceEnvelope",
+    "check_manifest_bounds",
+    "evaluate_dag_resource_bounds",
+]
 
 _S2_TIERS = frozenset({"s2_deep", "s2_fast", "s2", "s2_curious", "embedded_s2"})
 _S1_TIERS = frozenset({"s1_gate", "s1", "jev_s1"})
@@ -795,6 +810,7 @@ def check_manifest_bounds(
     require_explicit_recurse_bounds: bool = False,
     cost_model: CostModel | None = None,
     manifest_loader: Callable[[str], Mapping[str, Any] | DagManifest] | None = None,
+    resource_envelope: ResourceEnvelope | None = None,
 ) -> BoundsCheckResult:
     """Statically verify acyclicity, termination, depth, cost, and S2-call bounds."""
     t0 = time.perf_counter()
@@ -861,6 +877,26 @@ def check_manifest_bounds(
                 message=f"Static S2 call bound {total_s2} exceeds limit {effective_max_s2}",
             )
         )
+
+    if resource_envelope is not None:
+        receipt = evaluate_dag_resource_bounds(data, resource_envelope)
+        if not receipt.acyclic:
+            state.acyclic = False
+        seen = {(v.code, v.node_path, v.cycle_path) for v in state.violations}
+        for gv in receipt.violations:
+            key = (gv.code, gv.node_path, gv.cycle_path)
+            if key not in seen:
+                seen.add(key)
+                state.violations.append(
+                    BoundsViolation(
+                        code=gv.code,
+                        node_path=gv.node_path,
+                        measured=gv.measured,
+                        limit=gv.limit,
+                        cycle_path=gv.cycle_path,
+                        message=gv.message,
+                    )
+                )
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     violations = tuple(state.violations)
