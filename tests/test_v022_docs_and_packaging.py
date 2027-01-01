@@ -100,8 +100,8 @@ def test_version_is_0_7_0_and_matches_pyproject() -> None:
     pyproject_path = REPO_ROOT / "pyproject.toml"
     pyproject_data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
     project_version = pyproject_data["project"]["version"]
-    assert project_version == "0.14.0"
-    assert smartscript_depot.__version__ == "0.14.0"
+    assert project_version == "0.15.0"
+    assert smartscript_depot.__version__ == "0.15.0"
     assert smartscript_depot.__version__ == project_version
 
 
