@@ -12,8 +12,15 @@ import hashlib
 import json
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from enum import Enum
 from typing import Any
+
+from smartscript_depot.security.trust_decay_quarantine import (
+    QuarantineVerdict,
+    TrustSignalRecord,
+    evaluate_trust_decay_quarantine,
+)
 
 __all__ = [
     "AuditEntry",
@@ -277,9 +284,10 @@ class CapabilityPolicyVerdict:
     denied_reasons: tuple[str, ...]
     policy_digest: str
     pack_id: str
+    quarantine_verdict: QuarantineVerdict | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "verdict": self.verdict.value,
             "allowed": self.allowed,
             "decisions": [d.to_dict() for d in self.decisions],
@@ -288,6 +296,9 @@ class CapabilityPolicyVerdict:
             "policy_digest": self.policy_digest,
             "pack_id": self.pack_id,
         }
+        if self.quarantine_verdict is not None:
+            payload["quarantine_verdict"] = self.quarantine_verdict.to_dict()
+        return payload
 
 
 def _extract_findings(target: Any) -> list[CapabilityFinding]:
@@ -394,8 +405,23 @@ class CapabilityPolicyEngine:
         pack_id: str = "",
         org_scope: str = "*",
         risk_level: str = "*",
+        trust_signal: TrustSignalRecord | None = None,
+        trust_quarantine_verdict: QuarantineVerdict | None = None,
+        trust_now: datetime | str | None = None,
+        trust_half_life_days: float = 30.0,
+        trust_quarantine_threshold: float = 0.5,
     ) -> CapabilityPolicyVerdict:
         """Evaluate capability findings against the policy with DENY > AUDIT > ALLOW precedence."""
+        quarantine_verdict = _resolve_quarantine_verdict(
+            pack_id=pack_id,
+            org_scope=org_scope,
+            trust_signal=trust_signal,
+            trust_quarantine_verdict=trust_quarantine_verdict,
+            trust_now=trust_now,
+            trust_half_life_days=trust_half_life_days,
+            trust_quarantine_threshold=trust_quarantine_threshold,
+        )
+
         findings = _extract_findings(target)
         decisions: list[FindingDecision] = []
         audit_trail: list[AuditEntry] = []
@@ -480,6 +506,9 @@ class CapabilityPolicyEngine:
             if decisions
             else PolicyAction.ALLOW
         )
+        if quarantine_verdict is not None and quarantine_verdict.quarantined:
+            overall_verdict = PolicyAction.DENY
+            denied_reasons.append(quarantine_verdict.reason)
         allowed = overall_verdict != PolicyAction.DENY
 
         return CapabilityPolicyVerdict(
@@ -490,7 +519,76 @@ class CapabilityPolicyEngine:
             denied_reasons=tuple(denied_reasons),
             policy_digest=self._policy.digest,
             pack_id=pack_id,
+            quarantine_verdict=quarantine_verdict,
         )
+
+
+def _resolve_quarantine_verdict(
+    *,
+    pack_id: str,
+    org_scope: str,
+    trust_signal: TrustSignalRecord | None,
+    trust_quarantine_verdict: QuarantineVerdict | None,
+    trust_now: datetime | str | None,
+    trust_half_life_days: float,
+    trust_quarantine_threshold: float,
+) -> QuarantineVerdict | None:
+    verdict = trust_quarantine_verdict
+    if trust_signal is not None:
+        try:
+            verdict = evaluate_trust_decay_quarantine(
+                trust_signal,
+                now=trust_now,
+                half_life_days=trust_half_life_days,
+                quarantine_threshold=trust_quarantine_threshold,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return QuarantineVerdict(
+                pack_id=pack_id,
+                org_id=org_scope,
+                quarantined=True,
+                status="quarantined",
+                decayed_score=0.0,
+                threshold=float(trust_quarantine_threshold),
+                reason=f"Trust decay evaluation failed closed: {exc}",
+            )
+
+    if verdict is None:
+        return None
+
+    if pack_id and verdict.pack_id and verdict.pack_id != pack_id:
+        return QuarantineVerdict(
+            pack_id=pack_id,
+            org_id=org_scope,
+            quarantined=True,
+            status="quarantined",
+            decayed_score=0.0,
+            threshold=verdict.threshold,
+            reason=(
+                f"Quarantine verdict pack mismatch: expected '{pack_id}', "
+                f"got '{verdict.pack_id}'"
+            ),
+        )
+
+    if (
+        org_scope != "*"
+        and verdict.org_id
+        and verdict.org_id.lower() != org_scope.strip().lower()
+    ):
+        return QuarantineVerdict(
+            pack_id=pack_id or verdict.pack_id,
+            org_id=org_scope,
+            quarantined=True,
+            status="quarantined",
+            decayed_score=0.0,
+            threshold=verdict.threshold,
+            reason=(
+                f"Quarantine verdict org mismatch: expected '{org_scope}', "
+                f"got '{verdict.org_id}'"
+            ),
+        )
+
+    return verdict
 
 
 def evaluate_capability_policy(
@@ -500,6 +598,11 @@ def evaluate_capability_policy(
     pack_id: str = "",
     org_scope: str = "*",
     risk_level: str = "*",
+    trust_signal: TrustSignalRecord | None = None,
+    trust_quarantine_verdict: QuarantineVerdict | None = None,
+    trust_now: datetime | str | None = None,
+    trust_half_life_days: float = 30.0,
+    trust_quarantine_threshold: float = 0.5,
 ) -> CapabilityPolicyVerdict:
     """Convenience wrapper to evaluate *target* against *policy*."""
     return CapabilityPolicyEngine(policy).evaluate(
@@ -507,4 +610,9 @@ def evaluate_capability_policy(
         pack_id=pack_id,
         org_scope=org_scope,
         risk_level=risk_level,
+        trust_signal=trust_signal,
+        trust_quarantine_verdict=trust_quarantine_verdict,
+        trust_now=trust_now,
+        trust_half_life_days=trust_half_life_days,
+        trust_quarantine_threshold=trust_quarantine_threshold,
     )
