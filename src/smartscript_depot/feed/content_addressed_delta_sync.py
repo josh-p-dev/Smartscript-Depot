@@ -17,13 +17,26 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from smartscript_depot.mirror.delta_dedup_optimizer import (
+    DeduplicatedDeltaBundle,
+    DeltaDedupReceipt,
+    optimize_offline_delta_bundle,
+    reconstruct_from_dedup_bundle,
+)
+
 __all__ = [
     "DELTA_SYNC_SCHEMA_VERSION",
     "BlobDigestMismatchError",
+    "DeduplicatedDeltaBundle",
+    "DeltaDedupReceipt",
     "DeltaSyncPlan",
     "build_want_have_payload",
     "commit_verified_blobs",
     "compute_delta_sync_plan",
+    "optimize_delta_sync_bundle",
+    "optimize_offline_delta_bundle",
+    "reconstruct_delta_sync_bundle",
+    "reconstruct_from_dedup_bundle",
     "validate_sha384_hex",
     "verify_and_commit_blob",
 ]
@@ -233,3 +246,28 @@ def commit_verified_blobs(
         committed.append(target)
 
     return tuple(committed)
+
+
+def optimize_delta_sync_bundle(
+    packs: Mapping[str, Mapping[str, bytes]],
+    *,
+    local_digests: Mapping[str, str] | Iterable[str] = (),
+    generated_at_utc: str | None = None,
+) -> tuple[DeduplicatedDeltaBundle, DeltaDedupReceipt, DeltaSyncPlan]:
+    """Optimize packs into a deduplicated bundle and compute its delta sync plan."""
+    bundle, receipt = optimize_offline_delta_bundle(
+        packs,
+        generated_at_utc=generated_at_utc,
+    )
+    remote_digests = tuple(digest for digest, _ in bundle.blobs)
+    plan = compute_delta_sync_plan(local_digests, remote_digests)
+    return bundle, receipt, plan
+
+
+def reconstruct_delta_sync_bundle(
+    bundle: DeduplicatedDeltaBundle,
+) -> dict[str, dict[str, bytes]]:
+    """Reconstruct packs from a deduplicated bundle with SHA-384 digest validation."""
+    for digest, _ in bundle.blobs:
+        validate_sha384_hex(digest, field_name="bundle.blobs digest")
+    return reconstruct_from_dedup_bundle(bundle)
