@@ -20,6 +20,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from smartscript_depot.verification.provenance_crosschecker import (
+    ProvenanceCrossCheckInput,
+    ProvenanceCrossCheckReceipt,
+    crosscheck_offline_provenance,
+)
+
 CYCLONEDX_BOM_FORMAT = "CycloneDX"
 SLSA_PROVENANCE_PREDICATE_TYPES: frozenset[str] = frozenset(
     {
@@ -693,6 +699,54 @@ def verify_slsa_provenance(
     return tuple(findings), tuple(verified_subjects), predicate_type
 
 
+def crosscheck_sbom_provenance_bundle(
+    sbom: Mapping[str, Any] | Path | str | None,
+    provenance: Mapping[str, Any] | Path | str | None,
+    *,
+    pqc_dual_sig_envelope: Mapping[str, Any] | Any | None = None,
+    bundle_bytes: bytes | None = None,
+    bundle_sha384: str | None = None,
+    bundle_digest_alg: str = "SHA-384",
+    artifact_name: str | None = None,
+    expected_version: str | None = None,
+    ed25519_public_key: bytes | None = None,
+    slh_dsa_public_key: bytes | None = None,
+) -> ProvenanceCrossCheckReceipt:
+    """Run offline 4-layer provenance cross-check on SBOM, SLSA, bundle, and PQC dual-sig."""
+    sbom_data: Mapping[str, Any] | None = None
+    if sbom is not None:
+        sbom_data, _, _ = _load_json_mapping(
+            sbom,
+            missing_code="MISSING_SBOM_FILE",
+            json_code="INVALID_SBOM_JSON",
+            type_code="INVALID_SBOM_TYPE",
+            label="SBOM",
+        )
+    prov_data: Mapping[str, Any] | None = None
+    if provenance is not None:
+        prov_data, _, _ = _load_json_mapping(
+            provenance,
+            missing_code="MISSING_PROVENANCE_FILE",
+            json_code="INVALID_PROVENANCE_JSON",
+            type_code="INVALID_PROVENANCE_TYPE",
+            label="Provenance",
+        )
+    return crosscheck_offline_provenance(
+        ProvenanceCrossCheckInput(
+            slsa_provenance=prov_data,
+            cyclonedx_sbom=sbom_data,
+            pqc_dual_sig_envelope=pqc_dual_sig_envelope,
+            bundle_bytes=bundle_bytes,
+            bundle_sha384=bundle_sha384,
+            bundle_digest_alg=bundle_digest_alg,
+            artifact_name=artifact_name,
+            expected_version=expected_version,
+            ed25519_public_key=ed25519_public_key,
+            slh_dsa_public_key=slh_dsa_public_key,
+        )
+    )
+
+
 def verify_sbom_and_provenance(
     sbom: Mapping[str, Any] | Path | str,
     provenance: Mapping[str, Any] | Path | str,
@@ -701,6 +755,12 @@ def verify_sbom_and_provenance(
     artifact_bytes: Mapping[str, bytes] | None = None,
     expected_subjects: Mapping[str, bytes | str] | None = None,
     allow_external_deps: bool = False,
+    pqc_dual_sig_envelope: Mapping[str, Any] | Any | None = None,
+    bundle_bytes: bytes | None = None,
+    bundle_sha384: str | None = None,
+    artifact_name: str | None = None,
+    expected_version: str | None = None,
+    require_crosscheck: bool = False,
 ) -> SupplyChainVerificationReport:
     """Run both CycloneDX SBOM and SLSA provenance verification."""
     sbom_findings, verified_components = verify_cyclonedx_sbom(
@@ -715,7 +775,27 @@ def verify_sbom_and_provenance(
         artifacts_root=artifacts_root,
         artifact_bytes=artifact_bytes,
     )
-    all_findings = (*sbom_findings, *prov_findings)
+    crosscheck_findings: list[SupplyChainFinding] = []
+    if require_crosscheck or pqc_dual_sig_envelope is not None:
+        receipt = crosscheck_sbom_provenance_bundle(
+            sbom,
+            provenance,
+            pqc_dual_sig_envelope=pqc_dual_sig_envelope,
+            bundle_bytes=bundle_bytes,
+            bundle_sha384=bundle_sha384,
+            artifact_name=artifact_name,
+            expected_version=expected_version,
+        )
+        for mismatch in receipt.mismatches:
+            crosscheck_findings.append(
+                SupplyChainFinding(
+                    code=f"PROVENANCE_CROSSCHECK_{mismatch.code}",
+                    message=mismatch.message,
+                    component=mismatch.layer,
+                )
+            )
+
+    all_findings = (*sbom_findings, *prov_findings, *crosscheck_findings)
     bom_format = (
         CYCLONEDX_BOM_FORMAT
         if not any(f.code == "INVALID_BOM_FORMAT" for f in sbom_findings)
