@@ -9,10 +9,17 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import datetime
 from typing import Any
 
 from smartscript_depot.core.dependency_resolver import ConstraintClause, SemVer
+from smartscript_depot.registry.deprecation_advisory_engine import (
+    AdvisoryEvaluation,
+    DeprecationAdvisory,
+    evaluate_pack_advisories,
+    normalize_pack_uri,
+)
 
 _PARTIAL_VER_RE = re.compile(
     r"^(?P<major>0|[1-9]\d*)"
@@ -74,6 +81,14 @@ class SemVerConflictError(FederatedNamespaceError):
 
 class FederatedPackNotFoundError(FederatedNamespaceError):
     """Raised when a requested pack does not exist in the federated index."""
+
+
+class PackAdvisoryBlockedError(FederatedNamespaceError):
+    """Raised when a resolved pack is blocked by a deprecation, sunset, or yank advisory."""
+
+    def __init__(self, evaluation: AdvisoryEvaluation) -> None:
+        self.evaluation = evaluation
+        super().__init__(evaluation.message)
 
 
 @dataclass(frozen=True)
@@ -141,6 +156,7 @@ class ResolvedPack:
     semver: SemVer
     target: Any
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    advisory: AdvisoryEvaluation | None = None
 
 
 def _validate_segment(segment: str, label: str, raw_uri: str) -> str:
@@ -325,6 +341,8 @@ class FederatedNamespaceResolver:
         org_precedence: Sequence[str] = (),
         pinned_orgs: Iterable[str] | None = None,
         packs: Iterable[PackRecord] = (),
+        advisories: Iterable[DeprecationAdvisory] | Mapping[str, DeprecationAdvisory] = (),
+        enforce_advisories: bool = True,
     ) -> None:
         self.allowed_orgs: frozenset[str] | None = (
             frozenset(allowed_orgs) if allowed_orgs is not None else None
@@ -337,14 +355,35 @@ class FederatedNamespaceResolver:
             self.pinned_orgs: frozenset[str] = frozenset(pinned_orgs)
         else:
             self.pinned_orgs = frozenset(self.org_precedence)
+        self.enforce_advisories: bool = enforce_advisories
 
         # Indexed maps for O(1) lookup across 10K+ packs.
         self._by_fqn: dict[tuple[str, str, str], list[tuple[SemVer, PackRecord]]] = {}
         self._by_unscoped: dict[tuple[str, str], dict[str, list[tuple[SemVer, PackRecord]]]] = {}
         self._dirty_fqn: set[tuple[str, str, str]] = set()
+        self._advisories: dict[str, DeprecationAdvisory] = {}
 
         if packs:
             self.bulk_register(packs)
+        if advisories:
+            self.bulk_register_advisories(advisories)
+
+    def register_advisory(self, advisory: DeprecationAdvisory) -> None:
+        """Register a single lifecycle advisory keyed by normalized pack URI."""
+        self._advisories[normalize_pack_uri(advisory.pack_uri)] = advisory
+
+    def bulk_register_advisories(
+        self,
+        advisories: Iterable[DeprecationAdvisory] | Mapping[str, DeprecationAdvisory],
+    ) -> None:
+        """Register multiple lifecycle advisories."""
+        if isinstance(advisories, Mapping):
+            for key, adv in advisories.items():
+                self._advisories[normalize_pack_uri(key)] = adv
+                self._advisories[normalize_pack_uri(adv.pack_uri)] = adv
+        else:
+            for adv in advisories:
+                self.register_advisory(adv)
 
     def _check_org_allowed(self, org: str) -> None:
         if self.allowed_orgs is not None and org not in self.allowed_orgs:
@@ -484,12 +523,32 @@ class FederatedNamespaceResolver:
         )
         raise NamespaceShadowingError(msg, pack_key=pack_key, orgs=sorted_candidates)
 
+    def _apply_advisories(
+        self,
+        resolved: ResolvedPack,
+        *,
+        now: datetime | None,
+        enforce_advisories: bool | None,
+    ) -> ResolvedPack:
+        if not self._advisories:
+            return resolved
+        canonical_uri = f"depot://{resolved.org}/{resolved.namespace}/{resolved.pack}"
+        evaluation = evaluate_pack_advisories(canonical_uri, self._advisories, now=now)
+        should_enforce = (
+            self.enforce_advisories if enforce_advisories is None else enforce_advisories
+        )
+        if should_enforce and not evaluation.allowed:
+            raise PackAdvisoryBlockedError(evaluation)
+        return replace(resolved, advisory=evaluation)
+
     def resolve(
         self,
         uri: str,
         *,
         extra_constraints: Sequence[str] = (),
         allow_external_override: bool = False,
+        now: datetime | None = None,
+        enforce_advisories: bool | None = None,
     ) -> ResolvedPack:
         """Resolve a federated or single-org ``depot://`` URI fail-closed."""
         parsed = parse_depot_uri(uri)
@@ -502,22 +561,40 @@ class FederatedNamespaceResolver:
             if not allow_external_override:
                 self._check_shadowing(parsed.org, unscoped, parsed.unscoped_key)
             fqn = (parsed.org, parsed.namespace, parsed.pack)
-            return self._select_version(parsed.canonical_key, fqn, raw_constraints, clauses, uri)
+            resolved = self._select_version(
+                parsed.canonical_key, fqn, raw_constraints, clauses, uri
+            )
+            return self._apply_advisories(
+                resolved, now=now, enforce_advisories=enforce_advisories
+            )
 
         unscoped = (parsed.namespace, parsed.pack)
         chosen_org = self._select_org_for_unscoped(unscoped, parsed.unscoped_key)
         fqn = (chosen_org, parsed.namespace, parsed.pack)
-        return self._select_version(
+        resolved = self._select_version(
             f"{chosen_org}/{parsed.unscoped_key}",
             fqn,
             raw_constraints,
             clauses,
             uri,
         )
+        return self._apply_advisories(resolved, now=now, enforce_advisories=enforce_advisories)
 
-    def resolve_constraints(self, uri: str, constraints: Sequence[str]) -> ResolvedPack:
+    def resolve_constraints(
+        self,
+        uri: str,
+        constraints: Sequence[str],
+        *,
+        now: datetime | None = None,
+        enforce_advisories: bool | None = None,
+    ) -> ResolvedPack:
         """Resolve *uri* against all supplied SemVer constraints simultaneously."""
-        return self.resolve(uri, extra_constraints=constraints)
+        return self.resolve(
+            uri,
+            extra_constraints=constraints,
+            now=now,
+            enforce_advisories=enforce_advisories,
+        )
 
     def __len__(self) -> int:
         return sum(len(entries) for entries in self._by_fqn.values())
