@@ -18,12 +18,22 @@ from smartscript_depot.core.effects import (
     normalize_effect_row,
     order_effects,
 )
+from smartscript_depot.verification.sandbox_isolation_verifier import (
+    IsolationVerificationReceipt,
+    IsolationViolation,
+    SandboxIsolationProfile,
+    verify_sandbox_isolation,
+)
 
 __all__ = [
     "CapabilityViolation",
+    "IsolationVerificationReceipt",
+    "IsolationViolation",
     "SandboxCapabilityResult",
+    "SandboxIsolationProfile",
     "analyze_pack_capabilities",
     "analyze_python_source",
+    "verify_sandbox_isolation",
 ]
 
 _INLINE_CODE_KEYS: tuple[str, ...] = ("code", "source", "python_source")
