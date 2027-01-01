@@ -9,7 +9,8 @@ isolation using strictly Python 3.11+ standard library modules.
 from __future__ import annotations
 
 import math
-from collections.abc import MutableMapping
+import threading
+from collections.abc import Mapping, MutableMapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -107,6 +108,30 @@ def _compute_exponential_backoff(base_seconds: float, consecutive_429s: int) -> 
     except OverflowError:
         return math.inf
     return delay if math.isfinite(delay) else base_seconds
+
+
+def extract_retry_after_header(
+    headers: Mapping[str, Any] | None,
+) -> str | None:
+    """Extract ``Retry-After`` case-insensitively from HTTP headers."""
+    if headers is None:
+        return None
+    if isinstance(headers, Mapping):
+        for key, value in headers.items():
+            if isinstance(key, str) and key.lower() == "retry-after":
+                if value is None or isinstance(value, bool):
+                    return None
+                return str(value)
+        return None
+    getter = getattr(headers, "get", None)
+    if callable(getter):
+        value = getter("Retry-After")
+        if value is None:
+            value = getter("retry-after")
+        if value is None or isinstance(value, bool):
+            return None
+        return str(value)
+    return None
 
 
 def parse_retry_after_header(
@@ -435,7 +460,7 @@ def evaluate_mirror_backpressure(
 
 
 class MirrorBackpressureController:
-    """Stateful controller isolating quota windows across ``(tenant_id, mirror_id)``."""
+    """Stateful, thread-safe controller isolating quota windows across ``(tenant_id, mirror_id)``."""
 
     def __init__(
         self,
@@ -447,6 +472,7 @@ class MirrorBackpressureController:
         base_backoff_seconds: float = DEFAULT_BASE_BACKOFF_SECONDS,
         high_latency_threshold_ms: float = DEFAULT_HIGH_LATENCY_THRESHOLD_MS,
     ) -> None:
+        self._lock = threading.RLock()
         self._windows: dict[tuple[str, str], TenantQuotaWindow] = {}
         self.initial_rate = initial_rate
         self.additive_increase = additive_increase
@@ -459,6 +485,18 @@ class MirrorBackpressureController:
     def windows(self) -> dict[tuple[str, str], TenantQuotaWindow]:
         return self._windows
 
+    def snapshot_window(
+        self,
+        tenant_id: str,
+        mirror_id: str,
+    ) -> TenantQuotaWindow | None:
+        """Return a thread-safe copy of the quota window for ``(tenant_id, mirror_id)``."""
+        with self._lock:
+            window = self._windows.get((tenant_id, mirror_id))
+            if window is None:
+                return None
+            return TenantQuotaWindow(**window.to_dict())
+
     def evaluate(
         self,
         tenant_id: str,
@@ -470,21 +508,44 @@ class MirrorBackpressureController:
         timed_out: bool = False,
         now_epoch: float | None = None,
     ) -> BackpressureDecision:
-        return evaluate_mirror_backpressure(
+        with self._lock:
+            return evaluate_mirror_backpressure(
+                tenant_id,
+                mirror_id,
+                self._windows,
+                status_code=status_code,
+                retry_after=retry_after,
+                latency_ms=latency_ms,
+                timed_out=timed_out,
+                now_epoch=now_epoch,
+                initial_rate=self.initial_rate,
+                additive_increase=self.additive_increase,
+                decrease_factor=self.decrease_factor,
+                min_rate=self.min_rate,
+                base_backoff_seconds=self.base_backoff_seconds,
+                high_latency_threshold_ms=self.high_latency_threshold_ms,
+            )
+
+    def evaluate_http_response(
+        self,
+        tenant_id: str,
+        mirror_id: str,
+        status_code: int | None,
+        headers: Mapping[str, Any] | None = None,
+        latency_ms: float | None = None,
+        timed_out: bool = False,
+        now_epoch: float | None = None,
+    ) -> BackpressureDecision:
+        """Extract ``Retry-After`` from HTTP headers and evaluate backpressure."""
+        retry_after = extract_retry_after_header(headers)
+        return self.evaluate(
             tenant_id,
             mirror_id,
-            self._windows,
             status_code=status_code,
             retry_after=retry_after,
             latency_ms=latency_ms,
             timed_out=timed_out,
             now_epoch=now_epoch,
-            initial_rate=self.initial_rate,
-            additive_increase=self.additive_increase,
-            decrease_factor=self.decrease_factor,
-            min_rate=self.min_rate,
-            base_backoff_seconds=self.base_backoff_seconds,
-            high_latency_threshold_ms=self.high_latency_threshold_ms,
         )
 
 
@@ -502,5 +563,6 @@ __all__ = [
     "MirrorBackpressureController",
     "TenantQuotaWindow",
     "evaluate_mirror_backpressure",
+    "extract_retry_after_header",
     "parse_retry_after_header",
 ]
