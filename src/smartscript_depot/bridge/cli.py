@@ -83,6 +83,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Cassette mode: record, replay (strict offline), or auto (default).",
     )
+    run_p.add_argument(
+        "--offline",
+        action="store_true",
+        help="Run offline without attaching a live CapabilityRouter.",
+    )
     run_p.add_argument("--json", action="store_true", help="Emit JSON output.")
 
     new_p = sub.add_parser("new", help="Scaffold a new smartscript.v2.1 pack file.")
@@ -586,20 +591,33 @@ def _execute_with_optional_cassette(
 
     adapter: _CassetteRouterAdapter | None = None
     if args.cassette:
+        is_offline = bool(getattr(args, "offline", False))
         harness = CassetteHarness(
             args.cassette,
             mode=args.cassette_mode,
             miss_policy="strict",
         )
-        base_router = None if args.cassette_mode == "replay" else _try_default_router()
-        adapter = _CassetteRouterAdapter(
-            harness,
-            base_router=base_router,
-            cassette_path=str(args.cassette),
-        )
-        executor = DagExecutor(registry=registry, router=adapter)
+        if args.cassette_mode == "replay":
+            base_router = None
+            adapter = _CassetteRouterAdapter(
+                harness,
+                base_router=base_router,
+                cassette_path=str(args.cassette),
+            )
+            executor = DagExecutor(registry=registry, router=adapter, offline=True)
+        else:
+            base_router = None if is_offline else _try_default_router()
+            adapter = _CassetteRouterAdapter(
+                harness,
+                base_router=base_router,
+                cassette_path=str(args.cassette),
+            )
+            executor = DagExecutor(registry=registry, router=adapter, offline=is_offline)
+    elif getattr(args, "offline", False):
+        executor = DagExecutor(registry=registry, offline=True)
     else:
-        executor = DagExecutor(registry=registry)
+        default_router = _try_default_router()
+        executor = DagExecutor(registry=registry, router=default_router, offline=False)
 
     try:
         receipt = executor.execute(args.target, context=ctx)
@@ -813,8 +831,14 @@ def _format_doctor_pack_dirs(pack_dirs: list[Any]) -> list[str]:
 def _format_doctor_report(report: dict[str, Any]) -> str:
     """Render a doctor report dict into clean, grouped human-readable sections."""
     status_label = "OK" if report.get("ok") else "ISSUES FOUND"
-    mode = "live" if report.get("live") else str(report.get("mode") or "offline")
-    lines: list[str] = [f"SmartScript Depot Doctor: {status_label} (mode: {mode})"]
+    if report.get("live"):
+        banner = f"SmartScript Depot Doctor: {status_label} (mode: live_probed)"
+    else:
+        banner = (
+            f"SmartScript Depot Doctor: {status_label} "
+            "(mode: config_only (use --live to probe endpoints))"
+        )
+    lines: list[str] = [banner]
 
     providers = report.get("providers")
     if isinstance(providers, dict):
@@ -825,8 +849,19 @@ def _format_doctor_report(report: dict[str, Any]) -> str:
         lines.extend(_format_doctor_abilities(abilities))
 
     pack_dirs = report.get("pack_dirs")
+    active_pack_line: str | None = None
+    if "active_pack_count" in report:
+        total = report.get("active_pack_count", 0)
+        builtin = report.get("builtin_pack_count", 0)
+        plugin = report.get("plugin_pack_count", 0)
+        active_pack_line = f"Active Packs: {total} (built-in: {builtin}, plugin: {plugin})"
+
     if isinstance(pack_dirs, list):
         lines.extend(_format_doctor_pack_dirs(pack_dirs))
+        if active_pack_line is not None:
+            lines.append(active_pack_line)
+    elif active_pack_line is not None:
+        lines.extend(["", active_pack_line])
 
     warnings = report.get("warnings")
     if isinstance(warnings, list):
@@ -834,8 +869,16 @@ def _format_doctor_report(report: dict[str, Any]) -> str:
         lines.extend([f"  - {w}" for w in warnings] if warnings else ["  (none)"])
 
     if not any(isinstance(report.get(k), (dict, list)) for k in ("providers", "abilities", "pack_dirs")):
+        excluded = {
+            "ok",
+            "mode",
+            "live",
+            "active_pack_count",
+            "builtin_pack_count",
+            "plugin_pack_count",
+        }
         for key, value in report.items():
-            if key not in ("ok", "mode", "live"):
+            if key not in excluded:
                 lines.append(f"  {key}: {value}")
 
     return "\n".join(lines)
@@ -851,6 +894,28 @@ def _cmd_doctor(args: argparse.Namespace, registry: PackRegistry) -> int:
             report = run_doctor()
     except ImportError:
         report = _local_doctor(registry)
+
+    report = dict(report)
+    is_live = bool(report.get("live"))
+    try:
+        from smartscript_depot.config.loader import (  # type: ignore[import-not-found]
+            doctor_mode_label,
+            summarize_active_packs,
+        )
+
+        report["mode"] = doctor_mode_label(is_live, human=False)
+        pack_summary = summarize_active_packs(registry)
+    except ImportError:
+        report["mode"] = "live_probed" if is_live else "config_only"
+        packs = registry.list_packs()
+        total = len(packs)
+        pack_summary = {
+            "active_pack_count": total,
+            "builtin_pack_count": total,
+            "plugin_pack_count": 0,
+        }
+    report.update(pack_summary)
+
     if args.json:
         _emit(report, as_json=True)
     else:

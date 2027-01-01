@@ -423,6 +423,39 @@ def _is_known_provider(
     return False
 
 
+def doctor_mode_label(live: bool, *, human: bool = False) -> str:
+    """Return a mode label describing whether doctor performed live probes."""
+    if live:
+        return "live_probed"
+    if human:
+        return "config_only (use --live to probe endpoints)"
+    return "config_only"
+
+
+def summarize_active_packs(registry: Any | None = None) -> dict[str, int]:
+    """Summarize active builtin vs plugin pack counts from a PackRegistry."""
+    from smartscript_depot.core.registry import _DEFAULT_PACKS_DIR, PackRegistry
+
+    reg = registry if registry is not None else PackRegistry()
+    packs = reg.list_packs()
+    default_root = _DEFAULT_PACKS_DIR.resolve()
+    builtin = 0
+    for entry in packs:
+        if not isinstance(entry, dict):
+            continue
+        raw_path = entry.get("path")
+        if not raw_path:
+            continue
+        if Path(raw_path).resolve().is_relative_to(default_root):
+            builtin += 1
+    total = len(packs)
+    return {
+        "active_pack_count": total,
+        "builtin_pack_count": builtin,
+        "plugin_pack_count": total - builtin,
+    }
+
+
 def run_doctor(
     config: DepotConfig | None = None,
     live: bool = False,
