@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +15,13 @@ from smartscript_depot.constitution.kernel import (
     detect_prompt_injection,
 )
 from smartscript_depot.core.algebra import AlgebraicResult, Comb, ExecContext, compile_expr
-from smartscript_depot.core.dag import DagNode, NestedUseCycleError
+from smartscript_depot.core.dag import DagManifest, DagNode, NestedUseCycleError
+from smartscript_depot.core.dependency_resolver import (
+    PackSpec,
+    ResolutionResult,
+    pack_spec_from_manifest,
+    resolve_dependencies,
+)
 from smartscript_depot.core.registry import PackNotFoundError
 from smartscript_depot.native.blood_bridge import BloodS0Accelerator
 
@@ -340,6 +346,19 @@ class StepRefResolver:
         """Resolve *ref* without execution context, returning *default* if unresolved."""
         resolved = self.resolve(ref)
         return default if resolved is None else resolved
+
+    def resolve_dependencies(
+        self,
+        packs: Sequence[PackSpec | DagManifest],
+        *,
+        roots: Mapping[str, str] | Sequence[str] | None = None,
+    ) -> ResolutionResult:
+        """Resolve SemVer pack dependencies deterministically, failing closed on cycles/conflicts."""
+        specs = [
+            pack if isinstance(pack, PackSpec) else pack_spec_from_manifest(pack)
+            for pack in packs
+        ]
+        return resolve_dependencies(specs, roots=roots)
 
     def resolve(
         self,
