@@ -9,9 +9,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -393,6 +395,62 @@ def _validate_argv(
     return validated
 
 
+_ELLIPSIS = "..."
+
+
+def _summarize_stdout(stdout: str, *, max_chars: int = 240) -> str:
+    """Normalize whitespace in *stdout* and truncate cleanly to *max_chars*."""
+    normalized = " ".join(stdout.split())
+    if not normalized or max_chars <= 0:
+        return ""
+    if len(normalized) <= max_chars:
+        return normalized
+    if max_chars <= len(_ELLIPSIS):
+        return normalized[:max_chars]
+    cutoff = max_chars - len(_ELLIPSIS)
+    return f"{normalized[:cutoff].rstrip()}{_ELLIPSIS}"
+
+
+def render_harness_argv(
+    base_argv: list[str] | tuple[str, ...],
+    prompt: str,
+    *,
+    model: str | None = None,
+    extra_args: list[str] | tuple[str, ...] | None = None,
+) -> tuple[list[str], str | None]:
+    """Render a harness CLI argv and optional stdin prompt without shell splitting."""
+    validated_base = _validate_argv(base_argv, allow_empty=False, name="base_argv")
+    scrubbed_prompt = scrub_secrets(prompt)
+    scrubbed_extra = (
+        [
+            scrub_secrets(item)
+            for item in _validate_argv(extra_args, allow_empty=True, name="extra_args")
+        ]
+        if extra_args is not None
+        else []
+    )
+    scrubbed_model = scrub_secrets(model) if model is not None else None
+
+    if any("{prompt}" in item or "{model}" in item for item in validated_base):
+        cmd = [
+            item.replace("{prompt}", scrubbed_prompt).replace(
+                "{model}", scrubbed_model or ""
+            )
+            for item in validated_base
+        ]
+        cmd.extend(scrubbed_extra)
+        return (cmd, None)
+
+    if len(validated_base) == 1:
+        exe_name = Path(validated_base[0]).name.lower()
+        if exe_name in {"codex", "codex.exe", "codex.cmd"}:
+            return ([validated_base[0], "exec", scrubbed_prompt, *scrubbed_extra], None)
+        if exe_name in {"gemini", "gemini.exe", "gemini.cmd"}:
+            return ([validated_base[0], "-p", scrubbed_prompt, *scrubbed_extra], None)
+
+    return ([*validated_base, *scrubbed_extra], scrubbed_prompt)
+
+
 class ProcessInvokeClient:
     """Safe subprocess invocation client (shell=False always)."""
 
@@ -454,8 +512,16 @@ class ProcessInvokeClient:
         if sys.platform == "win32":
             run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
+        exec_cmd = cmd
+        if self._runner is None and not Path(cmd[0]).is_file():
+            resolved = shutil.which(cmd[0])
+            if resolved:
+                exec_cmd = [resolved, *cmd[1:]]
+
         run_fn = self._runner if self._runner is not None else subprocess.run
-        proc = run_fn(cmd, **run_kwargs)
+        t0 = time.perf_counter()
+        proc = run_fn(exec_cmd, **run_kwargs)
+        wall_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
         returncode = int(proc.returncode)
         stdout = (
@@ -474,6 +540,9 @@ class ProcessInvokeClient:
         result: dict[str, Any] = {
             "ok": returncode == 0,
             "returncode": returncode,
+            "exit_code": returncode,
+            "wall_ms": wall_ms,
+            "stdout_summary": _summarize_stdout(stdout),
             "stdout": stdout,
             "stderr": stderr,
             "argv": cmd,

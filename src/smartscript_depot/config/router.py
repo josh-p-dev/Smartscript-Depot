@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import time
 from typing import Any, Literal
 
 from .loader import load_config
@@ -10,6 +12,8 @@ from .providers import (
     LocalOpenAICompatClient,
     OpenRouterClient,
     ProcessInvokeClient,
+    _summarize_stdout,
+    render_harness_argv,
 )
 from .schema import AbilityConfig, AbilityNeed, DepotConfig, ProviderConfig, ResolvedRoute
 from .secrets import scrub_secrets
@@ -112,11 +116,47 @@ def _is_http_unavailable(resp: Any) -> bool:
 
 def _is_provider_local(provider: ProviderConfig) -> bool:
     if provider.kind == "process":
-        return not bool(provider.extra.get("remote", False))
+        if bool(provider.extra.get("remote", False)):
+            return False
+        return bool(provider.local)
     return bool(
         provider.local
         or provider.kind in ("local_openai", "local_audio", "local_exact")
     )
+
+
+def _validate_argv_entries(entries: list[Any] | tuple[Any, ...]) -> list[str]:
+    result: list[str] = []
+    for entry in entries:
+        if not isinstance(entry, str) or not entry.strip():
+            msg = "provider argv/command entries must be non-empty strings"
+            raise ValueError(msg)
+        result.append(entry)
+    return result
+
+
+def _resolve_provider_argv(provider: ProviderConfig) -> list[str]:
+    if provider.argv:
+        return _validate_argv_entries(provider.argv)
+    raw = provider.extra.get("command")
+    if raw is None:
+        raw = provider.extra.get("argv")
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple)):
+        msg = "provider argv/command must be a list or tuple of non-empty strings"
+        raise ValueError(msg)  # noqa: TRY004
+    if not raw:
+        return []
+    return _validate_argv_entries(raw)
+
+
+def _coerce_stream_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return str(value)
 
 
 def _compatible_local_kinds(kind: str) -> tuple[str, ...]:
@@ -195,7 +235,11 @@ class CapabilityRouter:
         self.local_openai_client = (
             local_openai_client or self._build_local_openai_client()
         )
-        self.process_client = process_client
+        self.process_client = (
+            process_client
+            if process_client is not None
+            else self._build_process_client()
+        )
 
     def _get_provider(self, name: str) -> ProviderConfig | None:
         provider = self.config.providers.get(name)
@@ -244,6 +288,16 @@ class CapabilityRouter:
         return LocalOpenAICompatClient(
             base_url=prov.base_url or "http://127.0.0.1:11434/v1",
             api_key_env=prov.api_key_env,
+        )
+
+    def _build_process_client(self) -> ProcessInvokeClient | None:
+        primary_prov = self._find_provider_by_kind("process")
+        if primary_prov is None:
+            return None
+        primary_argv = _resolve_provider_argv(primary_prov)
+        return ProcessInvokeClient(
+            argv=primary_argv or None,
+            timeout_s=primary_prov.timeout_s,
         )
 
     def _find_fallback_route(
@@ -472,12 +526,13 @@ class CapabilityRouter:
                 f"{route.provider.name!r} with kind {route.provider.kind!r}, "
                 "expected 'process'"
             )
+        base_argv = _resolve_provider_argv(route.provider)
         client = self.process_client or ProcessInvokeClient(
-            argv=route.provider.argv,
+            argv=base_argv or None,
             timeout_s=route.provider.timeout_s,
         )
         result = client.invoke(
-            argv=route.provider.argv or None,
+            argv=base_argv or None,
             stdin_text=stdin_text,
             extra_args=extra_args,
             timeout_s=timeout_s,
@@ -494,6 +549,185 @@ class CapabilityRouter:
                 "reason": route.reason,
             },
         }
+
+    def invoke_harness(
+        self,
+        prompt: str,
+        *,
+        need: AbilityNeed | str = "s2_5_harness",
+        model: str | None = None,
+        extra_args: list[str] | None = None,
+        timeout_s: float | None = None,
+        env: dict[str, str] | None = None,
+        cwd: str | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        route = self.resolve(need)
+        if route.provider.kind != "process":
+            raise RoutingError(
+                f"Ability {route.ability.name!r} resolved to provider "
+                f"{route.provider.name!r} with kind {route.provider.kind!r}, "
+                "expected 'process'"
+            )
+        base_argv = _resolve_provider_argv(route.provider)
+        if not base_argv:
+            raise RoutingError(
+                f"Process provider {route.provider.name!r} has no configured argv"
+            )
+        cmd, stdin_text = render_harness_argv(
+            base_argv,
+            prompt,
+            model=model or route.model,
+            extra_args=extra_args,
+        )
+        route_meta = {
+            "ability": route.ability.name,
+            "provider": route.provider.name,
+            "model": route.model,
+            "is_local": route.is_local,
+            "reason": route.reason,
+        }
+        if dry_run:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "provenance": "s2_5_harness_dry_run",
+                "harness": route.provider.name,
+                "argv": cmd,
+                "exit_code": 0,
+                "returncode": 0,
+                "wall_ms": 0.0,
+                "stdout": "",
+                "stderr": "",
+                "stdout_summary": "",
+                "route": route_meta,
+            }
+
+        client = (
+            self.process_client
+            if self.process_client is not None
+            else ProcessInvokeClient(
+                argv=base_argv,
+                timeout_s=route.provider.timeout_s,
+            )
+        )
+        effective_timeout = (
+            timeout_s if timeout_s is not None else route.provider.timeout_s
+        )
+        t0 = time.perf_counter()
+        try:
+            result = client.invoke(
+                argv=cmd,
+                stdin_text=stdin_text,
+                timeout_s=effective_timeout,
+                env=env,
+                cwd=cwd,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            timed_out = isinstance(exc, subprocess.TimeoutExpired)
+            exit_code = 124 if timed_out else 127
+            raw_stdout = _coerce_stream_text(exc.stdout) if timed_out else ""
+            raw_stderr = _coerce_stream_text(exc.stderr) if timed_out else ""
+            scrubbed_stdout = scrub_secrets(raw_stdout)
+            scrubbed_stderr = scrub_secrets(raw_stderr)
+            return {
+                "ok": False,
+                "verdict": "INTELLIGENCE_UNAVAILABLE",
+                "provenance": "intelligence_unavailable",
+                "harness": route.provider.name,
+                "exit_code": exit_code,
+                "returncode": exit_code,
+                "timed_out": timed_out,
+                "wall_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+                "stdout": scrubbed_stdout,
+                "stderr": scrubbed_stderr,
+                "stdout_summary": _summarize_stdout(scrubbed_stdout),
+                "argv": cmd,
+                "error": scrub_secrets(str(exc)),
+                "route": route_meta,
+            }
+
+        wall_ms = result.get("wall_ms", round((time.perf_counter() - t0) * 1000.0, 3))
+        rc = int(result.get("returncode", result.get("exit_code", 0)))
+        stdout = str(result.get("stdout", ""))
+        stderr = str(result.get("stderr", ""))
+        stdout_summary = result.get("stdout_summary", _summarize_stdout(stdout))
+        if rc == 0:
+            payload: dict[str, Any] = {
+                "ok": True,
+                "verdict": "ALIGNED",
+                "provenance": "s2_5_harness_live",
+                "harness": route.provider.name,
+                "exit_code": 0,
+                "returncode": 0,
+                "wall_ms": wall_ms,
+                "stdout": stdout,
+                "stderr": stderr,
+                "stdout_summary": stdout_summary,
+                "argv": result["argv"],
+                "route": route_meta,
+            }
+            if "json" in result:
+                payload["json"] = result["json"]
+            return payload
+
+        return {
+            "ok": False,
+            "verdict": "INTELLIGENCE_UNAVAILABLE",
+            "provenance": "intelligence_unavailable",
+            "harness": route.provider.name,
+            "exit_code": rc,
+            "returncode": rc,
+            "wall_ms": wall_ms,
+            "stdout": stdout,
+            "stderr": stderr,
+            "stdout_summary": stdout_summary,
+            "argv": result["argv"],
+            "error": scrub_secrets(stderr or f"Harness exited with code {rc}"),
+            "route": route_meta,
+        }
+
+    def harness_s2_5(
+        self,
+        *,
+        step: Any,
+        context: dict[str, Any],
+        step_outputs: dict[str, Any],
+    ) -> dict[str, Any]:
+        step_id, step_kind, params = _extract_step_parts(step)
+        prompt_val = params.get("prompt")
+        prompt = (
+            str(prompt_val)
+            if prompt_val
+            else (
+                f"Step {step_id} ({step_kind}): "
+                f"context={context!r} outputs={step_outputs!r}"
+            )
+        )
+        need = params.get("need") or params.get("ability") or "s2_5_harness"
+        model = params.get("model")
+        dry_run = bool(params.get("dry_run", False))
+        timeout_s = params.get("timeout_s")
+        extra_args = params.get("extra_args")
+        try:
+            result = self.invoke_harness(
+                prompt,
+                need=need,
+                model=model,
+                extra_args=extra_args,
+                timeout_s=timeout_s,
+                dry_run=dry_run,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "ok": False,
+                "verdict": "INTELLIGENCE_UNAVAILABLE",
+                "provenance": "intelligence_unavailable",
+                "error": scrub_secrets(str(exc)),
+                "step_id": step_id,
+                "raw": {},
+            }
+        return {**result, "step_id": step_id}
 
     def invoke_s2(
         self,
@@ -532,9 +766,14 @@ class CapabilityRouter:
             )
             response = http_client.chat(route.model, messages, **extra)
         elif route.provider.kind == "process":
-            proc_client = self.process_client or ProcessInvokeClient(
-                argv=route.provider.argv,
-                timeout_s=route.provider.timeout_s,
+            base_argv = _resolve_provider_argv(route.provider)
+            proc_client = (
+                self.process_client
+                if self.process_client is not None
+                else ProcessInvokeClient(
+                    argv=base_argv or None,
+                    timeout_s=route.provider.timeout_s,
+                )
             )
             response = proc_client.chat(route.model, messages, **extra)
         elif route.provider.kind == "openrouter":
