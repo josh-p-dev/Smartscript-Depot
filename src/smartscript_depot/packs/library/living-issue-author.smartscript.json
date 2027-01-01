@@ -1,0 +1,263 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "schema_version": "smartscript.v2.1",
+  "id": "library/living-issue-author",
+  "extends": "depot://bases/3gear-core",
+  "uri": "depot://library/living-issue-author",
+  "name": "Living Issue Author",
+  "version": "1.0.0",
+  "description": "3-gear living-doc spec author for Epics, Issues, and Sub-Issues with fail-closed airlock scrubbing, strictly grounded repo citations, and honest offline S0 scaffolding.",
+  "maturity": {
+    "stage": 0,
+    "provenance": "s0_deterministic",
+    "fallback_ref": "depot://library/living-issue-author",
+    "effect_row": [
+      "read_only"
+    ],
+    "usage_count": 0,
+    "reason": "Deterministic S0 6-section living-doc scaffolding with airlock redaction and optional S1/S2 escalation"
+  },
+  "effect_row": [
+    "read_only"
+  ],
+  "expr": {
+    "op": "pipe",
+    "label": "living_issue_author_pipeline",
+    "steps": [
+      {
+        "op": "fence",
+        "mode": "airlock",
+        "label": "airlock_raw_notes",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ],
+        "body": {
+          "op": "ref",
+          "ref": "living_issue_author:scaffold_sections_s0",
+          "label": "scaffold_sections_s0",
+          "stage": "S0",
+          "effect_row": [
+            "read_only"
+          ]
+        }
+      },
+      {
+        "op": "fanout",
+        "label": "ground_and_evaluate",
+        "branches": [
+          {
+            "op": "ref",
+            "ref": "living_issue_author:extract_grounded_citations",
+            "label": "extract_grounded_citations",
+            "stage": "S0",
+            "effect_row": [
+              "read_only"
+            ]
+          },
+          {
+            "op": "ref",
+            "ref": "living_issue_author:score_completeness",
+            "label": "score_completeness_s1_s2",
+            "stage": "S1",
+            "fallback_ref": "depot://library/living-issue-author",
+            "effect_row": [
+              "read_only"
+            ]
+          }
+        ]
+      },
+      {
+        "op": "store",
+        "label": "receipt_store",
+        "key": "living_issue_author:last_spec",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ]
+      }
+    ]
+  },
+  "abilities": [
+    "s0_local",
+    "s1_gate",
+    "s2_fast"
+  ],
+  "gears": {
+    "s0": {
+      "ability": "s0_local",
+      "purpose": "Airlock-scrub secrets and local host paths, scaffold all 6 mandatory living-doc sections, ground citations strictly in supplied repo_context, and emit accurate needs_enrichment.",
+      "max_latency_ms": 20,
+      "steps": [
+        "scrub_secrets_and_local_paths_airlock",
+        "normalize_grounded_repo_context",
+        "scaffold_six_mandatory_sections",
+        "compute_missing_sections_and_enrichment"
+      ],
+      "fallback_behavior": "emit_s0_deterministic_with_needs_enrichment"
+    },
+    "s1": {
+      "ability": "s1_gate",
+      "purpose": "Score section completeness and detect hollow phrasing, missing user story, or missing invariants to decide whether S2 synthesis is required.",
+      "max_latency_ms": 180,
+      "confidence_threshold": 0.8,
+      "escalation_triggers": [
+        "hollow_section_detected",
+        "missing_user_story_or_invariants",
+        "completeness_below_threshold"
+      ]
+    },
+    "s2": {
+      "ability": "s2_fast",
+      "purpose": "Synthesize grounded prose for missing or hollow sections citing only supplied repo_context files and facts.",
+      "max_latency_ms": 1800,
+      "rules": [
+        "cite_only_supplied_repo_context_files",
+        "never_echo_redacted_secrets",
+        "fill_only_missing_or_hollow_sections"
+      ]
+    }
+  },
+  "input_schema": {
+    "type": "object",
+    "required": [
+      "title"
+    ],
+    "properties": {
+      "title": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Concise title for the epic, issue, or sub-issue."
+      },
+      "raw_notes": {
+        "type": "string",
+        "description": "Raw human or agent notes to scaffold into a living-doc spec."
+      },
+      "repo_context": {
+        "type": [
+          "object",
+          "array"
+        ],
+        "description": "Supplied repository file paths and optional summaries for strict citation grounding."
+      },
+      "kind": {
+        "type": "string",
+        "enum": [
+          "epic",
+          "issue",
+          "sub_issue"
+        ],
+        "default": "issue"
+      },
+      "owned_globs": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  "output_schema": {
+    "type": "object",
+    "required": [
+      "title",
+      "kind",
+      "markdown",
+      "sections",
+      "missing_sections",
+      "needs_enrichment",
+      "gear_used",
+      "provenance",
+      "s1_status",
+      "s2_status",
+      "airlock"
+    ],
+    "properties": {
+      "title": {
+        "type": "string"
+      },
+      "kind": {
+        "type": "string",
+        "enum": [
+          "epic",
+          "issue",
+          "sub_issue"
+        ]
+      },
+      "markdown": {
+        "type": "string"
+      },
+      "sections": {
+        "type": "array"
+      },
+      "grounded_files": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "ungrounded_paths_ignored": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "missing_sections": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "needs_enrichment": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "gear_used": {
+        "type": "string",
+        "enum": [
+          "s0_deterministic",
+          "s1_gate",
+          "s2_fast"
+        ]
+      },
+      "provenance": {
+        "type": "string",
+        "enum": [
+          "s0_deterministic",
+          "s1_gate",
+          "s2_fast"
+        ]
+      },
+      "s1_status": {
+        "type": "string",
+        "enum": [
+          "skipped_no_key",
+          "evaluated",
+          "error"
+        ]
+      },
+      "s2_status": {
+        "type": "string",
+        "enum": [
+          "skipped_no_key",
+          "completed",
+          "not_needed",
+          "error"
+        ]
+      },
+      "airlock": {
+        "type": "object"
+      }
+    }
+  },
+  "tags": [
+    "library",
+    "issues",
+    "living-doc",
+    "spec-author",
+    "airlock",
+    "3gear"
+  ]
+}
