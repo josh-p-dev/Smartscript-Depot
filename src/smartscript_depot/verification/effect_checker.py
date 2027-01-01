@@ -31,6 +31,12 @@ from smartscript_depot.security.capability_policy_engine import (
     PolicyAction,
     evaluate_capability_policy,
 )
+from smartscript_depot.security.org_admission_controller import (
+    OrgAdmissionDecision,
+    OrgAdmissionPolicy,
+    PackAdmissionRequest,
+    evaluate_org_admission,
+)
 from smartscript_depot.verification.sandbox_capability_analyzer import (
     analyze_pack_capabilities,
 )
@@ -182,6 +188,7 @@ class EffectCheckResult:
     violations: tuple[EffectViolation, ...]
     elapsed_ms: float
     policy_verdict: CapabilityPolicyVerdict | None = None
+    org_admission_decision: OrgAdmissionDecision | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -197,6 +204,8 @@ class EffectCheckResult:
         }
         if self.policy_verdict is not None:
             payload["policy_verdict"] = self.policy_verdict.to_dict()
+        if self.org_admission_decision is not None:
+            payload["org_admission_decision"] = self.org_admission_decision.to_dict()
         return payload
 
 
@@ -751,6 +760,8 @@ def check_manifest_effects(
     pack_id: str | None = None,
     org_scope: str | None = None,
     risk_level: str | None = None,
+    org_admission_policy: OrgAdmissionPolicy | None = None,
+    org_admission_request: PackAdmissionRequest | None = None,
 ) -> EffectCheckResult:
     """Infer and subtype-check algebraic effects for a SmartScript manifest."""
     start = time.perf_counter()
@@ -914,6 +925,46 @@ def check_manifest_effects(
                 )
             )
 
+    org_admission_decision: OrgAdmissionDecision | None = None
+    if org_admission_policy is not None:
+        inferred_caps = _sorted_effects(inferred_row)
+        if org_admission_request is None:
+            effective_admission_req = PackAdmissionRequest(
+                pack_id=(
+                    pack_id
+                    if pack_id is not None
+                    else str(data.get("id") or data.get("uri") or "").strip()
+                ),
+                org_namespace=org_scope if org_scope is not None else "",
+                capabilities=inferred_caps,
+                risk_level=risk_level if risk_level is not None else "*",
+            )
+        else:
+            merged_caps = tuple(dict.fromkeys((*org_admission_request.capabilities, *inferred_caps)))
+            effective_admission_req = PackAdmissionRequest(
+                pack_id=org_admission_request.pack_id,
+                org_namespace=org_admission_request.org_namespace,
+                pqc_signatures=org_admission_request.pqc_signatures,
+                capabilities=merged_caps,
+                sbom=org_admission_request.sbom,
+                risk_level=org_admission_request.risk_level,
+            )
+        org_admission_decision = evaluate_org_admission(
+            effective_admission_req,
+            org_admission_policy,
+        )
+        if not org_admission_decision.admitted:
+            violations.append(
+                EffectViolation(
+                    code="ORG_ADMISSION_REJECTED",
+                    node_path="manifest",
+                    inferred_effects=inferred_caps,
+                    allowed_effects=effective_allowed,
+                    escalated_effects=(),
+                    message="; ".join(org_admission_decision.failed_rules),
+                )
+            )
+
     elapsed_ms = (time.perf_counter() - start) * 1000.0
     return EffectCheckResult(
         ok=len(violations) == 0,
@@ -924,4 +975,5 @@ def check_manifest_effects(
         violations=tuple(violations),
         elapsed_ms=elapsed_ms,
         policy_verdict=policy_verdict,
+        org_admission_decision=org_admission_decision,
     )
