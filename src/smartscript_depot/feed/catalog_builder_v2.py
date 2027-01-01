@@ -36,6 +36,11 @@ from smartscript_depot.feed.sharded_index_v2 import (
     verify_shard_manifest,
     verify_sharded_depot_index_v2,
 )
+from smartscript_depot.reporting.pack_audit_formatter import (
+    PackAuditSummary,
+    build_pack_audit_summary_from_entry,
+    format_catalog_audit_report,
+)
 
 __all__ = [
     "DEFAULT_DETERMINISTIC_GENERATED_UTC",
@@ -61,6 +66,7 @@ class CatalogBuildReceiptV2:
     root_path: str
     consent_files_skipped: int
     consent_bindings_verified: int
+    audit_report_path: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dictionary representation of this receipt."""
@@ -76,6 +82,7 @@ class CatalogBuildReceiptV2:
             "root_path": self.root_path,
             "consent_files_skipped": self.consent_files_skipped,
             "consent_bindings_verified": self.consent_bindings_verified,
+            "audit_report_path": self.audit_report_path,
         }
 
 
@@ -174,6 +181,7 @@ def _index_packs_by_namespace(
     resolved_generated_utc: str,
     default_trust_tier: str,
     verify_consent_bindings: bool,
+    consent_verified_ids: set[str] | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], int]:
     packs_by_ns: dict[str, list[dict[str, Any]]] = {}
     seen_pack_ids: set[str] = set()
@@ -182,14 +190,18 @@ def _index_packs_by_namespace(
     for rel_posix, file_path in discovered:
         pack_data = _load_pack_json(file_path)
         digest = sha256_canonical(pack_data)
-        if verify_consent_bindings and _verify_consent_sidecar(file_path, digest):
-            consent_bindings_verified += 1
+        consent_verified = verify_consent_bindings and _verify_consent_sidecar(file_path, digest)
 
         pack_id = str(pack_data.get("id") or rel_posix.removesuffix(".smartscript.json"))
         if pack_id in seen_pack_ids:
             msg = f"Duplicate pack_id detected: {pack_id!r}"
             raise ValueError(msg)
         seen_pack_ids.add(pack_id)
+
+        if consent_verified:
+            consent_bindings_verified += 1
+            if consent_verified_ids is not None:
+                consent_verified_ids.add(pack_id)
 
         ns = namespace_for_rel_path(rel_posix)
         entry = {
@@ -218,6 +230,7 @@ def build_sharded_catalog_v2(
     hmac_key: str | bytes | None = None,
     verify_consent_bindings: bool = True,
     strict_hygiene: bool = True,
+    emit_audit_report: bool = False,
 ) -> CatalogBuildReceiptV2:
     """Build and atomically emit a sharded ``depot_index.v2`` catalog on disk.
 
@@ -238,11 +251,13 @@ def build_sharded_catalog_v2(
 
     consent_files_skipped = _count_consent_files(root)
     discovered = _discover_packs(root)
+    consent_verified_ids: set[str] = set()
     packs_by_ns, consent_bindings_verified = _index_packs_by_namespace(
         discovered,
         resolved_generated_utc=resolved_generated_utc,
         default_trust_tier=default_trust_tier,
         verify_consent_bindings=verify_consent_bindings,
+        consent_verified_ids=consent_verified_ids,
     )
 
     shards_descriptors: dict[str, dict[str, Any]] = {}
@@ -321,6 +336,26 @@ def build_sharded_catalog_v2(
     root_rel_path = "index.v2.json"
     _atomic_write_bytes(output_root / root_rel_path, root_bytes)
 
+    audit_report_path: str | None = None
+    if emit_audit_report:
+        summaries: list[PackAuditSummary] = [
+            build_pack_audit_summary_from_entry(
+                entry,
+                namespace=ns,
+                consent_verified=(entry["pack_id"] in consent_verified_ids),
+                signature_verified=(True if require_sig else None),
+                audited_utc=resolved_generated_utc,
+            )
+            for ns in sorted(packs_by_ns)
+            for entry in sorted(packs_by_ns[ns], key=lambda item: item["pack_id"])
+        ]
+        audit_text = format_catalog_audit_report(summaries, output_format="markdown")
+        audit_bytes = audit_text.encode("utf-8")
+        if strict_hygiene:
+            _check_hygiene(audit_bytes, "AUDIT_REPORT.md")
+        audit_report_path = "AUDIT_REPORT.md"
+        _atomic_write_bytes(output_root / audit_report_path, audit_bytes)
+
     return CatalogBuildReceiptV2(
         shards_written=tuple(shards_written),
         packs_indexed=total_packs,
@@ -333,4 +368,5 @@ def build_sharded_catalog_v2(
         root_path=root_rel_path,
         consent_files_skipped=consent_files_skipped,
         consent_bindings_verified=consent_bindings_verified,
+        audit_report_path=audit_report_path,
     )
