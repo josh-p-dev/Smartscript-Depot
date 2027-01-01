@@ -414,6 +414,20 @@ class StepRefResolver:
 
         return None
 
+    def index_bindings(self, entries: Mapping[str, Any]) -> int:
+        """Index *entries* into ``self.bindings`` and return the count indexed."""
+        self.bindings.update(entries)
+        return len(entries)
+
+    def resolve_batch(
+        self,
+        refs: Sequence[str],
+        *,
+        ctx: ExecContext | None = None,
+    ) -> dict[str, Any | None]:
+        """Resolve each reference in *refs* through :meth:`resolve` in order."""
+        return {ref: self.resolve(ref, ctx=ctx) for ref in refs}
+
     def _resolve_bindings(self, ref: str, ctx: ExecContext | None) -> Any | None:
         if ctx is not None and isinstance(ctx.bindings, Mapping) and ref in ctx.bindings:
             return ctx.bindings[ref]
