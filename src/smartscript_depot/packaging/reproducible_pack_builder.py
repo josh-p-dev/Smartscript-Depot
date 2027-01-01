@@ -21,6 +21,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from smartscript_depot.packaging.semantic_diff_detector import (
+    PackContractSnapshot,
+    SemanticChange,
+    SemanticDiffReport,
+    detect_semantic_breaking_changes,
+)
+
 _NORMALIZED_DIR_MODE = 0o755
 _NORMALIZED_FILE_MODE = 0o644
 _LOCAL_PURL_ECOSYSTEMS: frozenset[str] = frozenset(
@@ -633,3 +640,26 @@ def diff_cyclonedx_sboms(
         unexpected_third_party=tuple(unexpected_third_party),
         findings=tuple(findings),
     )
+
+
+def verify_pack_semantic_compatibility(
+    baseline_manifest: PackContractSnapshot | Mapping[str, Any] | Path | str,
+    target_manifest: PackContractSnapshot | Mapping[str, Any] | Path | str,
+    *,
+    computed_at_utc: str | None = None,
+) -> SemanticDiffReport:
+    """Verify semantic compatibility between two pack contract manifests."""
+    return detect_semantic_breaking_changes(
+        baseline_manifest,
+        target_manifest,
+        computed_at_utc=computed_at_utc,
+    )
+
+
+__all__ = [
+    "PackContractSnapshot",
+    "SemanticChange",
+    "SemanticDiffReport",
+    "detect_semantic_breaking_changes",
+    "verify_pack_semantic_compatibility",
+]
