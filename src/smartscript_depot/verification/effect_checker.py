@@ -37,6 +37,11 @@ from smartscript_depot.security.org_admission_controller import (
     PackAdmissionRequest,
     evaluate_org_admission,
 )
+from smartscript_depot.verification.capability_effect_verifier import (
+    CapabilityEffectReport,
+    StepEffectSpec,
+    verify_capability_effects,
+)
 from smartscript_depot.verification.sandbox_capability_analyzer import (
     analyze_pack_capabilities,
 )
@@ -189,6 +194,7 @@ class EffectCheckResult:
     elapsed_ms: float
     policy_verdict: CapabilityPolicyVerdict | None = None
     org_admission_decision: OrgAdmissionDecision | None = None
+    capability_effect_report: CapabilityEffectReport | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -206,6 +212,8 @@ class EffectCheckResult:
             payload["policy_verdict"] = self.policy_verdict.to_dict()
         if self.org_admission_decision is not None:
             payload["org_admission_decision"] = self.org_admission_decision.to_dict()
+        if self.capability_effect_report is not None:
+            payload["capability_effect_report"] = self.capability_effect_report.to_dict()
         return payload
 
 
@@ -762,6 +770,7 @@ def check_manifest_effects(
     risk_level: str | None = None,
     org_admission_policy: OrgAdmissionPolicy | None = None,
     org_admission_request: PackAdmissionRequest | None = None,
+    step_capability_policy: Iterable[str] | None = None,
 ) -> EffectCheckResult:
     """Infer and subtype-check algebraic effects for a SmartScript manifest."""
     start = time.perf_counter()
@@ -965,6 +974,64 @@ def check_manifest_effects(
                 )
             )
 
+    capability_effect_report: CapabilityEffectReport | None = None
+    if step_capability_policy is not None:
+        raw_steps = data.get("steps")
+        step_specs: list[StepEffectSpec | Mapping[str, Any]] = []
+        if isinstance(raw_steps, list):
+            for idx, step in enumerate(raw_steps):
+                if isinstance(step, Mapping):
+                    raw_id = step.get("id") or step.get("step_id")
+                    step_id = str(raw_id).strip() if raw_id is not None else f"step_{idx}"
+                    raw_eff = step.get("declared_effects")
+                    if raw_eff is None:
+                        raw_eff = step.get("effect_row")
+                    if raw_eff is None:
+                        raw_eff = step.get("effects")
+                    if isinstance(raw_eff, str):
+                        declared = (raw_eff,)
+                    elif isinstance(raw_eff, Iterable):
+                        declared = tuple(raw_eff)
+                    else:
+                        declared = () if raw_eff is None else (raw_eff,)
+                    step_specs.append(
+                        StepEffectSpec(
+                            step_id=step_id or f"step_{idx}",
+                            declared_effects=declared,
+                        )
+                    )
+        capability_effect_report = verify_capability_effects(
+            step_specs,
+            step_capability_policy,
+        )
+        for v in capability_effect_report.violations:
+            offending = tuple(dict.fromkeys((*v.unauthorized_effects, *v.unknown_effects)))
+            violations.append(
+                EffectViolation(
+                    code="CAPABILITY_EFFECT_UNAUTHORIZED",
+                    node_path=f"steps[{v.step_id}]",
+                    inferred_effects=offending,
+                    allowed_effects=capability_effect_report.pack_policy_effects,
+                    escalated_effects=offending,
+                    message=v.reason,
+                )
+            )
+        if not capability_effect_report.authorized and not capability_effect_report.violations:
+            unknown = capability_effect_report.unknown_effects
+            violations.append(
+                EffectViolation(
+                    code="CAPABILITY_EFFECT_UNAUTHORIZED",
+                    node_path="manifest",
+                    inferred_effects=unknown,
+                    allowed_effects=capability_effect_report.pack_policy_effects,
+                    escalated_effects=unknown,
+                    message=(
+                        "Capability policy contains unknown effect(s): "
+                        f"{', '.join(unknown)}"
+                    ),
+                )
+            )
+
     elapsed_ms = (time.perf_counter() - start) * 1000.0
     return EffectCheckResult(
         ok=len(violations) == 0,
@@ -976,4 +1043,5 @@ def check_manifest_effects(
         elapsed_ms=elapsed_ms,
         policy_verdict=policy_verdict,
         org_admission_decision=org_admission_decision,
+        capability_effect_report=capability_effect_report,
     )
