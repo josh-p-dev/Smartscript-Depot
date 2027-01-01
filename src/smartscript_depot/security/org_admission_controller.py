@@ -21,6 +21,11 @@ from smartscript_depot.security.capability_policy_engine import (
     PolicyAction,
     evaluate_capability_policy,
 )
+from smartscript_depot.security.federated_trust_bridge import (
+    CrossSignatureReceipt,
+    TrustBridgePolicy,
+    verify_federated_trust_bridge,
+)
 
 __all__ = [
     "CAPABILITY_RISK_RANK",
@@ -140,6 +145,7 @@ class OrgAdmissionPolicy:
     required_sbom_format: str = "CycloneDX"
     min_sbom_components: int = 1
     require_sbom_digest: bool = True
+    trust_bridge_policies: tuple[TrustBridgePolicy, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -157,6 +163,11 @@ class OrgAdmissionPolicy:
             "forbidden_capabilities",
             _coerce_str_tuple(self.forbidden_capabilities),
         )
+        object.__setattr__(
+            self,
+            "trust_bridge_policies",
+            tuple(self.trust_bridge_policies),
+        )
 
     @property
     def policy_digest_sha384(self) -> str:
@@ -166,7 +177,7 @@ class OrgAdmissionPolicy:
         return hashlib.sha384(canonical).hexdigest()
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "policy_id": self.policy_id,
             "allowed_org_namespaces": list(self.allowed_org_namespaces),
             "min_pqc_quorum": self.min_pqc_quorum,
@@ -181,6 +192,11 @@ class OrgAdmissionPolicy:
             "min_sbom_components": self.min_sbom_components,
             "require_sbom_digest": self.require_sbom_digest,
         }
+        if self.trust_bridge_policies:
+            payload["trust_bridge_policies"] = [
+                bridge.to_dict() for bridge in self.trust_bridge_policies
+            ]
+        return payload
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> OrgAdmissionPolicy:
@@ -197,6 +213,13 @@ class OrgAdmissionPolicy:
             if raw_algs is None
             else _coerce_str_tuple(raw_algs)
         )
+        raw_bridges = data.get("trust_bridge_policies") or ()
+        bridges: list[TrustBridgePolicy] = []
+        for item in raw_bridges:
+            if isinstance(item, TrustBridgePolicy):
+                bridges.append(item)
+            elif isinstance(item, Mapping):
+                bridges.append(TrustBridgePolicy.from_dict(item))
         return cls(
             policy_id=str(data.get("policy_id", "")),
             allowed_org_namespaces=_coerce_str_tuple(data.get("allowed_org_namespaces")),
@@ -209,6 +232,7 @@ class OrgAdmissionPolicy:
             required_sbom_format=str(data.get("required_sbom_format", "CycloneDX")),
             min_sbom_components=int(data.get("min_sbom_components", 1)),
             require_sbom_digest=bool(data.get("require_sbom_digest", True)),
+            trust_bridge_policies=tuple(bridges),
         )
 
 
@@ -222,13 +246,14 @@ class PackAdmissionRequest:
     capabilities: tuple[str, ...] = ()
     sbom: SbomMetadata | None = None
     risk_level: str = "*"
+    cross_signature_receipt: CrossSignatureReceipt | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "pqc_signatures", tuple(self.pqc_signatures))
         object.__setattr__(self, "capabilities", _coerce_str_tuple(self.capabilities))
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "pack_id": self.pack_id,
             "org_namespace": self.org_namespace,
             "pqc_signatures": [sig.to_dict() for sig in self.pqc_signatures],
@@ -236,6 +261,9 @@ class PackAdmissionRequest:
             "sbom": self.sbom.to_dict() if self.sbom is not None else None,
             "risk_level": self.risk_level,
         }
+        if self.cross_signature_receipt is not None:
+            payload["cross_signature_receipt"] = self.cross_signature_receipt.to_dict()
+        return payload
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> PackAdmissionRequest:
@@ -254,6 +282,13 @@ class PackAdmissionRequest:
         elif isinstance(raw_sbom, Mapping):
             sbom = SbomMetadata.from_dict(raw_sbom)
 
+        raw_receipt = data.get("cross_signature_receipt")
+        receipt: CrossSignatureReceipt | None = None
+        if isinstance(raw_receipt, CrossSignatureReceipt):
+            receipt = raw_receipt
+        elif isinstance(raw_receipt, Mapping):
+            receipt = CrossSignatureReceipt.from_dict(raw_receipt)
+
         return cls(
             pack_id=str(data.get("pack_id", "")),
             org_namespace=str(data.get("org_namespace", "")),
@@ -261,6 +296,7 @@ class PackAdmissionRequest:
             capabilities=_coerce_str_tuple(data.get("capabilities")),
             sbom=sbom,
             risk_level=str(data.get("risk_level", "*")),
+            cross_signature_receipt=receipt,
         )
 
 
@@ -301,6 +337,19 @@ def _validate_policy(policy: OrgAdmissionPolicy, failed_rules: list[str]) -> Non
         _add_rule(failed_rules, "POLICY_INVALID")
 
 
+def _find_trust_bridge_policy(
+    policy: OrgAdmissionPolicy,
+    bridge_id: str,
+) -> TrustBridgePolicy | None:
+    target = bridge_id.strip()
+    if not target:
+        return None
+    for bridge in policy.trust_bridge_policies:
+        if bridge.bridge_id.strip() == target:
+            return bridge
+    return None
+
+
 def _check_org_namespace(
     request: PackAdmissionRequest,
     policy: OrgAdmissionPolicy,
@@ -315,8 +364,42 @@ def _check_org_namespace(
         for pattern in policy.allowed_org_namespaces
         if pattern.strip()
     )
-    if not matched:
+    receipt = request.cross_signature_receipt
+    if matched:
+        if receipt is not None:
+            bridge_policy = _find_trust_bridge_policy(policy, receipt.bridge_id)
+            if bridge_policy is not None:
+                result = verify_federated_trust_bridge(receipt, bridge_policy)
+                if not result.trusted:
+                    _add_rule(failed_rules, "FEDERATED_TRUST_BRIDGE_DENIED")
+                    for code in result.denial_codes:
+                        _add_rule(failed_rules, code)
+        return
+
+    if receipt is None:
         _add_rule(failed_rules, "ORG_NAMESPACE_DENIED")
+        return
+
+    bridge_policy = _find_trust_bridge_policy(policy, receipt.bridge_id)
+    if bridge_policy is None:
+        _add_rule(failed_rules, "ORG_NAMESPACE_DENIED")
+        _add_rule(failed_rules, "FEDERATED_TRUST_BRIDGE_DENIED")
+        return
+
+    result = verify_federated_trust_bridge(receipt, bridge_policy)
+    request_mismatch = (
+        receipt.pack_id != request.pack_id
+        or receipt.org_namespace.strip().lower() != ns
+    )
+    if request_mismatch:
+        _add_rule(failed_rules, "ORG_NAMESPACE_DENIED")
+        _add_rule(failed_rules, "FEDERATED_TRUST_BRIDGE_DENIED")
+        _add_rule(failed_rules, "BRIDGE_RECEIPT_REQUEST_MISMATCH")
+    if not result.trusted:
+        _add_rule(failed_rules, "ORG_NAMESPACE_DENIED")
+        _add_rule(failed_rules, "FEDERATED_TRUST_BRIDGE_DENIED")
+        for code in result.denial_codes:
+            _add_rule(failed_rules, code)
 
 
 def _check_pqc_quorum(
