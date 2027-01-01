@@ -1,0 +1,272 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "schema_version": "smartscript.v2.1",
+  "id": "library/discussion-triage-and-reply",
+  "extends": "depot://bases/3gear-core",
+  "uri": "depot://library/discussion-triage-and-reply",
+  "name": "Discussion Triage and Reply",
+  "version": "1.0.0",
+  "description": "Idempotent 3-gear GitHub Discussion triage and airlocked reply engine with deterministic content_sha256 markers, AIR-1..6 fail-closed public airlock (including private repo denylist), Origin-Discussion metadata emission, and honest offline S0 fallback.",
+  "maturity": {
+    "stage": 0,
+    "provenance": "s0_deterministic",
+    "fallback_ref": "depot://library/discussion-triage-and-reply",
+    "effect_row": [
+      "read_only"
+    ],
+    "usage_count": 0,
+    "reason": "Deterministic S0 airlock, idempotency planning, and Origin-Discussion metadata with optional S1/S2 triage and reply drafting"
+  },
+  "effect_row": [
+    "read_only"
+  ],
+  "expr": {
+    "op": "pipe",
+    "label": "discussion_triage_and_reply_pipeline",
+    "steps": [
+      {
+        "op": "fence",
+        "mode": "airlock",
+        "label": "airlock_discussion_inputs",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ],
+        "body": {
+          "op": "ref",
+          "ref": "discussion_triage_and_reply:run_airlock_checks",
+          "label": "airlock_checks_s0",
+          "stage": "S0",
+          "effect_row": [
+            "read_only"
+          ]
+        }
+      },
+      {
+        "op": "fanout",
+        "label": "triage_and_plan_reply",
+        "branches": [
+          {
+            "op": "ref",
+            "ref": "discussion_triage_and_reply:plan_idempotent_reply_s0",
+            "label": "plan_idempotent_reply_s0",
+            "stage": "S0",
+            "effect_row": [
+              "read_only"
+            ]
+          },
+          {
+            "op": "ref",
+            "ref": "discussion_triage_and_reply:classify_and_draft_s1_s2",
+            "label": "classify_and_draft_s1_s2",
+            "stage": "S1",
+            "fallback_ref": "depot://library/discussion-triage-and-reply",
+            "effect_row": [
+              "read_only"
+            ]
+          }
+        ]
+      },
+      {
+        "op": "store",
+        "label": "receipt_store",
+        "key": "discussion_triage_and_reply:last_plan",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ]
+      }
+    ]
+  },
+  "abilities": [
+    "s0_local",
+    "s1_gate",
+    "s2_fast"
+  ],
+  "gears": {
+    "s0": {
+      "ability": "s0_local",
+      "purpose": "Enforce AIR-1..6 fail-closed public airlock (secrets, local/encoded paths, private/loopback URLs, private repo denylist), compute canonical content_sha256 idempotency markers, match existing comments for skip_duplicate/update_in_place/post_new, and emit Origin-Discussion metadata.",
+      "max_latency_ms": 25,
+      "steps": [
+        "run_airlock_checks",
+        "compute_content_sha256",
+        "scan_existing_comment_markers",
+        "emit_origin_discussion_metadata",
+        "rescan_final_reply_airlock"
+      ],
+      "fallback_behavior": "emit_s0_deterministic_with_skipped_no_key"
+    },
+    "s1": {
+      "ability": "s1_gate",
+      "purpose": "Classify whether the Discussion is already covered or actionable (act / split / hold).",
+      "max_latency_ms": 180,
+      "confidence_threshold": 0.78,
+      "escalation_triggers": [
+        "low_classification_confidence",
+        "complex_multi_issue_split",
+        "custom_closeout_prose_requested"
+      ]
+    },
+    "s2": {
+      "ability": "s2_fast",
+      "purpose": "Draft concise plain-English tracking or closeout reply prose, always re-scanned by the S0 fail-closed airlock before returning.",
+      "max_latency_ms": 1800,
+      "rules": [
+        "concise_plain_english_prose",
+        "preserve_origin_discussion_metadata",
+        "always_rescan_with_s0_airlock"
+      ]
+    }
+  },
+  "input_schema": {
+    "type": "object",
+    "required": [
+      "discussion_number",
+      "discussion_title",
+      "discussion_body"
+    ],
+    "properties": {
+      "discussion_number": {
+        "type": "integer",
+        "description": "GitHub Discussion number."
+      },
+      "discussion_title": {
+        "type": "string",
+        "description": "GitHub Discussion title."
+      },
+      "discussion_body": {
+        "type": "string",
+        "description": "GitHub Discussion Markdown body."
+      },
+      "kind": {
+        "type": "string",
+        "description": "Reply kind used in the idempotency key (default: triage)."
+      },
+      "reply_prose": {
+        "type": "string",
+        "description": "Optional caller-supplied reply prose."
+      },
+      "tracking_ref": {
+        "type": "string",
+        "description": "Optional Epic or Issue tracking reference."
+      },
+      "existing_comments": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        },
+        "description": "Existing discussion comments with comment_id/id and body."
+      },
+      "private_repo_denylist": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Optional private repository names that must fail closed if present."
+      },
+      "marker_prefix": {
+        "type": "string",
+        "description": "Optional idempotency marker prefix (default: smartscript-auto-comment)."
+      }
+    }
+  },
+  "output_schema": {
+    "type": "object",
+    "required": [
+      "action",
+      "blocked",
+      "triage_decision",
+      "idempotency_key",
+      "content_sha256",
+      "origin_discussion",
+      "gear_used",
+      "provenance",
+      "s1_status",
+      "s2_status"
+    ],
+    "properties": {
+      "action": {
+        "type": "string",
+        "enum": [
+          "post_new",
+          "update_in_place",
+          "skip_duplicate",
+          "blocked"
+        ]
+      },
+      "blocked": {
+        "type": "boolean"
+      },
+      "triage_decision": {
+        "type": "string",
+        "enum": [
+          "act",
+          "split",
+          "hold"
+        ]
+      },
+      "idempotency_key": {
+        "type": "string"
+      },
+      "content_sha256": {
+        "type": "string"
+      },
+      "origin_discussion": {
+        "type": "string"
+      },
+      "target_comment_id": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "reply_body": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "marker": {
+        "type": "string"
+      },
+      "airlock_findings": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        }
+      },
+      "gear_used": {
+        "type": "string",
+        "enum": [
+          "s0_deterministic",
+          "s1_gate",
+          "s2_fast"
+        ]
+      },
+      "provenance": {
+        "type": "string",
+        "enum": [
+          "s0_deterministic",
+          "s1_gate",
+          "s2_fast"
+        ]
+      },
+      "s1_status": {
+        "type": "string"
+      },
+      "s2_status": {
+        "type": "string"
+      }
+    }
+  },
+  "tags": [
+    "library",
+    "discussion",
+    "triage",
+    "reply",
+    "idempotent",
+    "airlock",
+    "3gear"
+  ]
+}
