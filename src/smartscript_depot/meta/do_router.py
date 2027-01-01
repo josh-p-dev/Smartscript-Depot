@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from smartscript_depot.config.providers import JevS1Client
 from smartscript_depot.constitution.kernel import check_airlock
 from smartscript_depot.core.registry import PackRegistry
 from smartscript_depot.meta._do_stack import do_frame_scope
@@ -23,13 +24,11 @@ DO_STACK_ENV_VAR = "FRACTALPUS_DO_STACK"
 MAX_DO_DEPTH = 4
 S1_ROUTE_SCHEMA = "do.s1_router.v1"
 S1_META_QUESTIONS: tuple[str, ...] = (
-    "route_action",
-    "existing_fit_confidence",
-    "composition_tractable",
-    "authority_fence_clear",
-    "non_convergence_risk",
-    "friction_fuel_worth_harvesting",
+    "route_action", "existing_fit_confidence", "composition_tractable",
+    "authority_fence_clear", "non_convergence_risk", "friction_fuel_worth_harvesting",
 )
+_ROUTE_ACTIONS: tuple[str, ...] = ("ROUTE_TO_EXISTING", "AUTO_COMPOSE_NOW", "PASS_THROUGH", "HOLD")
+_FENCE_MIDPOINT = 0.5
 _PACKS_ROOT = Path(__file__).resolve().parent.parent / "packs"
 
 
@@ -59,42 +58,52 @@ class DoCostLedger:
     """Shared cost and S2-call budget ledger for a `/do` trace tree (GEN3-FM-04)."""
 
     root_trace_id: str
-    max_cost_usd: float = 1.0
-    max_s2_calls: int = 8
+    max_cost_usd: float | None = None
+    max_s2_calls: int | None = None
     spent_usd: float = 0.0
     s2_calls: int = 0
 
     def charge(self, cost_usd: float = 0.0, s2_calls: int = 0) -> None:
         next_cost = self.spent_usd + float(cost_usd)
         next_s2 = self.s2_calls + int(s2_calls)
-        if next_cost > self.max_cost_usd + 1e-12 or next_s2 > self.max_s2_calls:
-            raise DoBudgetError(
-                f"DO_BUDGET_EXCEEDED: trace={self.root_trace_id} "
-                f"cost={next_cost:.4f}/{self.max_cost_usd:.4f} s2={next_s2}/{self.max_s2_calls}"
-            )
+        cost_over = self.max_cost_usd is not None and next_cost > self.max_cost_usd + 1e-12
+        s2_over = self.max_s2_calls is not None and next_s2 > self.max_s2_calls
+        if cost_over or s2_over:
+            c_cap = f"{self.max_cost_usd:.4f}" if self.max_cost_usd is not None else "unbounded"
+            s_cap = str(self.max_s2_calls) if self.max_s2_calls is not None else "unbounded"
+            raise DoBudgetError(f"DO_BUDGET_EXCEEDED: trace={self.root_trace_id} cost={next_cost:.4f}/{c_cap} s2={next_s2}/{s_cap}")
         self.spent_usd, self.s2_calls = next_cost, next_s2
+
+
+def _s1_result(
+    intent: str, route: str, count: int, provenance: str, *, jev_call_id: Any = None,
+    fit: float = 0.0, tractable: float = 0.0, auth: float = 1.0, non_conv: float = 0.0, harvest: float = 0.0, **extra: Any,
+) -> dict[str, Any]:
+    return {
+        "schema": S1_ROUTE_SCHEMA, "intent": intent, "route": route, "candidate_count": count,
+        "provenance": provenance, "jev_call_id": jev_call_id, **extra,
+        "questions": {
+            "route_action": route, "existing_fit_confidence": fit, "composition_tractable": tractable,
+            "authority_fence_clear": auth, "non_convergence_risk": non_conv, "friction_fuel_worth_harvesting": harvest,
+        },
+    }
 
 
 class DoRouter:
     """Thin `<250` LOC meta-router with dynamic pack/cell discovery and S0 bypass."""
 
     def __init__(
-        self,
-        *,
-        registry: PackRegistry | None = None,
-        stage_controller: StageController | None = None,
-        pin_store: ActiveDoPinStore | None = None,
-        composer: SmartScriptComposer | None = None,
-        cells_dir: Path | str | None = None,
+        self, *, registry: PackRegistry | None = None, stage_controller: StageController | None = None,
+        pin_store: ActiveDoPinStore | None = None, composer: SmartScriptComposer | None = None,
+        cells_dir: Path | str | None = None, jev_client: JevS1Client | None = None, enable_live_s1: bool = True,
     ) -> None:
         self.registry = registry or PackRegistry()
         for ns in ("meta", "verify"):
-            ns_dir = _PACKS_ROOT / ns
-            if ns_dir.is_dir():
-                self.registry.register_root(ns, ns_dir)
+            if (_PACKS_ROOT / ns).is_dir():
+                self.registry.register_root(ns, _PACKS_ROOT / ns)
         self.stage_controller = stage_controller or StageController()
-        self.pin_store = pin_store
-        self.composer = composer or SmartScriptComposer()
+        self.pin_store, self.composer = pin_store, composer or SmartScriptComposer()
+        self.jev_client, self.enable_live_s1 = jev_client, enable_live_s1
         self._cells: dict[str, tuple[Callable[..., Any], bool]] = {}
         self.register_cell("verify/slice", verify_slice, read_only=True)
         if cells_dir is not None:
@@ -112,62 +121,66 @@ class DoRouter:
             if path.name.startswith("_"):
                 continue
             spec = importlib.util.spec_from_file_location(f"do_cell_{path.stem}", path)
-            if spec and spec.loader:
-                mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
-                fn = getattr(mod, "run", None)
-                if callable(fn):
-                    self.register_cell(path.stem, fn, read_only=bool(getattr(mod, "READ_ONLY", False)))
-                    loaded.append(path.stem)
+            if not (spec and spec.loader):
+                continue
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            fn = getattr(mod, "run", None)
+            if callable(fn):
+                self.register_cell(path.stem, fn, read_only=bool(getattr(mod, "READ_ONLY", False)))
+                loaded.append(path.stem)
         return loaded
 
     @contextmanager
     def enter_do_frame(self, verb_id: str, args_digest: str) -> Iterator[list[str]]:
         with do_frame_scope(
-            verb_id,
-            args_digest,
-            max_depth=MAX_DO_DEPTH,
-            cycle_exc_cls=DoCycleError,
-            depth_exc_cls=DoDepthError,
+            verb_id, args_digest, max_depth=MAX_DO_DEPTH,
+            cycle_exc_cls=DoCycleError, depth_exc_cls=DoDepthError,
         ) as next_stack:
             yield next_stack
 
+    def _evaluate_live_s1(self, intent: str, candidates: list[dict[str, Any]], default_route: str) -> dict[str, Any]:
+        client = self.jev_client if self.jev_client is not None else JevS1Client()
+        summary = ", ".join(
+            str(c.get("uri") or c.get("id") or c.get("name") or c.get("ability") or "pack") for c in candidates[:12]
+        ) or "none"
+        try:
+            res = client.evaluate("choice", f"Choose the route action for intent: {intent}", options=list(_ROUTE_ACTIONS), context=summary)
+        except (RuntimeError, ValueError, OSError, TypeError) as exc:
+            res = {"status": "INTELLIGENCE_UNAVAILABLE", "reason": str(exc)}
+        if res.get("status") == "ok":
+            dec = str(res.get("decision", "")).strip().upper()
+            route = dec if dec in _ROUTE_ACTIONS else default_route
+            return _s1_result(
+                intent, route, len(candidates), "s1_jev_live",
+                jev_call_id=res.get("jev_call_id"), probability=float(res.get("probability") or 0.0),
+            )
+        reason = res.get("reason") or res.get("status") or "jev_unavailable"
+        return _s1_result(intent, default_route, len(candidates), "intelligence_unavailable", reason=str(reason))
+
     def evaluate_s1_router(
-        self,
-        intent: str,
-        candidates: list[dict[str, Any]],
-        *,
-        s1_scores: Mapping[str, Any] | None = None,
+        self, intent: str, candidates: list[dict[str, Any]], *, s1_scores: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        sc = dict(s1_scores or {})
-        action = str(sc.get("route_action", "")).upper()
-        fit = float(sc.get("existing_fit_confidence", 0.0))
-        tractable = float(sc.get("composition_tractable", 0.0))
-        auth = float(sc.get("authority_fence_clear", 1.0))
-        non_conv = float(sc.get("non_convergence_risk", 0.0))
-        harvest = float(sc.get("friction_fuel_worth_harvesting", 0.0))
-        if auth < 0.50 or non_conv >= 0.80:
+        default_route = "PASS_THROUGH" if self.stage_controller.stage < 2 else "HOLD"
+        if s1_scores is None:
+            if self.enable_live_s1:
+                return self._evaluate_live_s1(intent, candidates, default_route)
+            return _s1_result(intent, default_route, len(candidates), "intelligence_unavailable")
+        action = str(s1_scores.get("route_action", "")).strip().upper()
+        fit, tractable = float(s1_scores.get("existing_fit_confidence", 0.0)), float(s1_scores.get("composition_tractable", 0.0))
+        auth, non_conv = float(s1_scores.get("authority_fence_clear", 1.0)), float(s1_scores.get("non_convergence_risk", 0.0))
+        harvest = float(s1_scores.get("friction_fuel_worth_harvesting", 0.0))
+        if auth < _FENCE_MIDPOINT or non_conv >= _FENCE_MIDPOINT:
             route = "HOLD"
-        elif action == "ROUTE_TO_EXISTING" and fit >= 0.82 and auth >= 0.85 and non_conv < 0.70:
+        elif action in _ROUTE_ACTIONS:
+            route = action
+        elif fit > 0.0 and fit >= tractable:
             route = "ROUTE_TO_EXISTING"
-        elif action == "AUTO_COMPOSE_NOW" or (0.45 <= fit < 0.82 and tractable >= 0.65):
+        elif tractable > fit:
             route = "AUTO_COMPOSE_NOW"
         else:
-            route = "PASS_THROUGH" if self.stage_controller.stage < 2 else "HOLD"
-        return {
-            "schema": S1_ROUTE_SCHEMA,
-            "intent": intent,
-            "route": route,
-            "candidate_count": len(candidates),
-            "questions": {
-                "route_action": route,
-                "existing_fit_confidence": fit,
-                "composition_tractable": tractable,
-                "authority_fence_clear": auth,
-                "non_convergence_risk": non_conv,
-                "friction_fuel_worth_harvesting": harvest,
-            },
-        }
+            route = default_route
+        return _s1_result(intent, route, len(candidates), "s1_caller_scores", fit=fit, tractable=tractable, auth=auth, non_conv=non_conv, harvest=harvest)
 
     def _record_pin(self, success: bool) -> str | None:
         if self.pin_store is None or not self.pin_store.pin_path.exists():
@@ -176,14 +189,8 @@ class DoRouter:
         return str(res.get("active_sha256", "")) if res.get("rolled_back") else None
 
     def dispatch(
-        self,
-        intent: str,
-        *,
-        context: Mapping[str, Any] | None = None,
-        read_only_leaf: bool = False,
-        s1_scores: Mapping[str, Any] | None = None,
-        ledger: DoCostLedger | None = None,
-        secret_key: str | None = None,
+        self, intent: str, *, context: Mapping[str, Any] | None = None, read_only_leaf: bool = False,
+        s1_scores: Mapping[str, Any] | None = None, ledger: DoCostLedger | None = None, secret_key: str | None = None,
     ) -> dict[str, Any]:
         t0, ctx = time.perf_counter(), dict(context or {})
         check_airlock(intent)
