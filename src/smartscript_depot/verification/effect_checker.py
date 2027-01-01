@@ -24,6 +24,13 @@ from smartscript_depot.core.effects import (
 from smartscript_depot.core.effects import (
     normalize_effect_row as _core_normalize_effect_row,
 )
+from smartscript_depot.security.capability_policy_engine import (
+    CapabilityFinding,
+    CapabilityPolicy,
+    CapabilityPolicyVerdict,
+    PolicyAction,
+    evaluate_capability_policy,
+)
 from smartscript_depot.verification.sandbox_capability_analyzer import (
     analyze_pack_capabilities,
 )
@@ -174,9 +181,10 @@ class EffectCheckResult:
     node_effects: dict[str, tuple[str, ...]]
     violations: tuple[EffectViolation, ...]
     elapsed_ms: float
+    policy_verdict: CapabilityPolicyVerdict | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "ok": self.ok,
             "inferred_effects": list(self.inferred_effects),
             "declared_effects": (
@@ -187,6 +195,9 @@ class EffectCheckResult:
             "violations": [v.to_dict() for v in self.violations],
             "elapsed_ms": self.elapsed_ms,
         }
+        if self.policy_verdict is not None:
+            payload["policy_verdict"] = self.policy_verdict.to_dict()
+        return payload
 
 
 def _sorted_effects(effects: Iterable[str]) -> tuple[str, ...]:
@@ -736,6 +747,10 @@ def check_manifest_effects(
     strict_unknown_effects: bool = False,
     manifest_loader: Callable[[str], Mapping[str, Any] | DagManifest] | None = None,
     source_code: Mapping[str, str] | str | None = None,
+    capability_policy: CapabilityPolicy | None = None,
+    pack_id: str | None = None,
+    org_scope: str | None = None,
+    risk_level: str | None = None,
 ) -> EffectCheckResult:
     """Infer and subtype-check algebraic effects for a SmartScript manifest."""
     start = time.perf_counter()
@@ -853,6 +868,52 @@ def check_manifest_effects(
     else:
         effective_allowed = _sorted_effects(CANONICAL_EFFECTS)
 
+    policy_verdict: CapabilityPolicyVerdict | None = None
+    if capability_policy is not None:
+        effective_pack_id = (
+            pack_id if pack_id is not None else str(data.get("id") or data.get("uri") or "").strip()
+        )
+        effective_org_scope = org_scope if org_scope is not None else "*"
+        effective_risk_level = risk_level if risk_level is not None else "*"
+        policy_findings: list[Any] = [
+            CapabilityFinding(
+                capability=eff,
+                source="effect_inferred",
+                node_path="manifest",
+            )
+            for eff in _sorted_effects(inferred_row)
+        ]
+        if sandbox_result.detected_capabilities or sandbox_result.violations:
+            policy_findings.append(sandbox_result)
+        policy_verdict = evaluate_capability_policy(
+            policy_findings,
+            capability_policy,
+            pack_id=effective_pack_id,
+            org_scope=effective_org_scope,
+            risk_level=effective_risk_level,
+        )
+        if policy_verdict.verdict == PolicyAction.DENY:
+            denied_caps = _sorted_effects(
+                {
+                    decision.capability
+                    for decision in policy_verdict.decisions
+                    if decision.action == PolicyAction.DENY and decision.capability
+                }
+            )
+            reason_summary = "; ".join(policy_verdict.denied_reasons) or (
+                f"Capability policy '{capability_policy.policy_id}' denied manifest capabilities"
+            )
+            violations.append(
+                EffectViolation(
+                    code="CAPABILITY_POLICY_DENIED",
+                    node_path="manifest",
+                    inferred_effects=_sorted_effects(inferred_row),
+                    allowed_effects=effective_allowed,
+                    escalated_effects=denied_caps,
+                    message=reason_summary,
+                )
+            )
+
     elapsed_ms = (time.perf_counter() - start) * 1000.0
     return EffectCheckResult(
         ok=len(violations) == 0,
@@ -862,4 +923,5 @@ def check_manifest_effects(
         node_effects=node_effects,
         violations=tuple(violations),
         elapsed_ms=elapsed_ms,
+        policy_verdict=policy_verdict,
     )
