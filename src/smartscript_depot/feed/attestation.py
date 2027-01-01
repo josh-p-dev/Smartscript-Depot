@@ -9,6 +9,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from smartscript_depot.core.canonical import (
@@ -22,13 +23,19 @@ from smartscript_depot.feed.content_addressed_delta_sync import (
     compute_delta_sync_plan,
 )
 from smartscript_depot.feed.index_manifest import _scan_hygiene_text
+from smartscript_depot.packaging.zero_bom_determinism_gate import (
+    DeterminismGateReceipt,
+    verify_tarball_determinism_and_zero_bom,
+)
 
 __all__ = [
     "ATTESTATION_SCHEMA_VERSION",
     "AttestationVerificationReport",
+    "DeterminismGateReceipt",
     "build_bundle_attestation",
     "compute_attestation_delta_sync_plan",
     "verify_bundle_attestation",
+    "verify_pack_tarball_for_attestation",
 ]
 
 ATTESTATION_SCHEMA_VERSION = "attestation.v1"
@@ -271,10 +278,32 @@ def _build_chain(
     ]
 
 
+def verify_pack_tarball_for_attestation(
+    pack_id: str,
+    tarball: Path | str | bytes,
+    *,
+    expected_sha384: str | None = None,
+    check_crlf: bool = True,
+) -> DeterminismGateReceipt:
+    """Verify a pack tarball passes determinism and zero-BOM checks before attestation."""
+    receipt = verify_tarball_determinism_and_zero_bom(
+        tarball,
+        expected_sha384=expected_sha384,
+        check_crlf=check_crlf,
+    )
+    if not receipt.deterministic:
+        codes = sorted({v.code for v in receipt.violations})
+        msg = f"Pre-attestation determinism gate failed for pack {pack_id!r}: {', '.join(codes)}"
+        raise ValueError(msg)
+    return receipt
+
+
 def build_bundle_attestation(
     manifest: Mapping[str, Any],
     *,
     pack_digests: Mapping[str, str] | None = None,
+    pack_tarballs: Mapping[str, Path | str | bytes] | None = None,
+    check_crlf: bool = True,
     trust_tier: str = "official",
     chain: Sequence[Mapping[str, Any]] | None = None,
     issuer: str = "depot-local",
@@ -293,6 +322,16 @@ def build_bundle_attestation(
     if not isinstance(issuer, str) or not issuer.strip():
         msg = "issuer: must be a non-empty string"
         raise ValueError(msg)
+    if pack_tarballs is not None:
+        if not isinstance(pack_tarballs, Mapping):
+            msg = "pack_tarballs: must be a mapping"
+            raise ValueError(msg)
+        for pack_id in sorted(pack_tarballs):
+            verify_pack_tarball_for_attestation(
+                pack_id,
+                pack_tarballs[pack_id],
+                check_crlf=check_crlf,
+            )
 
     manifest_sha256 = _compute_manifest_sha256(manifest)
     if "manifest_sha256" in manifest and manifest["manifest_sha256"] != manifest_sha256:
