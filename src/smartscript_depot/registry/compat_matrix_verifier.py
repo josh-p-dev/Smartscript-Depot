@@ -556,11 +556,264 @@ def verify_compatibility_matrix_from_disk(
     )
 
 
+@dataclass(frozen=True)
+class CompatUpgradeIssue:
+    """Structured compatibility issue detected when diffing two pack versions."""
+
+    kind: str
+    severity: str
+    field: str
+    detail: str
+    old_value: str | None = None
+    new_value: str | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        """Return a JSON-serializable representation of this upgrade issue."""
+        return {
+            "kind": self.kind,
+            "severity": self.severity,
+            "field": self.field,
+            "detail": self.detail,
+            "old_value": self.old_value,
+            "new_value": self.new_value,
+        }
+
+
+@dataclass(frozen=True)
+class CompatUpgradeDiff:
+    """Deterministic compatibility diff between a baseline and target pack spec."""
+
+    compatible: bool
+    breaking: bool
+    old_pack: str
+    new_pack: str
+    old_version: str
+    new_version: str
+    python_constraint_changed: bool
+    old_requires_python: str
+    new_requires_python: str
+    dropped_runtimes: tuple[tuple[int, int], ...]
+    gained_runtimes: tuple[tuple[int, int], ...]
+    added_dependencies: dict[str, str]
+    removed_dependencies: dict[str, str]
+    changed_dependencies: dict[str, dict[str, str]]
+    issues: tuple[CompatUpgradeIssue, ...]
+
+    def to_dict(self) -> dict[str, object]:
+        """Return a JSON-serializable representation of this upgrade diff."""
+        return {
+            "compatible": self.compatible,
+            "breaking": self.breaking,
+            "old_pack": self.old_pack,
+            "new_pack": self.new_pack,
+            "old_version": self.old_version,
+            "new_version": self.new_version,
+            "python_constraint_changed": self.python_constraint_changed,
+            "old_requires_python": self.old_requires_python,
+            "new_requires_python": self.new_requires_python,
+            "dropped_runtimes": [_format_runtime(rt) for rt in self.dropped_runtimes],
+            "gained_runtimes": [_format_runtime(rt) for rt in self.gained_runtimes],
+            "added_dependencies": dict(sorted(self.added_dependencies.items())),
+            "removed_dependencies": dict(sorted(self.removed_dependencies.items())),
+            "changed_dependencies": {
+                k: dict(v) for k, v in sorted(self.changed_dependencies.items())
+            },
+            "issues": [issue.to_dict() for issue in self.issues],
+        }
+
+
+def _evaluate_runtime_support(
+    spec: PackCompatSpec,
+    runtimes: tuple[tuple[int, int], ...],
+    min_python_floor: tuple[int, int],
+    *,
+    field_name: str,
+    issues: list[CompatUpgradeIssue],
+) -> set[tuple[int, int]] | None:
+    try:
+        compiled = _compile_python_spec(spec.requires_python)
+    except (TypeError, ValueError) as exc:
+        issues.append(
+            CompatUpgradeIssue(
+                kind="invalid_python_spec",
+                severity="breaking",
+                field=field_name,
+                detail=str(exc),
+                old_value=spec.requires_python if field_name == "old.requires_python" else None,
+                new_value=spec.requires_python if field_name == "new.requires_python" else None,
+            )
+        )
+        return None
+
+    floor_semver = SemVer(min_python_floor[0], min_python_floor[1], 0)
+    supported: set[tuple[int, int]] = set()
+    for rt in runtimes:
+        rt_ver = SemVer(rt[0], rt[1], 0)
+        if rt_ver >= floor_semver and compiled.matches(rt_ver):
+            supported.add(rt)
+    return supported
+
+
+def _diff_dependency_maps(
+    old_deps: Mapping[str, str],
+    new_deps: Mapping[str, str],
+    issues: list[CompatUpgradeIssue],
+) -> tuple[dict[str, str], dict[str, str], dict[str, dict[str, str]]]:
+    old_norm = {str(k).strip(): str(v).strip() for k, v in old_deps.items() if str(k).strip()}
+    new_norm = {str(k).strip(): str(v).strip() for k, v in new_deps.items() if str(k).strip()}
+    all_keys = sorted(set(old_norm) | set(new_norm))
+    added: dict[str, str] = {}
+    removed: dict[str, str] = {}
+    changed: dict[str, dict[str, str]] = {}
+
+    for dep in all_keys:
+        in_old = dep in old_norm
+        in_new = dep in new_norm
+        if in_new and not in_old:
+            added[dep] = new_norm[dep]
+            issues.append(
+                CompatUpgradeIssue(
+                    kind="dependency_added",
+                    severity="caution",
+                    field=f"dependencies.{dep}",
+                    detail=f"Added dependency '{dep}' ({new_norm[dep]}).",
+                    new_value=new_norm[dep],
+                )
+            )
+        elif in_old and not in_new:
+            removed[dep] = old_norm[dep]
+            issues.append(
+                CompatUpgradeIssue(
+                    kind="dependency_removed",
+                    severity="caution",
+                    field=f"dependencies.{dep}",
+                    detail=f"Removed dependency '{dep}' (was {old_norm[dep]}).",
+                    old_value=old_norm[dep],
+                )
+            )
+        elif old_norm[dep] != new_norm[dep]:
+            changed[dep] = {"old": old_norm[dep], "new": new_norm[dep]}
+            issues.append(
+                CompatUpgradeIssue(
+                    kind="dependency_constraint_changed",
+                    severity="breaking",
+                    field=f"dependencies.{dep}",
+                    detail=(
+                        f"Dependency '{dep}' constraint changed from "
+                        f"'{old_norm[dep]}' to '{new_norm[dep]}'."
+                    ),
+                    old_value=old_norm[dep],
+                    new_value=new_norm[dep],
+                )
+            )
+    return added, removed, changed
+
+
+def diff_pack_compat_specs(
+    old: PackCompatSpec,
+    new: PackCompatSpec,
+    target_runtimes: Sequence[tuple[int, int]] = ((3, 11), (3, 12), (3, 13)),
+    *,
+    min_python_floor: tuple[int, int] = (3, 11),
+) -> CompatUpgradeDiff:
+    """Compare upgrade compatibility between two versions of a SmartScript pack."""
+    runtimes = _normalize_runtimes(target_runtimes)
+    issues: list[CompatUpgradeIssue] = []
+
+    try:
+        old_ver = SemVer.parse(old.version)
+        new_ver = SemVer.parse(new.version)
+        if new_ver < old_ver:
+            issues.append(
+                CompatUpgradeIssue(
+                    kind="version_downgrade",
+                    severity="breaking",
+                    field="version",
+                    detail=f"Target version '{new.version}' is older than baseline '{old.version}'.",
+                    old_value=old.version,
+                    new_value=new.version,
+                )
+            )
+    except (TypeError, ValueError) as exc:
+        issues.append(
+            CompatUpgradeIssue(
+                kind="invalid_version",
+                severity="breaking",
+                field="version",
+                detail=str(exc),
+                old_value=old.version,
+                new_value=new.version,
+            )
+        )
+
+    old_supported = _evaluate_runtime_support(
+        old, runtimes, min_python_floor, field_name="old.requires_python", issues=issues
+    )
+    new_supported = _evaluate_runtime_support(
+        new, runtimes, min_python_floor, field_name="new.requires_python", issues=issues
+    )
+
+    dropped: tuple[tuple[int, int], ...] = ()
+    gained: tuple[tuple[int, int], ...] = ()
+    if old_supported is not None and new_supported is not None:
+        dropped = tuple(rt for rt in runtimes if rt in old_supported and rt not in new_supported)
+        gained = tuple(rt for rt in runtimes if rt not in old_supported and rt in new_supported)
+        if dropped:
+            labels = ", ".join(_format_runtime(rt) for rt in dropped)
+            issues.append(
+                CompatUpgradeIssue(
+                    kind="python_runtime_dropped",
+                    severity="breaking",
+                    field="requires_python",
+                    detail=f"Target pack drops support for Python {labels}.",
+                    old_value=old.requires_python,
+                    new_value=new.requires_python,
+                )
+            )
+        if gained:
+            labels = ", ".join(_format_runtime(rt) for rt in gained)
+            issues.append(
+                CompatUpgradeIssue(
+                    kind="python_runtime_gained",
+                    severity="info",
+                    field="requires_python",
+                    detail=f"Target pack adds support for Python {labels}.",
+                    old_value=old.requires_python,
+                    new_value=new.requires_python,
+                )
+            )
+
+    added_deps, removed_deps, changed_deps = _diff_dependency_maps(
+        old.dependencies, new.dependencies, issues
+    )
+    has_breaking = any(issue.severity == "breaking" for issue in issues)
+    return CompatUpgradeDiff(
+        compatible=not has_breaking,
+        breaking=has_breaking,
+        old_pack=old.key,
+        new_pack=new.key,
+        old_version=old.version,
+        new_version=new.version,
+        python_constraint_changed=old.requires_python.strip() != new.requires_python.strip(),
+        old_requires_python=old.requires_python,
+        new_requires_python=new.requires_python,
+        dropped_runtimes=dropped,
+        gained_runtimes=gained,
+        added_dependencies=added_deps,
+        removed_dependencies=removed_deps,
+        changed_dependencies=changed_deps,
+        issues=tuple(issues),
+    )
+
+
 __all__ = [
     "CompatMatrixError",
     "CompatMatrixReport",
+    "CompatUpgradeDiff",
+    "CompatUpgradeIssue",
     "CompatibilityIssue",
     "PackCompatSpec",
+    "diff_pack_compat_specs",
     "pack_compat_spec_from_pack_spec",
     "verify_compatibility_matrix",
     "verify_compatibility_matrix_from_disk",
