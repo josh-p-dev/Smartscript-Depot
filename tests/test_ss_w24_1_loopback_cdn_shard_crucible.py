@@ -28,16 +28,26 @@ def _start_ephemeral_server(
     handler_cls: type[http.server.BaseHTTPRequestHandler],
 ) -> tuple[http.server.ThreadingHTTPServer, threading.Thread, str]:
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    server.timeout = 5.0
+    server.daemon_threads = True
     port = int(server.server_address[1])
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.05},
+        daemon=True,
+    )
     thread.start()
     return server, thread, f"http://127.0.0.1:{port}"
 
 
 def _stop_server(server: http.server.ThreadingHTTPServer, thread: threading.Thread) -> None:
-    server.shutdown()
-    thread.join(timeout=5.0)
-    server.server_close()
+    try:
+        server.shutdown()
+    finally:
+        try:
+            server.server_close()
+        finally:
+            thread.join(timeout=5.0)
 
 
 def _make_static_handler(

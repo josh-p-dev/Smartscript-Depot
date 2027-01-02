@@ -60,6 +60,16 @@ def _write_blob_tree(root: Path) -> tuple[dict[str, bytes], dict[str, str]]:
     return blobs, expected
 
 
+def _stop_server(server: http.server.ThreadingHTTPServer, thread: threading.Thread) -> None:
+    try:
+        server.shutdown()
+    finally:
+        try:
+            server.server_close()
+        finally:
+            thread.join(timeout=5.0)
+
+
 @contextmanager
 def _http_replica(
     blobs: Mapping[str, bytes] | None,
@@ -92,15 +102,19 @@ def _http_replica(
             _ = (format, args)
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    server.timeout = 5.0
+    server.daemon_threads = True
     port = int(server.server_address[1])
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.05},
+        daemon=True,
+    )
     thread.start()
     try:
         yield f"http://127.0.0.1:{port}"
     finally:
-        server.shutdown()
-        thread.join(timeout=5.0)
-        server.server_close()
+        _stop_server(server, thread)
 
 
 def test_run_disk_mirror_heal_crucible_passes() -> None:
