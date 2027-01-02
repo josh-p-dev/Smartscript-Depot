@@ -50,7 +50,7 @@ def test_repo_gate_reports_zero_cured_violations_and_zero_dead_modules() -> None
     assert cured_files.isdisjoint(all_handler_files)
 
     orphan_files = {item["file"] for item in report["src_orphan_shelfware"]}
-    assert "verification/slh_dsa_archive_verifier.py" in orphan_files
+    assert "verification/slh_dsa_archive_verifier.py" not in orphan_files
 
     if report["legacy_silent_zero_findings"]:
         strict_rc, strict_report = _run_gate("--strict-legacy")
