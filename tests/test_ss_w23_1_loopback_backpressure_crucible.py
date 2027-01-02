@@ -5,6 +5,8 @@ from __future__ import annotations
 import ast
 import re
 import socket
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 import pytest
@@ -12,8 +14,10 @@ import pytest
 from smartscript_depot.benchmarks.loopback_backpressure_crucible import (
     DEFAULT_HEALTHY_TENANT,
     DEFAULT_MIRROR_ID,
+    DEFAULT_WAIT_TOLERANCE_S,
     VERIFICATION_TIER,
     LoopbackBackpressureCrucibleReceipt,
+    _format_retry_after_value,
     fetch_loopback_http,
     run_loopback_backpressure_crucible,
 )
@@ -65,7 +69,10 @@ def test_loopback_crucible_numeric_retry_after_passes_end_to_end() -> None:
     assert throttled.starved is False
     assert len(throttled.observed_retry_after_seconds) == throttled.status_429_count
     assert throttled.observed_retry_after_seconds[0] >= 0.05
-    assert throttled.actual_wait_seconds[0] + 0.015 >= throttled.observed_retry_after_seconds[0]
+    assert (
+        throttled.actual_wait_seconds[0] + DEFAULT_WAIT_TOLERANCE_S
+        >= throttled.observed_retry_after_seconds[0]
+    )
 
     healthy = receipt.healthy_tenant
     assert healthy.status_200_count == 4
@@ -82,6 +89,19 @@ def test_loopback_crucible_numeric_retry_after_passes_end_to_end() -> None:
     serialized = receipt.to_dict()
     assert serialized["passed"] is True
     assert serialized["verification_tier"] == VERIFICATION_TIER
+
+
+@pytest.mark.parametrize(
+    "microsecond",
+    [0, 500_000, 999_000, 999_999],
+)
+def test_format_retry_after_http_date_subsecond_boundary(microsecond: int) -> None:
+    now_dt = datetime(2027, 1, 1, 0, 0, 0, microsecond, tzinfo=UTC)
+    header_value = _format_retry_after_value(0.1, "http_date", now_dt=now_dt)
+    parsed_dt = parsedate_to_datetime(header_value)
+    assert parsed_dt.tzinfo is not None
+    assert parsed_dt > now_dt
+    assert (parsed_dt - now_dt).total_seconds() >= 1.0
 
 
 def test_loopback_crucible_http_date_retry_after_passes_end_to_end() -> None:
