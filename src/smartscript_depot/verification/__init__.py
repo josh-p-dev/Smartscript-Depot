@@ -23,6 +23,10 @@ if TYPE_CHECKING:
     from smartscript_depot.verification.certificate import StaticProofCertificateV1
     from smartscript_depot.verification.effect_checker import EffectCheckResult
     from smartscript_depot.verification.pqc_envelope import PackEnvelopeV2
+    from smartscript_depot.verification.slh_dsa_archive_verifier import (
+        SLHDSAArchiveEnvelope,
+        SLHDSAVerificationReceipt,
+    )
     from smartscript_depot.verification.taint_analyzer import TaintAnalysisResult
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
@@ -68,6 +72,87 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "generate_keypair": ("smartscript_depot.verification.pqc_slh_dsa", "generate_keypair"),
     "slh_dsa_sign": ("smartscript_depot.verification.pqc_slh_dsa", "sign"),
     "slh_dsa_verify": ("smartscript_depot.verification.pqc_slh_dsa", "verify"),
+    # SLH-DSA archive verifier
+    "APPROVED_SLH_DSA_PARAMETER_SETS": (
+        "smartscript_depot.verification.slh_dsa_archive_verifier",
+        "APPROVED_SLH_DSA_PARAMETER_SETS",
+    ),
+    "ARCHIVE_ENVELOPE_SCHEMA_VERSION": (
+        "smartscript_depot.verification.slh_dsa_archive_verifier",
+        "ARCHIVE_ENVELOPE_SCHEMA_VERSION",
+    ),
+    "ARCHIVE_SIGNING_CONTEXT": (
+        "smartscript_depot.verification.slh_dsa_archive_verifier",
+        "ARCHIVE_SIGNING_CONTEXT",
+    ),
+    "REASON_INVALID_PAYLOAD_DIGEST": (
+        "smartscript_depot.verification.slh_dsa_archive_verifier",
+        "REASON_INVALID_PAYLOAD_DIGEST",
+    ),
+    "REASON_INVALID_PUBLIC_KEY_LENGTH": (
+        "smartscript_depot.verification.slh_dsa_archive_verifier",
+        "REASON_INVALID_PUBLIC_KEY_LENGTH",
+    ),
+    "REASON_INVALID_SIGNATURE_ENCODING": (
+        "smartscript_depot.verification.slh_dsa_archive_verifier",
+        "REASON_INVALID_SIGNATURE_ENCODING",
+    ),
+    "REASON_INVALID_SIGNATURE_LENGTH": (
+        "smartscript_depot.verification.slh_dsa_archive_verifier",
+        "REASON_INVALID_SIGNATURE_LENGTH",
+    ),
+    "REASON_MISSING_PUBLIC_KEY": (
+        "smartscript_depot.verification.slh_dsa_archive_verifier",
+        "REASON_MISSING_PUBLIC_KEY",
+    ),
+    "REASON_MISSING_SIGNATURE": (
+        "smartscript_depot.verification.slh_dsa_archive_verifier",
+        "REASON_MISSING_SIGNATURE",
+    ),
+    "REASON_PAYLOAD_DIGEST_MISMATCH": (
+        "smartscript_depot.verification.slh_dsa_archive_verifier",
+        "REASON_PAYLOAD_DIGEST_MISMATCH",
+    ),
+    "REASON_PUBLIC_KEY_FINGERPRINT_MISMATCH": (
+        "smartscript_depot.verification.slh_dsa_archive_verifier",
+        "REASON_PUBLIC_KEY_FINGERPRINT_MISMATCH",
+    ),
+    "REASON_SIGNATURE_VERIFICATION_FAILED": (
+        "smartscript_depot.verification.slh_dsa_archive_verifier",
+        "REASON_SIGNATURE_VERIFICATION_FAILED",
+    ),
+    "REASON_UNAPPROVED_PARAMETER_SET": (
+        "smartscript_depot.verification.slh_dsa_archive_verifier",
+        "REASON_UNAPPROVED_PARAMETER_SET",
+    ),
+    "SHA384_HEX_LENGTH": (
+        "smartscript_depot.verification.slh_dsa_archive_verifier",
+        "SHA384_HEX_LENGTH",
+    ),
+    "SLHDSAArchiveEnvelope": (
+        "smartscript_depot.verification.slh_dsa_archive_verifier",
+        "SLHDSAArchiveEnvelope",
+    ),
+    "SLHDSAVerificationReceipt": (
+        "smartscript_depot.verification.slh_dsa_archive_verifier",
+        "SLHDSAVerificationReceipt",
+    ),
+    "compute_archive_sha384": (
+        "smartscript_depot.verification.slh_dsa_archive_verifier",
+        "compute_archive_sha384",
+    ),
+    "compute_receipt_sha384": (
+        "smartscript_depot.verification.slh_dsa_archive_verifier",
+        "compute_receipt_sha384",
+    ),
+    "sign_slh_dsa_archive": (
+        "smartscript_depot.verification.slh_dsa_archive_verifier",
+        "sign_slh_dsa_archive",
+    ),
+    "verify_slh_dsa_archive": (
+        "smartscript_depot.verification.slh_dsa_archive_verifier",
+        "verify_slh_dsa_archive",
+    ),
     # Taint analyzer
     "IFC_CONFIDENTIALITY_PUBLIC": ("smartscript_depot.verification.taint_analyzer", "IFC_CONFIDENTIALITY_PUBLIC"),
     "IFC_CONFIDENTIALITY_SECRET": ("smartscript_depot.verification.taint_analyzer", "IFC_CONFIDENTIALITY_SECRET"),
@@ -318,6 +403,9 @@ def verify_manifest_static(
 
 
 __all__ = [
+    "APPROVED_SLH_DSA_PARAMETER_SETS",
+    "ARCHIVE_ENVELOPE_SCHEMA_VERSION",
+    "ARCHIVE_SIGNING_CONTEXT",
     "CANONICAL_EFFECTS",
     "CERTIFICATE_SCHEMA_VERSION",
     "DEFAULT_DIGEST_ALG",
@@ -328,7 +416,18 @@ __all__ = [
     "IFC_INTEGRITY_TRUSTED",
     "IFC_INTEGRITY_UNTRUSTED",
     "PACK_ENVELOPE_SCHEMA_VERSION",
+    "REASON_INVALID_PAYLOAD_DIGEST",
+    "REASON_INVALID_PUBLIC_KEY_LENGTH",
+    "REASON_INVALID_SIGNATURE_ENCODING",
+    "REASON_INVALID_SIGNATURE_LENGTH",
+    "REASON_MISSING_PUBLIC_KEY",
+    "REASON_MISSING_SIGNATURE",
+    "REASON_PAYLOAD_DIGEST_MISMATCH",
+    "REASON_PUBLIC_KEY_FINGERPRINT_MISMATCH",
+    "REASON_SIGNATURE_VERIFICATION_FAILED",
+    "REASON_UNAPPROVED_PARAMETER_SET",
     "SANITIZING_FENCE_VARIANTS",
+    "SHA384_HEX_LENGTH",
     "SLH_DSA_SHA2_256F",
     "SLH_DSA_SHAKE_256F",
     "SUPPORTED_SLH_DSA_PARAMS",
@@ -344,6 +443,8 @@ __all__ = [
     "IFCLabel",
     "PackEnvelopeV2",
     "PackEnvelopeVerificationResult",
+    "SLHDSAArchiveEnvelope",
+    "SLHDSAVerificationReceipt",
     "SignatureGateResult",
     "SlhDsaParams",
     "StaticProofCertificateV1",
@@ -354,8 +455,10 @@ __all__ = [
     "analyze_manifest_taint",
     "check_manifest_bounds",
     "check_manifest_effects",
+    "compute_archive_sha384",
     "compute_manifest_sha256",
     "compute_policy_digest",
+    "compute_receipt_sha384",
     "generate_keypair",
     "infer_expr_effects",
     "is_effect_subtype",
@@ -364,10 +467,12 @@ __all__ = [
     "normalize_effect_tag",
     "seal_proof_certificate",
     "sign_pack_envelope",
+    "sign_slh_dsa_archive",
     "slh_dsa_sign",
     "slh_dsa_verify",
     "verify_manifest_static",
     "verify_pack_envelope",
     "verify_proof_certificate",
     "verify_signature_gate",
+    "verify_slh_dsa_archive",
 ]
