@@ -132,9 +132,6 @@ def _probe_runtime_stdlib() -> dict[str, Any]:
             missing_modules.append(mod_name)
 
     sha384_ok = "sha384" in hashlib.algorithms_available
-    fractalpus_loaded = sorted(
-        name for name in sys.modules if name == "fractalpus" or name.startswith("fractalpus.")
-    )
 
     issues: list[str] = []
     remediations: list[str] = []
@@ -152,10 +149,6 @@ def _probe_runtime_stdlib() -> dict[str, Any]:
         status = "fail"
         issues.append("hashlib does not advertise sha384 support.")
         remediations.append("Rebuild or install Python with OpenSSL SHA-384 support.")
-    if fractalpus_loaded and status == "pass":
-        status = "warn"
-        issues.append("External runtime module 'fractalpus' is loaded in sys.modules.")
-        remediations.append("Run smartscript_depot in an isolated environment without fractalpus.")
 
     message = (
         f"Python {'.'.join(map(str, version_tuple))} with pure stdlib runtime ready."
@@ -173,7 +166,6 @@ def _probe_runtime_stdlib() -> dict[str, Any]:
             "version_ok": version_ok,
             "sha384_available": sha384_ok,
             "missing_modules": missing_modules,
-            "fractalpus_loaded": bool(fractalpus_loaded),
         },
     )
 
