@@ -297,7 +297,13 @@ class BloodS0Accelerator:
 
         binary = self.resolve_binary()
         if binary:
-            return self._run_oneshot_native(binary, action, payload)
+            explicit_override = (
+                self._explicit_binary is not None
+                and self._explicit_binary != ""
+                and self._capability_report is None
+            )
+            if explicit_override or self.select_backend(action).used_native:
+                return self._run_oneshot_native(binary, action, payload)
 
         if action in PURE_S0_OPS:
             return self._python_fast_path(action, payload)

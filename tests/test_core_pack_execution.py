@@ -30,6 +30,7 @@ from smartscript_depot.core import (
 )
 from smartscript_depot.core.canonical import canonical_json_bytes
 from smartscript_depot.native.blood_bridge import BloodS0Accelerator
+from smartscript_depot.native.capability import NativeCapabilityReportV1
 
 
 def _write_json(path: Path, data: dict[str, Any], *, encoding: str = "utf-8") -> Path:
@@ -446,3 +447,47 @@ def test_fallback_export_merkle_digest_and_windows_subprocess_kwargs(
         win_kwargs = algebra_mod._windows_subprocess_kwargs()
         assert win_kwargs["creationflags"] == subprocess.CREATE_NO_WINDOW
         assert win_kwargs["startupinfo"].dwFlags & subprocess.STARTF_USESHOWWINDOW
+
+
+def test_blood_s0_accelerator_skips_oneshot_when_capability_lacks_opcode(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    fake_blood = tmp_path / "blood"
+    fake_blood.write_text("#!/usr/bin/env sh\nexit 1\n", encoding="utf-8")
+    monkeypatch.setattr(shutil, "which", lambda name: str(fake_blood) if name == "blood" else None)
+
+    spawn_calls: list[list[str]] = []
+
+    def _forbid_spawn(cmd: list[str], **_kwargs: Any) -> Any:
+        spawn_calls.append(list(cmd))
+        raise AssertionError(f"Unexpected oneshot spawn: {cmd}")
+
+    monkeypatch.setattr(subprocess, "run", _forbid_spawn)
+
+    report = NativeCapabilityReportV1(
+        blood_available=True,
+        binary_path=str(fake_blood),
+        binary_sha256="0" * 64,
+        version="blood 0.0.23",
+        protocol_version="oneshot-cli.v1",
+        persistent_ndjson_supported=False,
+        supported_opcodes=("airlock",),
+        probed_utc="2027-01-01T00:00:00+00:00",
+        probe_duration_ms=1.0,
+    )
+    accel = BloodS0Accelerator(capability_report=report)
+
+    pure_result = accel.run_s0("query_norm", {"query": "  Hello   WORLD  "})
+    assert pure_result["ok"] is True
+    assert pure_result["backend"] == "python_fast_path"
+    assert pure_result["used_native"] is False
+    assert pure_result["result"]["normalized"] == "hello world"
+
+    builtin_result = accel.run_s0("hash_check", {"target": "sample.py"})
+    assert builtin_result["ok"] is True
+    assert builtin_result["backend"] == "python_fallback"
+    assert builtin_result["used_native"] is False
+    assert builtin_result["result"]["verified"] is True
+
+    assert spawn_calls == []
