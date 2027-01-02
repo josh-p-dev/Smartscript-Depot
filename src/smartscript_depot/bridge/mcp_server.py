@@ -877,7 +877,11 @@ class McpServer:
         )
 
         def _loader(uri: str) -> Any:
-            return self.registry.load_manifest(uri, resolve_inheritance=True)
+            return self.registry.load_manifest(
+                uri,
+                resolve_inheritance=True,
+                pqc_strict=self.pqc_strict,
+            )
 
         try:
             source = self._resolve_manifest_arg(args, tool_name="depot_verify")
