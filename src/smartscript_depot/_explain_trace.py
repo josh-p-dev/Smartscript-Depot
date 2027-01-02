@@ -20,6 +20,52 @@ _EFFECT_RISK_DESCRIPTIONS: dict[str, str] = {
 
 _TEMPLATE_REF_RE = re.compile(r"(?:\{\{|\$\{)\s*(?:input\.|params\.)?([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:\}\}|\})")
 
+_GEAR_TIER_ALIASES: dict[str, str] = {
+    "s0": "S0",
+    "s0_local": "S0",
+    "s0_deterministic": "S0",
+    "det": "S0",
+    "deterministic": "S0",
+    "local": "S0",
+    "blood": "S0",
+    "blood_s0": "S0",
+    "s1": "S1",
+    "s1_gate": "S1",
+    "s1_calibrated": "S1",
+    "s1_jev": "S1",
+    "jev": "S1",
+    "jev_s1": "S1",
+    "s2": "S2",
+    "s2_fast": "S2",
+    "s2_remediation": "S2",
+    "embedded_s2": "S2",
+    "agentic_explore": "S2",
+    "escalate_s2": "S2",
+    "escalate_to_curious_s2": "S2",
+    "escalate_to_s2b": "S2",
+    "harness_s2_5": "S2",
+    "s2_5": "S2",
+    "s2_5_harness": "S2",
+    "llm": "S2",
+}
+
+
+def _normalize_gear_tier(*candidates: Any) -> str | None:
+    """Normalize a gear tier across explicit tier, provenance, or kind tokens."""
+    for candidate in candidates:
+        if not isinstance(candidate, str):
+            continue
+        token = candidate.strip().lower()
+        if not token:
+            continue
+        alias = _GEAR_TIER_ALIASES.get(token)
+        if alias is not None:
+            return alias
+        for prefix, tier in (("s0_", "S0"), ("s1_", "S1"), ("s2_", "S2")):
+            if token.startswith(prefix):
+                return tier
+    return None
+
 
 def _structure_step(raw_step: Any) -> dict[str, Any]:
     """Normalize a raw manifest step into a structured dictionary."""
@@ -108,6 +154,15 @@ def _summarize_trace_step(
     return ", ".join(parts)
 
 
+def _extract_first_float(*values: Any) -> float | None:
+    """Return the first non-boolean numeric value as float, or ``None``."""
+    for value in values:
+        parsed = _extract_float(value)
+        if parsed is not None:
+            return parsed
+    return None
+
+
 def _flatten_expr_trace(
     trace_items: list[Any],
     depth: int,
@@ -118,6 +173,8 @@ def _flatten_expr_trace(
         if isinstance(t_item, dict):
             step = str(
                 t_item.get("step")
+                or t_item.get("step_id")
+                or t_item.get("id")
                 or t_item.get("node")
                 or t_item.get("op")
                 or t_item.get("label")
@@ -129,9 +186,17 @@ def _flatten_expr_trace(
             ref = str(ref_raw) if ref_raw else None
             prov_raw = t_item.get("provenance")
             provenance = str(prov_raw) if prov_raw else None
+            gear_tier = _normalize_gear_tier(
+                t_item.get("gear_tier"),
+                t_item.get("gear"),
+                t_item.get("gear_used"),
+                t_item.get("tier"),
+                provenance,
+                kind,
+            )
             verdict = _extract_verdict_text(t_item.get("verdict"))
             error = str(t_item["error"]) if t_item.get("error") else None
-            latency_ms = _extract_float(t_item.get("latency_ms"))
+            latency_ms = _extract_first_float(t_item.get("latency_ms"), t_item.get("elapsed_ms"))
             cost_usd = _extract_float(t_item.get("cost_usd"))
         else:
             step = str(t_item)
@@ -139,6 +204,7 @@ def _flatten_expr_trace(
             status = "ok"
             ref = None
             provenance = None
+            gear_tier = None
             verdict = None
             error = None
             latency_ms = None
@@ -153,6 +219,9 @@ def _flatten_expr_trace(
                 "status": status,
                 "ref": ref,
                 "provenance": provenance,
+                "gear_tier": gear_tier,
+                "verdict": verdict,
+                "error": error,
                 "summary": _summarize_trace_step(step, kind, status, ref, verdict, error),
                 "latency_ms": latency_ms,
                 "cost_usd": cost_usd,
@@ -178,6 +247,9 @@ def _flatten_step_receipts(
                     "status": "unknown",
                     "ref": None,
                     "provenance": None,
+                    "gear_tier": None,
+                    "verdict": None,
+                    "error": None,
                     "summary": _summarize_trace_step(step, "step", "unknown", None, None, None),
                     "latency_ms": None,
                     "cost_usd": None,
@@ -186,18 +258,35 @@ def _flatten_step_receipts(
             continue
 
         output = item.get("output") if isinstance(item.get("output"), dict) else {}
-        step = str(item.get("step") or item.get("id") or "unnamed")
+        step = str(item.get("step") or item.get("step_id") or item.get("id") or "unnamed")
         kind = str(item.get("kind") or item.get("op") or "step")
         status = str(item.get("status") or "unknown")
         ref_raw = item.get("ref") or item.get("uri")
         ref = str(ref_raw) if ref_raw else None
         prov_raw = item.get("provenance") or output.get("provenance") or output.get("backend")
         provenance = str(prov_raw) if prov_raw else None
+        gear_tier = _normalize_gear_tier(
+            item.get("gear_tier"),
+            item.get("gear"),
+            item.get("gear_used"),
+            item.get("tier"),
+            output.get("gear_tier"),
+            output.get("gear"),
+            output.get("gear_used"),
+            output.get("tier"),
+            provenance,
+            kind,
+        )
         raw_verdict = item.get("verdict") if item.get("verdict") is not None else output.get("verdict")
         verdict = _extract_verdict_text(raw_verdict)
         raw_error = item.get("error") if item.get("error") is not None else output.get("error")
         error = str(raw_error) if raw_error else None
-        raw_latency = item.get("latency_ms") if item.get("latency_ms") is not None else output.get("latency_ms")
+        latency_ms = _extract_first_float(
+            item.get("latency_ms"),
+            item.get("elapsed_ms"),
+            output.get("latency_ms"),
+            output.get("elapsed_ms"),
+        )
         raw_cost = item.get("cost_usd") if item.get("cost_usd") is not None else output.get("cost_usd")
 
         entries.append(
@@ -209,8 +298,11 @@ def _flatten_step_receipts(
                 "status": status,
                 "ref": ref,
                 "provenance": provenance,
+                "gear_tier": gear_tier,
+                "verdict": verdict,
+                "error": error,
                 "summary": _summarize_trace_step(step, kind, status, ref, verdict, error),
-                "latency_ms": _extract_float(raw_latency),
+                "latency_ms": latency_ms,
                 "cost_usd": _extract_float(raw_cost),
             }
         )
