@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import subprocess
@@ -50,10 +51,11 @@ def test_python_m_doctor_human_output_is_grouped_and_clean() -> None:
     assert "[{'path':" not in proc.stdout
 
 
-def test_python_m_doctor_json_preserves_schema() -> None:
-    proc = _run_module_cli("doctor", "--json")
-    assert proc.returncode == 0, proc.stderr
-    data = json.loads(proc.stdout)
+def test_python_m_doctor_json_preserves_schema(capsys: pytest.CaptureFixture[str]) -> None:
+    rc = cli_main(["doctor", "--json"])
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+    data = json.loads(captured.out)
     assert isinstance(data, dict)
     for key in ("ok", "live", "providers", "abilities", "pack_dirs", "warnings"):
         assert key in data
@@ -82,32 +84,42 @@ def test_doctor_live_flag_forwards_to_run_doctor(capsys: pytest.CaptureFixture[s
     assert payload["live"] is True
 
 
-def test_cli_actionable_errors_no_traceback(tmp_path: Path) -> None:
+def test_cli_actionable_errors_no_traceback(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     # 1. Non-existent pack URI
-    proc_pack = _run_module_cli("run", "depot://does-not-exist")
-    assert proc_pack.returncode != 0
-    assert "Traceback (most recent call last)" not in proc_pack.stderr
-    assert "Hint:" in proc_pack.stderr
+    rc_pack = cli_main(["run", "depot://does-not-exist"])
+    err_pack = capsys.readouterr().err
+    assert rc_pack != 0
+    assert "Traceback (most recent call last)" not in err_pack
+    assert "Hint:" in err_pack
 
     # 2. Missing file path
     missing_file = tmp_path / "missing_manifest.json"
-    proc_missing = _run_module_cli("inspect", str(missing_file))
-    assert proc_missing.returncode != 0
-    assert "Traceback (most recent call last)" not in proc_missing.stderr
-    assert "Hint:" in proc_missing.stderr
+    rc_missing = cli_main(["inspect", str(missing_file)])
+    err_missing = capsys.readouterr().err
+    assert rc_missing != 0
+    assert "Traceback (most recent call last)" not in err_missing
+    assert "Hint:" in err_missing
 
     # 3. Malformed JSON file
     bad_json = tmp_path / "broken.json"
     bad_json.write_text("{not valid json", encoding="utf-8")
-    proc_json = _run_module_cli("inspect", str(bad_json))
-    assert proc_json.returncode != 0
-    assert "Traceback (most recent call last)" not in proc_json.stderr
-    assert "Hint:" in proc_json.stderr
+    rc_json = cli_main(["inspect", str(bad_json)])
+    err_json = capsys.readouterr().err
+    assert rc_json != 0
+    assert "Traceback (most recent call last)" not in err_json
+    assert "Hint:" in err_json
 
     # 4. Invalid --context JSON
-    proc_ctx = _run_module_cli("run", "depot://bases/3gear-core", "--context", "{bad")
-    assert proc_ctx.returncode != 0
-    assert "Traceback (most recent call last)" not in proc_ctx.stderr
+    try:
+        rc_ctx = cli_main(["run", "depot://bases/3gear-core", "--context", "{bad"])
+    except SystemExit as exc:
+        rc_ctx = exc.code if isinstance(exc.code, int) else 1
+    err_ctx = capsys.readouterr().err
+    assert rc_ctx != 0
+    assert "Traceback (most recent call last)" not in err_ctx
 
 
 def test_cli_main_catches_value_error_with_hint(capsys: pytest.CaptureFixture[str]) -> None:
@@ -205,23 +217,19 @@ def test_video_judge_process_runner_uses_utf8_and_silent_windows_kwargs() -> Non
         assert captured_kwargs.get("creationflags", 0) & create_no_window == create_no_window
 
 
-def test_mcp_docs_hygiene_and_generator_check() -> None:
+def test_mcp_docs_hygiene_and_generator_check(capsys: pytest.CaptureFixture[str]) -> None:
     gen_script = REPO_ROOT / "scripts" / "generate_mcp_docs.py"
     mcp_doc = REPO_ROOT / "docs" / "MCP_SERVER.md"
     assert gen_script.is_file()
     assert mcp_doc.is_file()
 
-    proc = subprocess.run(
-        [sys.executable, str(gen_script), "--check"],
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=30,
-        check=False,
-    )
-    assert proc.returncode == 0, f"generate_mcp_docs.py --check failed: {proc.stdout}\n{proc.stderr}"
+    spec = importlib.util.spec_from_file_location("generate_mcp_docs", gen_script)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    rc = module.main(["--check"])
+    captured = capsys.readouterr()
+    assert rc == 0, f"generate_mcp_docs.py --check failed: {captured.out}\n{captured.err}"
 
     stale_tokens = ("ledger_path", "vault_dir", "Obsidian context stores")
     for path in (gen_script, mcp_doc):

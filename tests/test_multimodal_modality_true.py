@@ -6,6 +6,7 @@ import base64
 import json
 import struct
 import subprocess
+import sys
 import zlib
 from pathlib import Path
 from typing import Any
@@ -307,6 +308,7 @@ def test_still_gate_missing_api_key_returns_intelligence_unavailable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("JEV_API_KEY", raising=False)
+    monkeypatch.setitem(sys.modules, "keyring", None)
     called = False
 
     def fail_transport(*args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -558,6 +560,7 @@ def test_video_judge_offline_and_failure_modes_return_intelligence_unavailable(
 
     # 2. Missing API key
     monkeypatch.delenv("VIDEO_MISSING_KEY", raising=False)
+    monkeypatch.setitem(sys.modules, "keyring", None)
     no_key_res = evaluate_video_judge(
         http_backend,
         "media://clip",

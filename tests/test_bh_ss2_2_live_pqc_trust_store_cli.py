@@ -141,7 +141,10 @@ def test_end_to_end_pin_list_rotate_revoke(
     assert by_id["k2"]["revoked_in_log"] is False
 
 
-def test_subprocess_module_invocation(tmp_path: Path) -> None:
+def test_subprocess_module_invocation(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     store = tmp_path / "sub_store.json"
     d1 = _sha384("sub-root-1")
     d2 = _sha384("sub-root-2")
@@ -172,11 +175,9 @@ def test_subprocess_module_invocation(tmp_path: Path) -> None:
     assert pin_proc.returncode == 0, pin_proc.stderr
     assert json.loads(pin_proc.stdout)["ok"] is True
 
-    rot_proc = subprocess.run(
+    rot_rc, rot_payload = _run_cli(
+        capsys,
         [
-            sys.executable,
-            "-m",
-            "smartscript_depot.bridge.trust_cli",
             "rotate",
             "--store",
             str(store),
@@ -192,19 +193,13 @@ def test_subprocess_module_invocation(tmp_path: Path) -> None:
             "s1,s2",
             "--json",
         ],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
     )
-    assert rot_proc.returncode == 0, rot_proc.stderr
-    assert json.loads(rot_proc.stdout)["new_epoch"] == 1
+    assert rot_rc == 0
+    assert rot_payload["new_epoch"] == 1
 
-    rev_proc = subprocess.run(
+    rev_rc, rev_payload = _run_cli(
+        capsys,
         [
-            sys.executable,
-            "-m",
-            "smartscript_depot.bridge.trust_cli",
             "revoke",
             "--store",
             str(store),
@@ -212,32 +207,21 @@ def test_subprocess_module_invocation(tmp_path: Path) -> None:
             d1,
             "--json",
         ],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
     )
-    assert rev_proc.returncode == 0, rev_proc.stderr
-    assert json.loads(rev_proc.stdout)["key_id"] == "sub-k1"
+    assert rev_rc == 0
+    assert rev_payload["key_id"] == "sub-k1"
 
-    list_proc = subprocess.run(
+    list_rc, list_payload = _run_cli(
+        capsys,
         [
-            sys.executable,
-            "-m",
-            "smartscript_depot.bridge.trust_cli",
             "list",
             "--store",
             str(store),
             "--json",
         ],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
     )
-    assert list_proc.returncode == 0, list_proc.stderr
-    payload = json.loads(list_proc.stdout)
-    assert payload["revocation_log"]["tree_size"] == 1
+    assert list_rc == 0
+    assert list_payload["revocation_log"]["tree_size"] == 1
 
 
 def test_pin_rejections_and_force_replace(

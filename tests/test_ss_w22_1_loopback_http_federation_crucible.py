@@ -5,8 +5,6 @@ from __future__ import annotations
 import socket
 from pathlib import Path
 
-import pytest
-
 from smartscript_depot.benchmarks.federation_failover_crucible import (
     LoopbackHttpCrucibleReceipt,
     LoopbackScenarioReceipt,
@@ -101,8 +99,12 @@ def test_loopback_http_crucible_closes_all_listening_sockets() -> None:
 
     assert len(receipt.mirror_ports) == 3
     for port in receipt.mirror_ports:
-        with pytest.raises(OSError), socket.create_connection(("127.0.0.1", port), timeout=0.5):
-            pass
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", port))
 
 
 def test_legacy_in_memory_crucible_labelled_unit_verified() -> None:
