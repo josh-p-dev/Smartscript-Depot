@@ -9,6 +9,7 @@ Zero third-party MCP SDK or external runtime dependencies.
 
 from __future__ import annotations
 
+import argparse
 import base64
 import binascii
 import contextlib
@@ -31,7 +32,11 @@ from smartscript_depot.constitution.kernel import (
     AirlockScrubber,
     AirlockViolationError,
 )
-from smartscript_depot.core.registry import PackNotFoundError, PackRegistry
+from smartscript_depot.core.registry import (
+    PackNotFoundError,
+    PackRegistry,
+    PackTrustError,
+)
 from smartscript_depot.explain import explain_pack
 from smartscript_depot.multimodal.still_gate import (
     StillImageValidationError,
@@ -205,9 +210,19 @@ def _safe_error_text(exc: Exception) -> str:
     return sanitized
 
 
-def build_default_registry() -> PackRegistry:
+def build_default_registry(
+    *,
+    pqc_strict: bool = False,
+    trusted_keys: dict[str, bytes] | None = None,
+    trust_store_dir: Path | str | None = None,
+) -> PackRegistry:
     """Build a PackRegistry covering every subdirectory under ``packs/``."""
-    registry = PackRegistry(include_defaults=True)
+    registry = PackRegistry(
+        include_defaults=True,
+        pqc_strict=pqc_strict,
+        trusted_keys=trusted_keys,
+        trust_store_dir=trust_store_dir,
+    )
     if _PACKS_DIR.is_dir():
         for entry in sorted(_PACKS_DIR.iterdir()):
             if entry.is_dir() and not entry.name.startswith(("_", ".")):
@@ -548,9 +563,19 @@ def _normalize_still_questions(args: dict[str, Any]) -> list[StillQuestion]:
 class McpServer:
     """Pure-stdlib MCP JSON-RPC 2.0 dispatcher over SmartScript Depot."""
 
-    def __init__(self, pack_registry: PackRegistry | None = None) -> None:
+    def __init__(
+        self,
+        pack_registry: PackRegistry | None = None,
+        *,
+        pqc_strict: bool = False,
+    ) -> None:
         self.registry = (
-            pack_registry if pack_registry is not None else build_default_registry()
+            pack_registry
+            if pack_registry is not None
+            else build_default_registry(pqc_strict=pqc_strict)
+        )
+        self.pqc_strict = bool(pqc_strict) or bool(
+            getattr(self.registry, "pqc_strict", False)
         )
         self._tool_handlers = {
             "depot_do": self._tool_depot_do,
@@ -704,7 +729,11 @@ class McpServer:
         if not isinstance(uri, str) or not uri.strip():
             msg = "resources/read requires non-empty string param 'uri'"
             raise ValueError(msg)
-        path = self.registry.resolve_uri(uri)
+        path = (
+            self.registry.verify_pack_path(uri)
+            if self.pqc_strict
+            else self.registry.resolve_uri(uri)
+        )
         raw_text = path.read_text(encoding="utf-8")
         try:
             parsed = json.loads(raw_text)
@@ -744,6 +773,12 @@ class McpServer:
         manifest = args.get("manifest")
         if isinstance(uri, str) and uri.strip():
             uri_str = uri.strip()
+            if self.pqc_strict:
+                return self.registry.load_manifest(
+                    uri_str,
+                    resolve_inheritance=True,
+                    pqc_strict=True,
+                ).to_dict()
             if uri_str.startswith("depot://"):
                 return self.registry.load_manifest(uri_str, resolve_inheritance=True).to_dict()
             path = self.registry.resolve_uri(uri_str)
@@ -753,12 +788,17 @@ class McpServer:
                 raise TypeError(msg)
             return parsed
         if isinstance(manifest, dict):
+            if self.pqc_strict:
+                msg = "PQC_UNSIGNED_PACK: inline manifest rejected under pqc_strict=True"
+                raise PackTrustError(msg)
             return manifest
         msg = f"{tool_name} requires 'uri', 'target', or 'manifest'"
         raise ValueError(msg)
 
     def _tool_depot_explain(self, args: dict[str, Any]) -> dict[str, Any]:
         uri = _require_first_str_arg(args, ("uri", "target"))
+        if self.pqc_strict:
+            self.registry.load_manifest(uri, resolve_inheritance=True, pqc_strict=True)
         tree = explain_pack(uri, registry=self.registry)
         return {"uri": uri, "explanation": tree}
 
@@ -862,7 +902,7 @@ class McpServer:
                 policy=policy,
                 manifest_loader=_loader,
             )
-        except (AirlockViolationError, ConfigSecretLeakError):
+        except (AirlockViolationError, ConfigSecretLeakError, PackTrustError):
             raise
         except (ValueError, TypeError, OSError) as exc:
             return {"ok": False, "error": _safe_error_text(exc)}
@@ -898,7 +938,7 @@ class McpServer:
             manifest = loaded_manifest
 
         hmac_key = args.get("hmac_key")
-        require_signature = bool(args.get("require_signature", False))
+        require_signature = bool(args.get("require_signature", False)) or self.pqc_strict
         now_utc = args.get("now_utc")
 
         report = verify_bundle_attestation(
@@ -1064,18 +1104,38 @@ def _write_message(out_stream: Any, response: dict[str, Any], framing: str) -> N
     out_stream.flush()
 
 
+def _parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="smartscript_depot.bridge.mcp_server",
+        description="SmartScript Depot pure-stdlib MCP stdio server.",
+    )
+    parser.add_argument(
+        "--pqc-strict",
+        action="store_true",
+        default=False,
+        help="Fail closed unless packs pass FIPS 205 SLH-DSA verification and entry-point airlock.",
+    )
+    parser.add_argument(
+        "--trust-store-dir",
+        default=None,
+        help="Directory containing trusted *.pk.json FIPS 205 SLH-DSA public keys.",
+    )
+    return parser.parse_args(argv)
+
+
 def run_stdio_server(
     stdin: Any = None,
     stdout: Any = None,
     *,
     pack_registry: PackRegistry | None = None,
+    pqc_strict: bool = False,
 ) -> int:
     """Run the SmartScript Depot MCP stdio server until clean EOF.
 
     Auto-detects both newline-delimited JSON-RPC and LSP/MCP ``Content-Length``
     framing per incoming request and replies using the matching framing.
     """
-    server = McpServer(pack_registry=pack_registry)
+    server = McpServer(pack_registry=pack_registry, pqc_strict=pqc_strict)
     in_stream, out_stream, is_binary = _resolve_stdio_streams(stdin, stdout)
     reader = _read_message_binary if is_binary else _read_message_text
 
@@ -1107,6 +1167,15 @@ def run_stdio_server(
             _write_message(out_stream, response, framing)
 
 
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_cli_args(argv)
+    registry = build_default_registry(
+        pqc_strict=args.pqc_strict,
+        trust_store_dir=args.trust_store_dir,
+    )
+    return run_stdio_server(pack_registry=registry, pqc_strict=args.pqc_strict)
+
+
 __all__ = [
     "AIRLOCK_BLOCK_MESSAGE",
     "DEFAULT_PROTOCOL_VERSION",
@@ -1114,9 +1183,10 @@ __all__ = [
     "TOOL_DEFINITIONS",
     "McpServer",
     "build_default_registry",
+    "main",
     "run_stdio_server",
 ]
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_stdio_server())
+    raise SystemExit(main())
