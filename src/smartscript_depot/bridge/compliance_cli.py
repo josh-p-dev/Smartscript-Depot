@@ -470,6 +470,9 @@ def build_compliance_bundle(
 
     overall_compliant = (
         total_packs > 0
+        and pqc_compliant_count == total_packs
+        and unsigned_count == 0
+        and unverified_pqc_count == 0
         and deprecated_alg_count == 0
         and malformed_envelope_count == 0
         and signature_invalid_count == 0
