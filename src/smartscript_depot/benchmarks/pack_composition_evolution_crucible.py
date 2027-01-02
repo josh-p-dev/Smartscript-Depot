@@ -31,6 +31,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from smartscript_depot.benchmarks._crucible_shared import (
+    is_sha384_hex as _is_sha384_hex,
+)
+from smartscript_depot.benchmarks._crucible_shared import (
+    sha384_hex as _sha384_hex,
+)
 from smartscript_depot.core.canonical import canonical_json_bytes
 from smartscript_depot.core.dag import DagManifest
 from smartscript_depot.core.executor import DagExecutor
@@ -59,8 +65,6 @@ BUNDLED_PACK_URIS: tuple[str, ...] = (
     "depot://library/ci-failure-triage",
 )
 
-_SHA384_HEX_LEN = 96
-_HEX_CHARS = frozenset("0123456789abcdef")
 _TIER_KEYS: tuple[str, ...] = ("S0", "S1", "S2")
 
 # Synthetic regex patterns constructed without literal host paths or secret values.
@@ -83,20 +87,8 @@ class ReceiptIntegrityError(ValueError):
     """Raised when a ``CompositionEvolutionReceiptV1`` fails structural or SHA-384 checks."""
 
 
-def _is_sha384_hex(value: Any) -> bool:
-    return (
-        isinstance(value, str)
-        and len(value) == _SHA384_HEX_LEN
-        and all(ch in _HEX_CHARS for ch in value)
-    )
-
-
 def _is_exact_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
-
-
-def _sha384_hex(payload: Mapping[str, Any]) -> str:
-    return hashlib.sha384(canonical_json_bytes(dict(payload))).hexdigest()
 
 
 def _shannon_entropy(text: str) -> float:
@@ -553,7 +545,7 @@ def verify_composition_evolution_receipt(receipt_dict: Mapping[str, Any]) -> boo
         return False
 
     unsigned = {k: v for k, v in receipt_dict.items() if k != "receipt_sha384"}
-    expected_digest = _sha384_hex(unsigned)
+    expected_digest = _sha384_hex(canonical_json_bytes(dict(unsigned)))
     return hmac.compare_digest(sealed_digest, expected_digest)
 
 
@@ -687,7 +679,7 @@ def run_pack_composition_evolution_crucible(
         "evolution_seed": evolution_seed,
         "step_statuses": step_statuses,
     }
-    sealed_sha384 = _sha384_hex(unsigned)
+    sealed_sha384 = _sha384_hex(canonical_json_bytes(dict(unsigned)))
 
     return CompositionEvolutionReceiptV1(
         schema_version=RECEIPT_SCHEMA_VERSION,
