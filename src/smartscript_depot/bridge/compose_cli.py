@@ -14,8 +14,6 @@ import argparse
 import base64
 import binascii
 import json
-import os
-import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -32,6 +30,18 @@ from smartscript_depot.bridge._cli_shared import (
     positive_int,
     sha384_canonical_json,
     utc_now_iso,
+)
+from smartscript_depot.bridge._compose_presets import (
+    COMPOSE_PRESETS,
+    COMPOSE_SCHEMA_VERSION,
+    DEFAULT_READ_ONLY_POLICY,
+    PRECEDENCE_RULE,
+    PRESET_OFFLINE_POLICY,
+    add_compose_preset_args,
+    build_compose_report,
+    resolve_preset_packs,
+    select_compose_policy,
+    write_adoption_receipt,
 )
 from smartscript_depot.bridge.plan_cli import evaluate_pack_trust
 from smartscript_depot.bridge.trust_cli import TrustStoreError
@@ -67,64 +77,15 @@ from smartscript_depot.meta.composer import (
 from smartscript_depot.security.capability_policy_engine import (
     CapabilityFinding,
     CapabilityPolicy,
-    CapabilityPolicyRule,
     PolicyAction,
     PolicyLoadError,
     evaluate_manifest_permissions,
-    load_capability_policy,
 )
 from smartscript_depot.security.revocation_transparency_log import (
     CheckpointIntegrityError,
     TransparencyLogError,
 )
 from smartscript_depot.verification.effect_checker import check_manifest_effects
-
-COMPOSE_SCHEMA_VERSION = "depot.bridge.compose.v1"
-PRECEDENCE_RULE = "DENY > AUDIT > ALLOW"
-
-DEFAULT_READ_ONLY_POLICY = CapabilityPolicy(
-    policy_id="compose-default-read-only",
-    rules=(
-        CapabilityPolicyRule(
-            rule_id="allow-read-only",
-            action=PolicyAction.ALLOW,
-            capabilities=("read_only",),
-            reason="Default composition policy allows read_only effects only.",
-        ),
-    ),
-    default_action=PolicyAction.DENY,
-)
-
-# Built-in offline-executable presets mapped strictly to bundled packs in
-# src/smartscript_depot/packs/ that resolve and execute with status="ok" offline.
-COMPOSE_PRESETS: dict[str, tuple[str, ...]] = {
-    "pre-pr": (
-        "depot://verify/slice",
-        "depot://library/idea-distiller",
-    ),
-    "release": (
-        "depot://meta/smartscript-composer",
-        "depot://verify/slice",
-        "depot://library/idea-distiller",
-    ),
-}
-
-PRESET_OFFLINE_POLICY = CapabilityPolicy(
-    policy_id="compose-preset-offline",
-    rules=(
-        CapabilityPolicyRule(
-            rule_id="allow-preset-offline-3gear",
-            action=PolicyAction.ALLOW,
-            capabilities=("read_only", "s0_local", "s1_gate", "s2_fast", "net"),
-            reason=(
-                "Built-in offline presets run bundled packs with offline=True "
-                "(no outbound network calls); static effect inference marks "
-                "inherited 3-gear S1/S2 declarations as 'net'."
-            ),
-        ),
-    ),
-    default_action=PolicyAction.DENY,
-)
 
 __all__ = [
     "COMPOSE_PRESETS",
@@ -136,32 +97,6 @@ __all__ = [
     "format_compose_plain",
     "main",
 ]
-
-
-def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> Path:
-    """Atomically write JSON to path via sibling temp file + fsync + os.replace."""
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{target.name}.",
-        suffix=".tmp",
-        dir=str(target.parent),
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(serialized)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, target)
-    except BaseException:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-    return target
 
 
 @dataclass(frozen=True)
@@ -567,48 +502,6 @@ def _execute_pack_chain(
     )
 
 
-def _build_compose_report(
-    *,
-    ok: bool,
-    mode: str,
-    goal: str,
-    executed_at_utc: str,
-    elapsed_ms: float,
-    policy: CapabilityPolicy,
-    policy_path: str | None,
-    policy_reports: list[dict[str, Any]],
-    violations: list[dict[str, Any]],
-    plan_digest: str,
-    plan_stages: list[dict[str, Any]],
-    execution: dict[str, Any] | None,
-    receipt_payload: Mapping[str, Any],
-    adoption_receipt: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    policy_source = str(policy_path) if policy_path else f"builtin:{policy.policy_id}"
-    report: dict[str, Any] = {
-        "schema_version": COMPOSE_SCHEMA_VERSION,
-        "ok": ok,
-        "mode": mode,
-        "goal": goal,
-        "executed_at_utc": executed_at_utc,
-        "elapsed_ms": elapsed_ms,
-        "policy_gate": {
-            "passed": not violations,
-            "policy_id": policy.policy_id,
-            "policy_source": policy_source,
-            "precedence": PRECEDENCE_RULE,
-            "pack_verdicts": policy_reports,
-            "violations": violations,
-        },
-        "plan": {"plan_digest_sha384": plan_digest, "stage_count": len(plan_stages), "stages": plan_stages},
-        "execution": execution,
-        "receipt_digest_sha384": sha384_canonical_json(receipt_payload),
-    }
-    if adoption_receipt is not None:
-        report["adoption_receipt"] = adoption_receipt
-    return report
-
-
 def compose_packs(
     goal: str,
     *,
@@ -630,15 +523,7 @@ def compose_packs(
 ) -> tuple[dict[str, Any], int]:
     """Run the 4-stage multi-pack composition pipeline and return (report, exit_code)."""
     t0 = time.perf_counter()
-    resolved_packs: Sequence[str] | None = packs
-    effective_offline = offline
-    if preset is not None:
-        if preset not in COMPOSE_PRESETS:
-            msg = f"Unknown preset {preset!r}; expected one of: {', '.join(sorted(COMPOSE_PRESETS))}"
-            raise ValueError(msg)
-        if not resolved_packs:
-            resolved_packs = COMPOSE_PRESETS[preset]
-        effective_offline = True
+    resolved_packs, effective_offline, match_source = resolve_preset_packs(preset, packs, offline=offline)
 
     registry, reg_roots = _build_registry(
         packs_dirs=packs_dirs,
@@ -648,19 +533,14 @@ def compose_packs(
         public_key=public_key,
     )
     selected = (
-        [_load_resolved_pack(t, registry, stage_index=i, match_score=1.0, match_source="preset" if preset and not packs else "explicit_pack") for i, t in enumerate(resolved_packs, start=1)]
+        [_load_resolved_pack(t, registry, stage_index=i, match_score=1.0, match_source=match_source) for i, t in enumerate(resolved_packs, start=1)]
         if resolved_packs
         else _discover_matching_packs(goal, registry=registry, packs_dirs=packs_dirs, reg_roots=reg_roots, index_path=index_path, limit=limit)
     )
     if pqc_strict:
         _verify_selected_packs_pqc_strict(selected, registry, envelope_path=envelope)
 
-    if policy_path is not None:
-        policy = load_capability_policy(policy_path)
-    elif preset is not None:
-        policy = PRESET_OFFLINE_POLICY
-    else:
-        policy = DEFAULT_READ_ONLY_POLICY
+    policy = select_compose_policy(policy_path, preset, DEFAULT_READ_ONLY_POLICY)
     policy_reports = [_evaluate_pack_policy_gate(pack, policy) for pack in selected]
     violations = [rep for rep in policy_reports if not rep["allowed"]]
     plan_stages = [_build_plan_stage(pack, rep, registry) for pack, rep in zip(selected, policy_reports, strict=True)]
@@ -678,18 +558,18 @@ def compose_packs(
     }
     if violations:
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-        return _build_compose_report(**common_kw, ok=False, mode="dry_run" if dry_run else "live", elapsed_ms=elapsed_ms, execution=None, receipt_payload={"ok": False, "plan_digest_sha384": plan_digest, "violations": violations}), 1
+        return build_compose_report(**common_kw, ok=False, mode="dry_run" if dry_run else "live", elapsed_ms=elapsed_ms, execution=None, receipt_payload={"ok": False, "plan_digest_sha384": plan_digest, "violations": violations}), 1
     if dry_run:
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-        return _build_compose_report(**common_kw, ok=True, mode="dry_run", elapsed_ms=elapsed_ms, execution=None, receipt_payload={"ok": True, "mode": "dry_run", "plan_digest_sha384": plan_digest}), 0
+        return build_compose_report(**common_kw, ok=True, mode="dry_run", elapsed_ms=elapsed_ms, execution=None, receipt_payload={"ok": True, "mode": "dry_run", "plan_digest_sha384": plan_digest}), 0
 
     chain_receipt = _execute_pack_chain(selected, registry=registry, initial_inputs=initial_inputs or {}, offline=effective_offline, pqc_strict=pqc_strict)
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
     exec_ok = chain_receipt.status == "succeeded"
     adoption_receipt = chain_receipt.to_adoption_receipt_dict()
     if emit_adoption_receipt:
-        _atomic_write_json(Path(emit_adoption_receipt), adoption_receipt)
-    return _build_compose_report(
+        write_adoption_receipt(emit_adoption_receipt, adoption_receipt)
+    return build_compose_report(
         **common_kw,
         ok=exec_ok,
         mode="live",
@@ -759,17 +639,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("goal", nargs="*", help="Goal description used to discover and rank matching packs.")
     parser.add_argument("--pack", action="append", default=None, help="Explicit pack URI or path to include in the chain (repeatable).")
-    parser.add_argument(
-        "--preset",
-        choices=sorted(COMPOSE_PRESETS),
-        default=None,
-        help="Built-in offline preset mapping to bundled depot packs.",
-    )
-    parser.add_argument(
-        "--emit-adoption-receipt",
-        default=None,
-        help="Atomically write the depot.adoption_receipt.v1 JSON telemetry receipt to this path.",
-    )
+    add_compose_preset_args(parser)
     parser.add_argument("--packs-dir", action="append", default=None, help="Local pack directory to include (repeatable).")
     add_common_cli_args(parser, registry_root=True)
     parser.add_argument("--index", default=None, help="Path to a depot index manifest JSON file.")
