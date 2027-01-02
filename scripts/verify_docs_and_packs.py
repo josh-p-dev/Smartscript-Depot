@@ -11,6 +11,9 @@ Pure Python 3.11+ stdlib gate that:
 4. Executes every bundled ``depot://library/*.smartscript.json`` pack offline
    via ``DagExecutor(registry=PackRegistry()).execute(..., offline=True)`` and
    asserts zero ``UNRESOLVED_REF`` errors and zero unexpected execution errors.
+5. Iterates dynamically over every registered preset in ``COMPOSE_PRESETS``,
+   executes each preset offline (``offline=True``), and asserts ``ok=True``,
+   non-empty ``receipt_digest_sha384``, and ``violations == []``.
 """
 
 from __future__ import annotations
@@ -27,6 +30,8 @@ from pathlib import Path
 from typing import Any
 
 import smartscript_depot
+from smartscript_depot.bridge._compose_presets import COMPOSE_PRESETS
+from smartscript_depot.bridge.compose_cli import compose_packs
 from smartscript_depot.core.executor import DagExecutor
 from smartscript_depot.core.registry import PackRegistry
 
@@ -472,15 +477,101 @@ def verify_library_packs_offline(
     }
 
 
+def verify_compose_presets_offline(
+    *,
+    presets: Mapping[str, Sequence[str]] | None = None,
+) -> dict[str, Any]:
+    """Execute every registered ``COMPOSE_PRESETS`` entry offline and fail closed."""
+    preset_map = COMPOSE_PRESETS if presets is None else presets
+    results: list[dict[str, Any]] = []
+    failures: list[dict[str, Any]] = []
+
+    for preset_name in sorted(preset_map):
+        try:
+            report, exit_code = compose_packs("", preset=preset_name, offline=True)
+        except Exception as exc:  # noqa: BLE001
+            item: dict[str, Any] = {
+                "preset": preset_name,
+                "ok": False,
+                "exit_code": None,
+                "violations": [],
+                "receipt_digest_sha384": "",
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+            results.append(item)
+            failures.append(item)
+            continue
+
+        report_ok = bool(report.get("ok"))
+        policy_gate = report.get("policy_gate")
+        raw_violations = policy_gate.get("violations") if isinstance(policy_gate, Mapping) else None
+        if isinstance(raw_violations, Sequence) and not isinstance(raw_violations, (str, bytes)):
+            violations = list(raw_violations)
+            violations_valid = True
+        else:
+            violations = []
+            violations_valid = False
+        receipt_digest = str(report.get("receipt_digest_sha384") or "").strip()
+
+        reasons: list[str] = []
+        if exit_code != 0:
+            reasons.append(f"exit_code={exit_code}")
+        if not report_ok:
+            reasons.append("ok=False")
+        if not receipt_digest:
+            reasons.append("missing receipt_digest_sha384")
+        if not violations_valid:
+            reasons.append("missing policy_gate.violations")
+        elif violations:
+            reasons.append(f"violations={len(violations)}")
+
+        if not reasons:
+            results.append(
+                {
+                    "preset": preset_name,
+                    "ok": True,
+                    "exit_code": exit_code,
+                    "violations": [],
+                    "receipt_digest_sha384": receipt_digest,
+                }
+            )
+            continue
+
+        execution = report.get("execution")
+        exec_error = execution.get("error") if isinstance(execution, Mapping) else None
+        error_msg = "; ".join(reasons)
+        if exec_error:
+            error_msg = f"{error_msg} ({exec_error})"
+        item = {
+            "preset": preset_name,
+            "ok": False,
+            "exit_code": exit_code,
+            "violations": violations,
+            "receipt_digest_sha384": receipt_digest,
+            "error": error_msg,
+        }
+        results.append(item)
+        failures.append(item)
+
+    return {
+        "checked": len(results),
+        "failed_count": len(failures),
+        "results": results,
+        "failures": failures,
+    }
+
+
 def _format_plain(report: Mapping[str, Any]) -> str:
     cmds = report["cli_commands"]
     uris = report["doc_uris"]
     packs = report["library_packs"]
+    presets = report["compose_presets"]
     lines = [
         f"verify_docs_and_packs: ok={report['ok']} strict={report['strict']} package={report['package_file']}",
         f"  cli_commands: checked={cmds['checked']} failed={cmds['failed_count']} ec2={cmds['ec2_count']}",
         f"  doc_uris:     checked={uris['checked']} failed={uris['failed_count']}",
         f"  library_packs: checked={packs['checked']} failed={packs['failed_count']} unresolved_ref={packs['unresolved_ref_count']}",
+        f"  compose_presets: checked={presets['checked']} failed={presets['failed_count']}",
     ]
     for fail in cmds["failures"]:
         lines.append(
@@ -490,6 +581,8 @@ def _format_plain(report: Mapping[str, Any]) -> str:
         lines.append(f"  [URI FAIL] {fail['source']}: {fail['uri']} ({fail['error']})")
     for fail in packs["failures"]:
         lines.append(f"  [PACK FAIL] {fail['uri']}: status={fail['status']} ({fail['error']})")
+    for fail in presets["failures"]:
+        lines.append(f"  [PRESET FAIL] {fail['preset']}: rc={fail['exit_code']} ({fail['error']})")
     return "\n".join(lines)
 
 
@@ -558,12 +651,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     cli_report = verify_doc_commands(commands, cli_cmd=cli_cmd, repo_root=repo_root, strict=bool(args.strict))
     uri_report = verify_doc_uris(uris, registry=registry)
     pack_report = verify_library_packs_offline(registry=registry, packs_dir=packs_dir)
+    preset_report = verify_compose_presets_offline()
 
     ok = (
         cli_report["failed_count"] == 0
         and uri_report["failed_count"] == 0
         and pack_report["failed_count"] == 0
         and pack_report["checked"] > 0
+        and preset_report["failed_count"] == 0
+        and preset_report["checked"] > 0
     )
     report: dict[str, Any] = {
         "schema_version": "depot.verify_docs_and_packs.v1",
@@ -575,6 +671,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "cli_commands": cli_report,
         "doc_uris": uri_report,
         "library_packs": pack_report,
+        "compose_presets": preset_report,
     }
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=True))

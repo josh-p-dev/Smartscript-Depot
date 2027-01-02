@@ -48,6 +48,25 @@ COMPOSE_PRESETS: dict[str, tuple[str, ...]] = {
         "depot://verify/slice",
         "depot://library/idea-distiller",
     ),
+    "audit": (
+        "depot://verify/slice",
+        "depot://library/living-issue-auditor",
+        "depot://library/release-asset-verifier",
+    ),
+    "hygiene": (
+        "depot://library/public-hygiene-scrubber",
+        "depot://verify/slice",
+    ),
+    "triage": (
+        "depot://library/ci-failure-triage",
+        "depot://library/discussion-triage-and-reply",
+    ),
+    "living-issue": (
+        "depot://library/living-issue-author",
+        "depot://library/living-issue-auditor",
+        "depot://library/living-issue-memory-sync",
+        "depot://library/living-issue-context-packer",
+    ),
 }
 
 PRESET_OFFLINE_POLICY = CapabilityPolicy(
