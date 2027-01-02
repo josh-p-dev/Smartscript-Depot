@@ -5,40 +5,56 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 TRANSPARENCY_LOG_SCHEMA_VERSION = "depot.security.revocation_transparency_log.v1"
+CHECKPOINT_ENVELOPE_SCHEMA_VERSION = "depot.security.revocation_checkpoint_envelope.v1"
 SHA384_HEX_LEN = 96
 EMPTY_TREE_ROOT_SHA384 = hashlib.sha384(b"").hexdigest()
 LEAF_PREFIX = b"\x00"
 NODE_PREFIX = b"\x01"
 
 _LOWER_HEX_CHARS = frozenset("0123456789abcdef")
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
 
 __all__ = [
+    "CHECKPOINT_ENVELOPE_SCHEMA_VERSION",
     "EMPTY_TREE_ROOT_SHA384",
     "LEAF_PREFIX",
     "NODE_PREFIX",
     "SHA384_HEX_LEN",
     "TRANSPARENCY_LOG_SCHEMA_VERSION",
+    "CheckpointIntegrityError",
     "ConsistencyProof",
     "ConsistencyProofError",
     "InclusionProof",
     "InclusionProofError",
     "RevocationTransparencyLog",
+    "SplitViewDetectedError",
     "TransparencyLogCheckpoint",
     "TransparencyLogError",
+    "WitnessVerificationResult",
     "build_consistency_proof",
     "build_inclusion_proof",
     "canonical_revocation_leaf_bytes",
     "compute_merkle_root",
+    "fetch_witness_checkpoint_and_proof",
     "hash_leaf",
     "hash_node",
+    "load_checkpoint_from_disk",
+    "save_checkpoint_to_disk",
     "verify_consistency_proof",
     "verify_inclusion_proof",
+    "verify_witness_against_checkpoint",
 ]
 
 LeafInput = Mapping[str, Any] | str | bytes | bytearray | memoryview
@@ -54,6 +70,40 @@ class InclusionProofError(TransparencyLogError):
 
 class ConsistencyProofError(TransparencyLogError):
     """Raised when a Merkle consistency proof is malformed or fails verification."""
+
+
+class CheckpointIntegrityError(TransparencyLogError):
+    """Raised when a persisted transparency log checkpoint fails integrity verification."""
+
+
+class SplitViewDetectedError(ConsistencyProofError):
+    """Raised when a remote witness equivocates or serves inconsistent history."""
+
+
+@dataclass(frozen=True, slots=True)
+class WitnessVerificationResult:
+    """Outcome of verifying a remote witness against a trusted local checkpoint."""
+
+    consistent: bool
+    split_view_detected: bool
+    reason: str
+    local_tree_size: int
+    remote_tree_size: int
+    local_root_hash: str
+    remote_root_hash: str
+    witness_url: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "consistent": self.consistent,
+            "split_view_detected": self.split_view_detected,
+            "reason": self.reason,
+            "local_tree_size": self.local_tree_size,
+            "remote_tree_size": self.remote_tree_size,
+            "local_root_hash": self.local_root_hash,
+            "remote_root_hash": self.remote_root_hash,
+            "witness_url": self.witness_url,
+        }
 
 
 def _is_power_of_two(value: int) -> bool:
@@ -628,3 +678,246 @@ class RevocationTransparencyLog:
             old_root_hash=_mth(self._leaf_hashes[:m]),
             new_root_hash=_mth(self._leaf_hashes[:n]),
         )
+
+
+def _canonical_json_bytes(payload: Mapping[str, Any]) -> bytes:
+    return json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("ascii")
+
+
+def save_checkpoint_to_disk(
+    checkpoint: TransparencyLogCheckpoint,
+    path: str | Path,
+) -> Path:
+    """Atomically persist a transparency log checkpoint with a SHA-384 integrity envelope."""
+    if not isinstance(checkpoint, TransparencyLogCheckpoint):
+        msg = "checkpoint must be a TransparencyLogCheckpoint"
+        raise CheckpointIntegrityError(msg)
+
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    cp_dict = checkpoint.to_dict()
+    integrity_sha384 = hashlib.sha384(_canonical_json_bytes(cp_dict)).hexdigest()
+    envelope = {
+        "schema_version": CHECKPOINT_ENVELOPE_SCHEMA_VERSION,
+        "checkpoint": cp_dict,
+        "integrity_sha384": integrity_sha384,
+    }
+    envelope_bytes = _canonical_json_bytes(envelope)
+
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=target.parent,
+            prefix=".checkpoint.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(envelope_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+    except OSError as exc:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        msg = f"Failed to atomically persist checkpoint to {target}: {exc}"
+        raise CheckpointIntegrityError(msg) from exc
+    return target
+
+
+def load_checkpoint_from_disk(path: str | Path) -> TransparencyLogCheckpoint:
+    """Load and SHA-384 verify a persisted transparency log checkpoint, failing closed."""
+    target = Path(path)
+    try:
+        raw_bytes = target.read_bytes()
+    except OSError as exc:
+        msg = f"Failed to read checkpoint file {target}: {exc}"
+        raise CheckpointIntegrityError(msg) from exc
+
+    try:
+        envelope = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        msg = f"Malformed JSON in checkpoint file {target}: {exc}"
+        raise CheckpointIntegrityError(msg) from exc
+
+    if not isinstance(envelope, Mapping):
+        msg = "Checkpoint envelope must be a JSON object"
+        raise CheckpointIntegrityError(msg)
+    if envelope.get("schema_version") != CHECKPOINT_ENVELOPE_SCHEMA_VERSION:
+        msg = "Checkpoint envelope schema_version mismatch"
+        raise CheckpointIntegrityError(msg)
+
+    cp_dict = envelope.get("checkpoint")
+    if not isinstance(cp_dict, Mapping):
+        msg = "Checkpoint envelope missing valid 'checkpoint' object"
+        raise CheckpointIntegrityError(msg)
+
+    recorded_digest = _require_sha384_hex(
+        envelope.get("integrity_sha384"),
+        "integrity_sha384",
+        CheckpointIntegrityError,
+    )
+    computed_digest = hashlib.sha384(_canonical_json_bytes(cp_dict)).hexdigest()
+    if not hmac.compare_digest(computed_digest, recorded_digest):
+        msg = (
+            "Checkpoint SHA-384 integrity mismatch: "
+            f"expected {recorded_digest}, got {computed_digest}"
+        )
+        raise CheckpointIntegrityError(msg)
+
+    try:
+        return TransparencyLogCheckpoint.from_dict(cp_dict)
+    except TransparencyLogError as exc:
+        msg = f"Invalid checkpoint payload: {exc}"
+        raise CheckpointIntegrityError(msg) from exc
+
+
+def _validate_witness_url(witness_url: str, *, allow_loopback_only: bool) -> str:
+    if not isinstance(witness_url, str) or not witness_url:
+        msg = "witness_url must be a non-empty URL string"
+        raise TransparencyLogError(msg)
+    parsed = urllib.parse.urlparse(witness_url)
+    allowed_schemes = ("http",) if allow_loopback_only else ("http", "https")
+    if parsed.scheme not in allowed_schemes:
+        msg = f"Unsupported witness URL scheme: {parsed.scheme!r}"
+        raise TransparencyLogError(msg)
+    host = parsed.hostname or ""
+    if allow_loopback_only and host not in _LOOPBACK_HOSTS:
+        msg = f"Non-loopback witness host rejected: {host!r}"
+        raise TransparencyLogError(msg)
+    if not host:
+        msg = "witness_url must include a host"
+        raise TransparencyLogError(msg)
+    return witness_url
+
+
+def fetch_witness_checkpoint_and_proof(
+    witness_url: str,
+    old_size: int,
+    *,
+    timeout_s: float = 10.0,
+    allow_loopback_only: bool = True,
+) -> tuple[TransparencyLogCheckpoint, ConsistencyProof]:
+    """Fetch a remote witness checkpoint and consistency proof over HTTP(S)."""
+    validated_url = _validate_witness_url(witness_url, allow_loopback_only=allow_loopback_only)
+    m = _require_non_neg_int(old_size, "old_size", ConsistencyProofError)
+
+    parsed = urllib.parse.urlparse(validated_url)
+    query_items = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+    query_items = [(k, v) for k, v in query_items if k != "old_size"]
+    query_items.append(("old_size", str(m)))
+    request_url = urllib.parse.urlunparse(
+        parsed._replace(query=urllib.parse.urlencode(query_items))
+    )
+
+    handlers: list[urllib.request.BaseHandler] = [urllib.request.HTTPHandler()]
+    if parsed.scheme == "https":
+        handlers.append(urllib.request.HTTPSHandler())
+    opener = urllib.request.build_opener(*handlers)
+    try:
+        with opener.open(request_url, timeout=timeout_s) as response:
+            status = getattr(response, "status", 200)
+            status = getattr(response, "status", 200)
+            if status != 200:
+                msg = f"Witness returned HTTP {status}"
+                raise TransparencyLogError(msg)
+            body = response.read()
+    except urllib.error.HTTPError as exc:
+        msg = f"Witness HTTP error {exc.code}: {exc.reason}"
+        raise TransparencyLogError(msg) from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        msg = f"Witness transport error for {request_url}: {exc}"
+        raise TransparencyLogError(msg) from exc
+
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        msg = f"Malformed JSON response from witness {request_url}: {exc}"
+        raise TransparencyLogError(msg) from exc
+
+    if not isinstance(payload, Mapping):
+        msg = "Witness response must be a JSON object"
+        raise TransparencyLogError(msg)
+    if "checkpoint" not in payload or "consistency_proof" not in payload:
+        msg = "Witness response missing 'checkpoint' or 'consistency_proof'"
+        raise TransparencyLogError(msg)
+
+    remote_cp = TransparencyLogCheckpoint.from_dict(payload["checkpoint"])
+    proof = ConsistencyProof.from_dict(payload["consistency_proof"])
+    return remote_cp, proof
+
+
+def verify_witness_against_checkpoint(
+    local_checkpoint: TransparencyLogCheckpoint,
+    witness_url: str,
+    *,
+    timeout_s: float = 10.0,
+    allow_loopback_only: bool = True,
+    raise_on_split_view: bool = True,
+) -> WitnessVerificationResult:
+    """Verify a remote HTTP witness against a local persisted checkpoint.
+
+    Detects rollback, same-size root equivocation, and inconsistent append-only
+    history proofs, failing closed with ``SplitViewDetectedError`` by default.
+    """
+    local_cp = _coerce_checkpoint(local_checkpoint, "local_checkpoint")
+    remote_cp, proof = fetch_witness_checkpoint_and_proof(
+        witness_url,
+        local_cp.tree_size,
+        timeout_s=timeout_s,
+        allow_loopback_only=allow_loopback_only,
+    )
+
+    split_reason: str | None = None
+    if remote_cp.tree_size < local_cp.tree_size:
+        split_reason = "witness_tree_size_rollback"
+    elif remote_cp.tree_size == local_cp.tree_size and not hmac.compare_digest(
+        remote_cp.root_hash, local_cp.root_hash
+    ):
+        split_reason = "equivocating_root_same_size"
+    elif proof.old_size != local_cp.tree_size or proof.new_size != remote_cp.tree_size:
+        split_reason = "consistency_proof_size_mismatch"
+    elif not verify_consistency_proof(
+        local_cp,
+        remote_cp,
+        proof.proof_path,
+        raise_on_error=False,
+    ):
+        split_reason = "consistency_proof_invalid"
+
+    if split_reason is not None:
+        result = WitnessVerificationResult(
+            consistent=False,
+            split_view_detected=True,
+            reason=split_reason,
+            local_tree_size=local_cp.tree_size,
+            remote_tree_size=remote_cp.tree_size,
+            local_root_hash=local_cp.root_hash,
+            remote_root_hash=remote_cp.root_hash,
+            witness_url=witness_url,
+        )
+        if raise_on_split_view:
+            msg = (
+                f"Split-view detected from witness {witness_url}: {split_reason} "
+                f"(local_size={local_cp.tree_size}, remote_size={remote_cp.tree_size}, "
+                f"local_root={local_cp.root_hash[:16]}, remote_root={remote_cp.root_hash[:16]})"
+            )
+            raise SplitViewDetectedError(msg)
+        return result
+
+    return WitnessVerificationResult(
+        consistent=True,
+        split_view_detected=False,
+        reason="consistent_append_only",
+        local_tree_size=local_cp.tree_size,
+        remote_tree_size=remote_cp.tree_size,
+        local_root_hash=local_cp.root_hash,
+        remote_root_hash=remote_cp.root_hash,
+        witness_url=witness_url,
+    )
