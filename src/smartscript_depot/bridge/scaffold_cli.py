@@ -12,6 +12,7 @@ Supports both ``init-pack <name>`` subcommand and direct ``<name>`` positional i
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import keyword
 import re
@@ -39,6 +40,7 @@ DEFAULT_PACK_VERSION = "0.1.0"
 DEFAULT_AUTHOR = "community"
 _VALID_IDENT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
 _MAX_SLUG_LEN = 64
+_ENTRY_CALLABLE_PRIORITY = ("run", "main", "execute", "handle", "cli")
 
 __all__ = [
     "DEFAULT_AUTHOR",
@@ -126,10 +128,92 @@ def _safe_write(target: Path, data: bytes | str) -> None:
         raise ScaffoldError(f"Atomic write failed for {target}: {exc}") from exc
 
 
+def _extract_docstring_summary(tree: ast.Module) -> str:
+    raw = (ast.get_docstring(tree, clean=True) or "").strip()
+    if not raw:
+        return ""
+    first_para = raw.split("\n\n", 1)[0]
+    return " ".join(line.strip() for line in first_para.splitlines() if line.strip())
+
+
+def _inspect_python_script(raw_path: str | Path) -> dict[str, Any]:
+    """Inspect a Python script via pure stdlib AST after Bucket-A hygiene scanning."""
+    script_path = Path(raw_path)
+    label = script_path.name or "script.py"
+    if not script_path.is_file():
+        raise ScaffoldError(f"--from-script file not found or not a regular file: {label}")
+    try:
+        source_text = script_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ScaffoldError(f"Failed to read --from-script '{label}': {exc}") from exc
+
+    hygiene_hits = scan_text_for_hygiene_violations(source_text, label=label)
+    if hygiene_hits:
+        raise ScaffoldError(f"Bucket-A hygiene check failed for --from-script: {'; '.join(hygiene_hits)}")
+
+    try:
+        tree = ast.parse(source_text, filename=label)
+    except SyntaxError as exc:
+        loc = f"line {exc.lineno}, column {exc.offset}" if exc.lineno is not None else "unknown location"
+        raise ScaffoldError(f"Syntax error in --from-script '{label}' at {loc}: {exc.msg}") from exc
+
+    func_map: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not node.name.startswith("_"):
+            func_map.setdefault(node.name, node)
+
+    public_functions = list(func_map)
+    entry_callable = next((n for n in _ENTRY_CALLABLE_PRIORITY if n in func_map), public_functions[0] if public_functions else None)
+    entry_node = func_map.get(entry_callable) if entry_callable is not None else None
+    entry_params = (
+        [a.arg for a in (*entry_node.args.posonlyargs, *entry_node.args.args, *entry_node.args.kwonlyargs)]
+        if entry_node is not None
+        else []
+    )
+    return {
+        "source_name": label,
+        "source_sha384": sha384_bytes(source_text.encode("utf-8")),
+        "docstring": _extract_docstring_summary(tree),
+        "entry_callable": entry_callable,
+        "public_functions": public_functions,
+        "entry_params": entry_params,
+    }
+
+
 def _render_manifest(
-    *, namespace: str, slug: str, module_slug: str, description: str, effect_row: str, author: str, created_utc: str
+    *,
+    namespace: str,
+    slug: str,
+    module_slug: str,
+    description: str,
+    effect_row: str,
+    author: str,
+    created_utc: str,
+    source_meta: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     pack_id = f"{namespace}/{slug}"
+    step_params: dict[str, Any] = {"handler": f"{module_slug}.py", "effect_row": effect_row}
+    metadata: dict[str, Any] = {
+        "created_utc": created_utc,
+        "author": author,
+        "pqc_signable": True,
+        "digest_algorithm": "sha384",
+        "manifest_schema": MANIFEST_SCHEMA_VERSION,
+    }
+    expr_target = f"{module_slug}.py"
+    if source_meta is not None:
+        entry = source_meta.get("entry_callable")
+        if entry:
+            step_params["entry_callable"] = entry
+            expr_target = f"{module_slug}.py:{entry}"
+        metadata.update({
+            "crystallized_from": source_meta["source_name"],
+            "source_sha384": source_meta["source_sha384"],
+            "ast_parsed_only": True,
+            "entry_callable": entry,
+            "public_functions": list(source_meta["public_functions"]),
+            "entry_params": list(source_meta["entry_params"]),
+        })
     return {
         "schema_version": MANIFEST_SCHEMA_VERSION,
         "id": pack_id,
@@ -151,24 +235,60 @@ def _render_manifest(
             "properties": {"ok": {"type": "boolean"}, "pack_id": {"type": "string"}, "echo": {"type": "string"}},
             "additionalProperties": True,
         },
-        "steps": [{"id": "s0_execute", "kind": "det", "params": {"handler": f"{module_slug}.py", "effect_row": effect_row}}],
-        "expr": {"mode": "sequential", "handler": f"{module_slug}.py"},
+        "steps": [{"id": "s0_execute", "kind": "det", "params": step_params}],
+        "expr": {"op": "call", "target": expr_target},
         "tags": list(dict.fromkeys([namespace, effect_row, "community"])),
-        "metadata": {
-            "created_utc": created_utc,
-            "author": author,
-            "pqc_signable": True,
-            "digest_algorithm": "sha384",
-            "manifest_schema": MANIFEST_SCHEMA_VERSION,
-        },
+        "metadata": metadata,
     }
 
 
-def _render_handler(*, pack_id: str, description: str, effect_row: str) -> str:
+def _render_handler(
+    *,
+    pack_id: str,
+    description: str,
+    effect_row: str,
+    source_meta: Mapping[str, Any] | None = None,
+) -> str:
+    safe_doc = description.replace('"""', "'''")
+    if source_meta is None:
+        return textwrap.dedent(f'''\
+            """SmartScript handler for {pack_id}.
+
+            {safe_doc}
+            """
+
+            from __future__ import annotations
+
+            from collections.abc import Mapping
+            from typing import Any
+
+            PACK_ID = "{pack_id}"
+            EFFECT_ROW = "{effect_row}"
+
+            __all__ = ["EFFECT_ROW", "PACK_ID", "run"]
+
+
+            def run(inputs: Mapping[str, Any]) -> dict[str, Any]:
+                """Execute the pack handler using pure Python standard library logic."""
+                if not isinstance(inputs, Mapping):
+                    msg = "inputs must be a mapping"
+                    raise TypeError(msg)
+                raw_query = inputs.get("query", "")
+                echo = "" if raw_query is None else str(raw_query)
+                return {{
+                    "ok": True,
+                    "pack_id": PACK_ID,
+                    "effect_row": EFFECT_ROW,
+                    "echo": echo,
+                }}
+            ''')
+    source_name_lit = json.dumps(source_meta["source_name"])
+    entry_lit = repr(source_meta["entry_callable"])
+    funcs_lit = repr(tuple(source_meta["public_functions"]))
     return textwrap.dedent(f'''\
         """SmartScript handler for {pack_id}.
 
-        {description}
+        {safe_doc}
         """
 
         from __future__ import annotations
@@ -178,12 +298,15 @@ def _render_handler(*, pack_id: str, description: str, effect_row: str) -> str:
 
         PACK_ID = "{pack_id}"
         EFFECT_ROW = "{effect_row}"
+        SOURCE_SCRIPT = {source_name_lit}
+        ENTRY_CALLABLE = {entry_lit}
+        PUBLIC_FUNCTIONS = {funcs_lit}
 
-        __all__ = ["EFFECT_ROW", "PACK_ID", "run"]
+        __all__ = ["EFFECT_ROW", "ENTRY_CALLABLE", "PACK_ID", "PUBLIC_FUNCTIONS", "SOURCE_SCRIPT", "run"]
 
 
         def run(inputs: Mapping[str, Any]) -> dict[str, Any]:
-            """Execute the pack handler using pure Python standard library logic."""
+            """Execute the crystallized pack wrapper using pure Python standard library logic."""
             if not isinstance(inputs, Mapping):
                 msg = "inputs must be a mapping"
                 raise TypeError(msg)
@@ -193,6 +316,7 @@ def _render_handler(*, pack_id: str, description: str, effect_row: str) -> str:
                 "ok": True,
                 "pack_id": PACK_ID,
                 "effect_row": EFFECT_ROW,
+                "entry_callable": ENTRY_CALLABLE,
                 "echo": echo,
             }}
         ''')
@@ -308,6 +432,39 @@ def _sign_manifest_with_fips205(*, manifest_path: Path, target_dir: Path, slug: 
     }
 
 
+def _verify_pack_offline(*, uri: str, namespace: str, target_dir: Path, sign: bool) -> dict[str, Any]:
+    from smartscript_depot.core.algebra import AlgebraCompileError
+    from smartscript_depot.core.dag import DagValidationError
+    from smartscript_depot.core.executor import DagExecutor
+    from smartscript_depot.core.registry import PackRegistry, PackTrustError
+
+    trust_store_dir = target_dir / "trust_store" if sign else None
+    try:
+        registry = PackRegistry(
+            include_defaults=False,
+            discover_plugins=False,
+            pqc_strict=sign,
+            trust_store_dir=trust_store_dir,
+        )
+        registry.register_root(namespace, target_dir)
+        executor = DagExecutor(registry=registry, offline=True, pqc_strict=sign)
+        receipt = executor.execute(uri)
+    except (DagValidationError, AlgebraCompileError, PackTrustError, OSError, TypeError, ValueError) as exc:
+        raise ScaffoldError(f"Offline verification failed for {uri}: {exc}") from exc
+    if receipt.status != "ok":
+        raise ScaffoldError(
+            f"Offline verification failed for {uri}: status={receipt.status!r}, "
+            f"error={receipt.outputs.get('error')!r}"
+        )
+    return {
+        "ok": True,
+        "status": receipt.status,
+        "script_id": receipt.script_id,
+        "run_id": receipt.run_id,
+        "provenance": receipt.provenance,
+    }
+
+
 def scaffold_pack(
     name: str,
     *,
@@ -318,15 +475,23 @@ def scaffold_pack(
     author: str = DEFAULT_AUTHOR,
     sign: bool = False,
     force: bool = False,
+    from_script: str | Path | None = None,
+    verify_offline: bool = False,
 ) -> dict[str, Any]:
     """Scaffold a ready-to-run SmartScript v2.1 pack bundle on disk."""
     slug = _validate_identifier(name, field_name="pack name")
     norm_ns = _validate_identifier(namespace, field_name="namespace")
     norm_effect = _validate_effect_row(effect_row)
+    source_meta = _inspect_python_script(from_script) if from_script is not None else None
     module_slug = slug.replace("-", "_")
     pack_id = f"{norm_ns}/{slug}"
     uri = f"depot://{pack_id}"
-    desc = description.strip() if isinstance(description, str) and description.strip() else f"Community SmartScript pack {pack_id} ({norm_effect})."
+    if isinstance(description, str) and description.strip():
+        desc = description.strip()
+    elif source_meta is not None and source_meta["docstring"]:
+        desc = str(source_meta["docstring"])
+    else:
+        desc = f"Community SmartScript pack {pack_id} ({norm_effect})."
     norm_author = author.strip() if isinstance(author, str) and author.strip() else DEFAULT_AUTHOR
 
     target_dir = Path(output_dir) if output_dir is not None else Path.cwd() / slug
@@ -340,15 +505,21 @@ def scaffold_pack(
     manifest_bytes = (
         json.dumps(
             _render_manifest(
-                namespace=norm_ns, slug=slug, module_slug=module_slug, description=desc,
-                effect_row=norm_effect, author=norm_author, created_utc=utc_now_iso(),
+                namespace=norm_ns,
+                slug=slug,
+                module_slug=module_slug,
+                description=desc,
+                effect_row=norm_effect,
+                author=norm_author,
+                created_utc=utc_now_iso(),
+                source_meta=source_meta,
             ),
             indent=2,
             sort_keys=True,
         )
         + "\n"
     ).encode("utf-8")
-    handler_text = _render_handler(pack_id=pack_id, description=desc, effect_row=norm_effect)
+    handler_text = _render_handler(pack_id=pack_id, description=desc, effect_row=norm_effect, source_meta=source_meta)
     test_text = _render_test_module(namespace=norm_ns, slug=slug, module_slug=module_slug, pack_id=pack_id, uri=uri, effect_row=norm_effect)
     readme_text = _render_readme(pack_id=pack_id, uri=uri, slug=slug, module_slug=module_slug, description=desc, effect_row=norm_effect)
 
@@ -372,6 +543,10 @@ def scaffold_pack(
         signing_meta = _sign_manifest_with_fips205(manifest_path=target_dir / manifest_name, target_dir=target_dir, slug=slug)
         written.extend([signing_meta["signature_sidecar"], signing_meta["public_key_file"]])
 
+    verification: dict[str, Any] | None = None
+    if verify_offline:
+        verification = _verify_pack_offline(uri=uri, namespace=norm_ns, target_dir=target_dir, sign=sign)
+
     result: dict[str, Any] = {
         "ok": True,
         "pack_id": pack_id,
@@ -390,6 +565,16 @@ def scaffold_pack(
     }
     if signing_meta:
         result.update(signing_meta)
+    if source_meta is not None:
+        result.update({
+            "crystallized": True,
+            "source_script": source_meta["source_name"],
+            "entry_callable": source_meta["entry_callable"],
+            "public_functions": list(source_meta["public_functions"]),
+        })
+    if verification is not None:
+        result["verified_offline"] = True
+        result["verification"] = verification
     return result
 
 
@@ -411,6 +596,11 @@ def _format_plain(result: Mapping[str, Any]) -> str:
             f"Signature Sidecar: {result['signature_sidecar']}",
             f"Trust Store Dir: {result['trust_store_dir']}",
         ])
+    if result.get("crystallized"):
+        lines.append(f"Crystallized From: {result['source_script']} (entry={result['entry_callable']})")
+    if result.get("verified_offline"):
+        v = result["verification"]
+        lines.append(f"Offline Verified: True (status={v['status']}, provenance={v['provenance']})")
     lines.append("Next Commands:")
     lines.extend(f"  {cmd}" for cmd in result["next_commands"])
     return "\n".join(lines)
@@ -426,6 +616,8 @@ def _handle_cli(args: argparse.Namespace) -> int:
         author=args.author,
         sign=bool(args.sign),
         force=bool(args.force),
+        from_script=args.from_script,
+        verify_offline=bool(args.verify_offline),
     )
     emit_json_or_text(result, as_json=bool(args.json), plain_formatter=_format_plain)
     return 0
@@ -448,6 +640,8 @@ _CLI_SPEC = CliSpec(
         (("--author",), {"default": DEFAULT_AUTHOR, "help": "Pack author metadata."}),
         (("--sign",), {"action": "store_true", "help": "Generate an ephemeral FIPS 205 SLH-DSA keypair and sign the manifest."}),
         (("--force",), {"action": "store_true", "help": "Overwrite existing scaffolded files in the target directory."}),
+        (("--from-script",), {"default": None, "help": "Existing Python script to crystallize via pure AST parsing without executing it."}),
+        (("--verify-offline",), {"action": "store_true", "help": "Smoke-verify the scaffolded pack offline via DagExecutor."}),
     ),
 )
 
