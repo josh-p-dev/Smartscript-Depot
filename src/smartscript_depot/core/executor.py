@@ -1,10 +1,46 @@
 from __future__ import annotations
 
+import logging
 import uuid
-from dataclasses import dataclass, field
 from typing import Any
 
-from smartscript_depot.core.algebra import ExecContext, compile_expr
+from smartscript_depot.core._executor_cells import (
+    RunState as _RunState,
+)
+from smartscript_depot.core._executor_cells import (
+    assemble_signed_receipt,
+    build_step_ref_resolver,
+    call_s1_router,
+    call_s2_router,
+    execute_expr_manifest,
+    execute_s0_node,
+    execute_s1_node,
+    execute_s2_node,
+    finalize_verdict_and_status,
+    propagate_sub_receipt_failure,
+    run_s0_step,
+    run_s1_step,
+    run_s2_step,
+)
+from smartscript_depot.core._executor_cells import (
+    g8_action_for_verdict as _g8_action_for_verdict,  # noqa: F401
+)
+from smartscript_depot.core._executor_cells import (
+    needs_work_verdict as _needs_work_verdict,  # noqa: F401
+)
+from smartscript_depot.core._executor_cells import (
+    s1_unavailable as _s1_unavailable,  # noqa: F401
+)
+from smartscript_depot.core._executor_cells import (
+    s2_unavailable as _s2_unavailable,  # noqa: F401
+)
+from smartscript_depot.core._executor_cells import (
+    step_receipt_status as _step_receipt_status,  # noqa: F401
+)
+from smartscript_depot.core._executor_cells import (
+    verdict_name as _verdict_name,  # noqa: F401
+)
+from smartscript_depot.core.algebra import compile_expr
 from smartscript_depot.core.dag import (
     DagManifest,
     DagNode,
@@ -12,11 +48,17 @@ from smartscript_depot.core.dag import (
     topological_sort_steps,
 )
 from smartscript_depot.core.registry import PackRegistry, PackTrustError
-from smartscript_depot.core.verdicts import (
-    ALIGNMENT_VERDICTS,
-    AlignmentVerdict,
-    ConstitutionalVerdictV1,
-    SmartScriptRunReceipt,
+from smartscript_depot.core.verdicts import SmartScriptRunReceipt
+
+_logger = logging.getLogger(__name__)
+
+_DEFAULT_ROUTER_ERRORS: tuple[type[BaseException], ...] = (
+    OSError,
+    ValueError,
+    TypeError,
+    KeyError,
+    AttributeError,
+    ImportError,
 )
 
 
@@ -42,98 +84,35 @@ def _default_blood_accelerator() -> Any:
 def _try_create_default_router() -> Any:
     """Lazily construct CapabilityRouter when available, else return None."""
     try:
-        from smartscript_depot.config.router import CapabilityRouter  # type: ignore[import-not-found]
-    except ImportError:
+        from smartscript_depot.config.router import (
+            CapabilityRouter,  # type: ignore[import-not-found]
+        )
+    except ImportError as exc:
+        _logger.warning(
+            "default_router_unavailable stage=import error_type=%s detail=%s",
+            type(exc).__name__,
+            exc,
+            extra={
+                "event": "default_router_unavailable",
+                "stage": "import",
+                "error_type": type(exc).__name__,
+            },
+        )
         return None
     try:
         return CapabilityRouter()
-    except Exception:  # noqa: BLE001
-        return None
-
-
-def _s1_unavailable(step_id: str, error: str) -> dict[str, Any]:
-    return {
-        "ok": False,
-        "verdict": AlignmentVerdict.INTELLIGENCE_UNAVAILABLE.value,
-        "escalate": True,
-        "provenance": "intelligence_unavailable",
-        "error": error,
-        "step_id": step_id,
-    }
-
-
-def _s2_unavailable(step: DagNode, error: str) -> dict[str, Any]:
-    return {
-        "ok": False,
-        "verdict": AlignmentVerdict.INTELLIGENCE_UNAVAILABLE.value,
-        "kind": step.kind,
-        "step_id": step.id,
-        "provenance": "intelligence_unavailable",
-        "error": error,
-    }
-
-
-def _step_receipt_status(result: dict[str, Any]) -> str:
-    if result.get("verdict") == AlignmentVerdict.INTELLIGENCE_UNAVAILABLE.value:
-        return "degraded"
-    if result.get("ok") is False:
-        return "error"
-    return "ok"
-
-
-def _g8_action_for_verdict(raw_verdict: str) -> str:
-    if raw_verdict == AlignmentVerdict.VIOLATION.value:
-        return "halt"
-    if raw_verdict == AlignmentVerdict.INTELLIGENCE_UNAVAILABLE.value or raw_verdict.startswith(
-        "ESCALATE"
-    ):
-        return "escalate"
-    return "proceed"
-
-
-def _needs_work_verdict(
-    provenance: str,
-    evidence_refs: list[str] | None = None,
-) -> ConstitutionalVerdictV1 | dict[str, Any]:
-    refs = list(evidence_refs) if evidence_refs else []
-    if "NEEDS_WORK" in ALIGNMENT_VERDICTS:
-        return ConstitutionalVerdictV1(
-            verdict="NEEDS_WORK",
-            g8_action="escalate",
-            provenance=provenance,
-            evidence_refs=refs,
+    except _DEFAULT_ROUTER_ERRORS as exc:
+        _logger.warning(
+            "default_router_unavailable stage=init error_type=%s detail=%s",
+            type(exc).__name__,
+            exc,
+            extra={
+                "event": "default_router_unavailable",
+                "stage": "init",
+                "error_type": type(exc).__name__,
+            },
         )
-    return {
-        "verdict": "NEEDS_WORK",
-        "g8_action": "escalate",
-        "provenance": provenance,
-        "evidence_refs": refs,
-    }
-
-
-def _verdict_name(verdict: ConstitutionalVerdictV1 | dict[str, Any] | None) -> str:
-    if isinstance(verdict, ConstitutionalVerdictV1):
-        return verdict.verdict
-    if isinstance(verdict, dict):
-        return str(verdict.get("verdict", ""))
-    return ""
-
-
-@dataclass
-class _RunState:
-    script_id: str
-    run_id: str
-    ctx: dict[str, Any]
-    active_router: Any
-    explicit_router: Any
-    has_explicit_router: bool
-    next_seen: tuple[str, ...]
-    step_receipts: list[dict[str, Any]] = field(default_factory=list)
-    outputs: dict[str, Any] = field(default_factory=dict)
-    final_verdict: ConstitutionalVerdictV1 | dict[str, Any] | None = None
-    last_provenance: str = "s0_deterministic"
-    has_error: bool = False
-    offline: bool = False
+        return None
 
 
 class DagExecutor:
@@ -192,14 +171,7 @@ class DagExecutor:
         context: dict[str, Any],
         step_outputs: dict[str, Any],
     ) -> dict[str, Any]:
-        action = str(step.params.get("action") or step.id)
-        payload = {
-            "step_id": step.id,
-            "params": step.params,
-            "context_keys": sorted(context.keys()),
-            "deps": {dep: step_outputs.get(dep) for dep in step.depends_on},
-        }
-        return self.blood_accelerator.run_s0(action, payload)
+        return run_s0_step(step, context, step_outputs, self.blood_accelerator)
 
     def _run_s1(
         self,
@@ -210,39 +182,14 @@ class DagExecutor:
         *,
         is_offline: bool = False,
     ) -> dict[str, Any]:
-        if active_router is None:
-            reason = "Offline mode enabled" if is_offline else "No intelligence router attached"
-            return _s1_unavailable(step.id, reason)
-
-        out, used_invoke, err = self._call_s1_router(step, context, step_outputs, active_router)
-        if err is not None:
-            return _s1_unavailable(step.id, err)
-        if not isinstance(out, dict):
-            return _s1_unavailable(step.id, f"Invalid S1 response type: {type(out).__name__}")
-        if (
-            out.get("ok") is False
-            or str(out.get("status", "")).lower() == "intelligence_unavailable"
-            or str(out.get("verdict", "")).upper()
-            == AlignmentVerdict.INTELLIGENCE_UNAVAILABLE.value
-        ):
-            err_msg = str(out.get("error") or out.get("reason") or "S1 intelligence unavailable")
-            return _s1_unavailable(step.id, err_msg)
-
-        out = dict(out)
-        jev_call_id = out.get("jev_call_id")
-        if not jev_call_id and isinstance(out.get("raw"), dict):
-            jev_call_id = out["raw"].get("jev_call_id")
-        if jev_call_id:
-            out["jev_call_id"] = jev_call_id
-        if used_invoke:
-            out.setdefault("ok", True)
-            out.setdefault("verdict", AlignmentVerdict.ALIGNED.value)
-            out.setdefault("escalate", False)
-            out.setdefault("provenance", "s1_jev_live" if jev_call_id else "s1_invoke")
-            out.setdefault("step_id", step.id)
-        elif jev_call_id and out.get("provenance") in (None, "", "s1_invoke", "s1_gate"):
-            out["provenance"] = "s1_jev_live"
-        return out
+        return run_s1_step(
+            step,
+            context,
+            step_outputs,
+            active_router,
+            is_offline=is_offline,
+            call_router_fn=self._call_s1_router,
+        )
 
     def _call_s1_router(
         self,
@@ -251,20 +198,7 @@ class DagExecutor:
         step_outputs: dict[str, Any],
         active_router: Any,
     ) -> tuple[Any, bool, str | None]:
-        try:
-            if hasattr(active_router, "gate_s1"):
-                out = active_router.gate_s1(step=step, context=context, step_outputs=step_outputs)
-                return out, False, None
-            if hasattr(active_router, "invoke_s1"):
-                primitive = str(step.params.get("primitive") or step.params.get("action") or step.id)
-                prompt = str(step.params.get("prompt") or step.params.get("text") or "")
-                raw_options = step.params.get("options")
-                options = raw_options if isinstance(raw_options, dict) else None
-                out = active_router.invoke_s1(primitive, prompt, options=options)
-                return out, True, None
-        except Exception as err:  # noqa: BLE001
-            return None, False, str(err)
-        return None, False, "Router does not implement gate_s1 or invoke_s1"
+        return call_s1_router(step, context, step_outputs, active_router)
 
     def _run_s2(
         self,
@@ -275,24 +209,14 @@ class DagExecutor:
         *,
         is_offline: bool = False,
     ) -> dict[str, Any]:
-        if active_router is None:
-            reason = "Offline mode enabled" if is_offline else "No intelligence router attached"
-            return _s2_unavailable(step, reason)
-
-        out, err = self._call_s2_router(step, context, step_outputs, active_router)
-        if err is not None:
-            return _s2_unavailable(step, err)
-        if not isinstance(out, dict):
-            return _s2_unavailable(step, f"Invalid S2 response type: {type(out).__name__}")
-        if (
-            out.get("ok") is False
-            or str(out.get("status", "")).lower() in ("intelligence_unavailable", "error")
-            or str(out.get("verdict", "")).upper()
-            == AlignmentVerdict.INTELLIGENCE_UNAVAILABLE.value
-        ):
-            err_msg = str(out.get("error") or out.get("reason") or "S2 intelligence unavailable")
-            return _s2_unavailable(step, err_msg)
-        return out
+        return run_s2_step(
+            step,
+            context,
+            step_outputs,
+            active_router,
+            is_offline=is_offline,
+            call_router_fn=self._call_s2_router,
+        )
 
     def _call_s2_router(
         self,
@@ -301,46 +225,19 @@ class DagExecutor:
         step_outputs: dict[str, Any],
         active_router: Any,
     ) -> tuple[Any, str | None]:
-        try:
-            if hasattr(active_router, "reason_s2"):
-                return active_router.reason_s2(
-                    step=step, context=context, step_outputs=step_outputs
-                ), None
-            if hasattr(active_router, "invoke_s2"):
-                raw_messages = step.params.get("messages")
-                if isinstance(raw_messages, list):
-                    messages = raw_messages
-                else:
-                    prompt = str(step.params.get("prompt") or step.params.get("task") or step.id)
-                    messages = [{"role": "user", "content": prompt}]
-                need = str(step.params.get("need") or "reasoning")
-                return active_router.invoke_s2(messages, need=need), None
-        except Exception as err:  # noqa: BLE001
-            return None, str(err)
-        return None, "Router does not implement reason_s2 or invoke_s2"
+        return call_s2_router(step, context, step_outputs, active_router)
 
     def _build_step_ref_resolver(
         self,
         manifest: DagManifest,
         state: _RunState,
     ) -> Any:
-        try:
-            from smartscript_depot.core.ref_resolver import StepRefResolver  # type: ignore[import-not-found]
-        except ImportError:
-            return None
-        return StepRefResolver(
+        return build_step_ref_resolver(
             registry=self.registry,
-            router=state.active_router,
             blood_accelerator=self.blood_accelerator,
             manifest=manifest,
-            bindings=dict(manifest.params),
-            execute_manifest_fn=lambda sub_ref, sub_ctx: self.execute(
-                sub_ref,
-                context=sub_ctx,
-                router=state.active_router,
-                _seen=state.next_seen,
-                offline=state.offline,
-            ),
+            state=state,
+            execute_fn=self.execute,
         )
 
     def _execute_expr(
@@ -348,113 +245,13 @@ class DagExecutor:
         manifest: DagManifest,
         state: _RunState,
     ) -> SmartScriptRunReceipt:
-        if manifest.expr is None:
-            msg = f"Manifest {state.script_id!r} has no expr to execute"
-            raise ValueError(msg)
-        comb = compile_expr(manifest.expr)
-        exec_ctx = ExecContext(
-            inputs=dict(state.ctx),
-            bindings=dict(manifest.params),
-            budget_remaining_usd=state.ctx.get("budget_remaining_usd"),
-            router=state.active_router,
+        return execute_expr_manifest(
+            manifest,
+            state,
             registry=self.registry,
+            compile_expr_fn=compile_expr,
+            build_resolver_fn=self._build_step_ref_resolver,
         )
-        resolver = self._build_step_ref_resolver(manifest, state)
-        setattr(exec_ctx, "resolver", resolver)  # noqa: B010
-        setattr(exec_ctx, "manifest", manifest)  # noqa: B010
-        res = comb(state.ctx, exec_ctx)
-        raw_verdict = (
-            res.verdict
-            if res.verdict in ALIGNMENT_VERDICTS or res.verdict == "UNRESOLVED_REF"
-            else AlignmentVerdict.ALIGNED.value
-        )
-        error_code: str | None = None
-        final_verdict: ConstitutionalVerdictV1 | dict[str, Any]
-        if raw_verdict == "UNRESOLVED_REF":
-            status = "error"
-            error_code = "UNRESOLVED_REF"
-            state.outputs["error_code"] = "UNRESOLVED_REF"
-            final_verdict = _needs_work_verdict(res.provenance, list(res.evidence_refs))
-        elif raw_verdict == AlignmentVerdict.VIOLATION.value:
-            status = "violation"
-            final_verdict = ConstitutionalVerdictV1(
-                verdict=raw_verdict,
-                g8_action="halt",
-                provenance=res.provenance,
-                evidence_refs=list(res.evidence_refs),
-            )
-        elif raw_verdict == AlignmentVerdict.INTELLIGENCE_UNAVAILABLE.value:
-            status = "degraded"
-            final_verdict = ConstitutionalVerdictV1(
-                verdict=raw_verdict,
-                g8_action="escalate",
-                provenance=res.provenance,
-                evidence_refs=list(res.evidence_refs),
-            )
-        elif raw_verdict.startswith("ESCALATE"):
-            status = "ok" if res.ok and not state.has_error else "error"
-            final_verdict = ConstitutionalVerdictV1(
-                verdict=raw_verdict,
-                g8_action="escalate",
-                provenance=res.provenance,
-                evidence_refs=list(res.evidence_refs),
-            )
-        elif not res.ok or state.has_error:
-            status = "error"
-            raw_verdict = "NEEDS_WORK"
-            final_verdict = _needs_work_verdict(res.provenance, list(res.evidence_refs))
-        else:
-            status = "ok"
-            final_verdict = ConstitutionalVerdictV1(
-                verdict=raw_verdict,
-                g8_action="proceed",
-                provenance=res.provenance,
-                evidence_refs=list(res.evidence_refs),
-            )
-
-        jev_call_id: Any = None
-        if isinstance(res.value, dict) and res.value.get("jev_call_id"):
-            jev_call_id = res.value["jev_call_id"]
-        else:
-            for entry in exec_ctx.trace:
-                if isinstance(entry, dict) and entry.get("jev_call_id"):
-                    jev_call_id = entry["jev_call_id"]
-                    break
-
-        step_receipt: dict[str, Any] = {
-            "step": "expr",
-            "kind": "expr",
-            "op": manifest.expr.get("op") or manifest.expr.get("engine"),
-            "status": status,
-            "ok": res.ok,
-            "verdict": raw_verdict,
-            "provenance": res.provenance,
-            "cost_usd": res.cost_usd,
-            "latency_ms": res.latency_ms,
-            "evidence_refs": list(res.evidence_refs),
-            "error": res.error,
-            "trace": list(exec_ctx.trace),
-        }
-        if error_code is not None:
-            step_receipt["error_code"] = error_code
-        if jev_call_id:
-            step_receipt["jev_call_id"] = jev_call_id
-            state.outputs["jev_call_id"] = jev_call_id
-
-        state.step_receipts.append(step_receipt)
-        state.outputs["value"] = res.value
-        state.outputs["error"] = res.error
-        receipt = SmartScriptRunReceipt(
-            script_id=state.script_id,
-            run_id=state.run_id,
-            status=status,
-            provenance=res.provenance,
-            verdict=final_verdict,
-            step_receipts=state.step_receipts,
-            outputs=state.outputs,
-        )
-        receipt.sign()
-        return receipt
 
     def _propagate_sub_receipt_failure(
         self,
@@ -463,118 +260,16 @@ class DagExecutor:
         *,
         on_error: str | None = None,
     ) -> None:
-        if on_error == "continue":
-            return
-        if sub_receipt.status == "violation":
-            state.final_verdict = (
-                sub_receipt.verdict
-                if sub_receipt.verdict is not None
-                else ConstitutionalVerdictV1(
-                    verdict=AlignmentVerdict.VIOLATION.value,
-                    g8_action="halt",
-                    provenance=sub_receipt.provenance,
-                )
-            )
-            return
-        if sub_receipt.status == "degraded":
-            if _verdict_name(state.final_verdict) != AlignmentVerdict.VIOLATION.value:
-                state.final_verdict = (
-                    sub_receipt.verdict
-                    if sub_receipt.verdict is not None
-                    else ConstitutionalVerdictV1(
-                        verdict=AlignmentVerdict.INTELLIGENCE_UNAVAILABLE.value,
-                        g8_action="escalate",
-                        provenance=sub_receipt.provenance,
-                    )
-                )
-            return
-        if sub_receipt.status == "error":
-            state.has_error = True
+        propagate_sub_receipt_failure(sub_receipt, state, on_error=on_error)
 
     def _execute_s0_step(self, step: DagNode, state: _RunState) -> None:
-        result = self._run_s0(step, state.ctx, state.outputs)
-        state.last_provenance = str(result.get("backend") or "s0_deterministic")
-        step_status = _step_receipt_status(result)
-        if step_status == "error":
-            if step.on_error == "continue":
-                step_status = "ok"
-            else:
-                state.has_error = True
-        state.step_receipts.append(
-            {"step": step.id, "kind": step.kind, "status": step_status, "output": result}
-        )
-        state.outputs[step.id] = result
+        execute_s0_node(step, state, self._run_s0)
 
     def _execute_s1_step(self, step: DagNode, state: _RunState) -> None:
-        result = self._run_s1(
-            step,
-            state.ctx,
-            state.outputs,
-            state.active_router,
-            is_offline=state.offline,
-        )
-        state.last_provenance = str(result.get("provenance") or "s1_gate")
-        raw_verdict = result.get("verdict")
-        if isinstance(raw_verdict, ConstitutionalVerdictV1):
-            state.final_verdict = raw_verdict
-        elif isinstance(raw_verdict, str) and raw_verdict in ALIGNMENT_VERDICTS:
-            state.final_verdict = ConstitutionalVerdictV1(
-                verdict=raw_verdict,
-                g8_action=_g8_action_for_verdict(raw_verdict),
-                provenance=state.last_provenance,
-            )
-        step_status = _step_receipt_status(result)
-        if step_status == "error" and step.on_error != "continue":
-            state.has_error = True
-        state.step_receipts.append(
-            {
-                "step": step.id,
-                "kind": step.kind,
-                "status": step_status,
-                "output": result,
-            }
-        )
-        state.outputs[step.id] = result
+        execute_s1_node(step, state, self._run_s1)
 
     def _execute_s2_step(self, step: DagNode, state: _RunState) -> None:
-        result = self._run_s2(
-            step,
-            state.ctx,
-            state.outputs,
-            state.active_router,
-            is_offline=state.offline,
-        )
-        default_prov = (
-            "s2_openrouter_live"
-            if result.get("model") or result.get("usage") or result.get("cache_hit") is not None
-            else "s2_router"
-        )
-        state.last_provenance = str(result.get("provenance") or default_prov)
-        raw_verdict = result.get("verdict")
-        if raw_verdict == AlignmentVerdict.INTELLIGENCE_UNAVAILABLE.value:
-            state.final_verdict = ConstitutionalVerdictV1(
-                verdict=AlignmentVerdict.INTELLIGENCE_UNAVAILABLE.value,
-                g8_action="escalate",
-                provenance=state.last_provenance,
-            )
-        elif raw_verdict == AlignmentVerdict.VIOLATION.value:
-            state.final_verdict = ConstitutionalVerdictV1(
-                verdict=AlignmentVerdict.VIOLATION.value,
-                g8_action="halt",
-                provenance=state.last_provenance,
-            )
-        step_status = _step_receipt_status(result)
-        if step_status == "error" and step.on_error != "continue":
-            state.has_error = True
-        state.step_receipts.append(
-            {
-                "step": step.id,
-                "kind": step.kind,
-                "status": step_status,
-                "output": result,
-            }
-        )
-        state.outputs[step.id] = result
+        execute_s2_node(step, state, self._run_s2)
 
     def _execute_call_step(self, step: DagNode, state: _RunState) -> None:
         if not step.ref:
@@ -620,28 +315,7 @@ class DagExecutor:
             self._execute_s0_step(step, state)
 
     def _finalize_verdict_and_status(self, state: _RunState) -> str:
-        verdict_name = _verdict_name(state.final_verdict)
-        if state.has_error and verdict_name not in {
-            AlignmentVerdict.VIOLATION.value,
-            AlignmentVerdict.INTELLIGENCE_UNAVAILABLE.value,
-        }:
-            state.final_verdict = _needs_work_verdict(state.last_provenance)
-            verdict_name = "NEEDS_WORK"
-        elif state.final_verdict is None:
-            state.final_verdict = ConstitutionalVerdictV1(
-                verdict=AlignmentVerdict.ALIGNED.value,
-                g8_action="proceed",
-                provenance=state.last_provenance,
-            )
-            verdict_name = AlignmentVerdict.ALIGNED.value
-
-        if verdict_name == AlignmentVerdict.VIOLATION.value:
-            return "violation"
-        if verdict_name == AlignmentVerdict.INTELLIGENCE_UNAVAILABLE.value:
-            return "degraded"
-        if state.has_error or verdict_name == "NEEDS_WORK":
-            return "error"
-        return "ok"
+        return finalize_verdict_and_status(state)
 
     def execute(
         self,
@@ -728,18 +402,12 @@ class DagExecutor:
                     raise
 
         status = self._finalize_verdict_and_status(state)
-
-        receipt = SmartScriptRunReceipt(
-            script_id=state.script_id,
-            run_id=state.run_id,
+        return assemble_signed_receipt(
+            state,
             status=status,
             provenance=state.last_provenance,
             verdict=state.final_verdict,
-            step_receipts=state.step_receipts,
-            outputs=state.outputs,
         )
-        receipt.sign()
-        return receipt
 
     def execute_federated_crucible(
         self,

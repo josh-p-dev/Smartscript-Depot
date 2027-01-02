@@ -63,6 +63,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ReceiptingMixin": ("smartscript_depot.core.mixins", "ReceiptingMixin"),
     "RetryMixin": ("smartscript_depot.core.mixins", "RetryMixin"),
     "StageRatchetMixin": ("smartscript_depot.core.mixins", "StageRatchetMixin"),
+    # Protocols
+    "RouterProtocol": ("smartscript_depot.core.protocols", "RouterProtocol"),
     # Registry
     "PackNotFoundError": ("smartscript_depot.core.registry", "PackNotFoundError"),
     "PackRegistry": ("smartscript_depot.core.registry", "PackRegistry"),
@@ -138,6 +140,7 @@ __all__ = [
     "Recurse",
     "Resolve",
     "RetryMixin",
+    "RouterProtocol",
     "SmartScript",
     "SmartScriptFactory",
     "SmartScriptRunReceipt",
