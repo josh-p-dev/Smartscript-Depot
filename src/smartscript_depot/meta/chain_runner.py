@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import heapq
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -13,6 +14,29 @@ from typing import Any
 from smartscript_depot.constitution.kernel import canonical_json_bytes
 from smartscript_depot.meta.composer import SmartScriptComposer, validate_opaque_s0_leaf
 from smartscript_depot.meta.stage_controller import ActiveDoPinStore, StageController
+
+ADOPTION_RECEIPT_SCHEMA_VERSION = "depot.adoption_receipt.v1"
+_GEAR_TIERS: tuple[str, ...] = ("S0", "S1", "S2")
+_GEAR_TIER_ALIASES: dict[str, str] = {
+    "s0": "S0",
+    "s0_local": "S0",
+    "s0_deterministic": "S0",
+    "det": "S0",
+    "local": "S0",
+    "s1": "S1",
+    "s1_gate": "S1",
+    "s1_calibrated": "S1",
+    "jev_s1": "S1",
+    "s2": "S2",
+    "s2_fast": "S2",
+    "s2_remediation": "S2",
+    "embedded_s2": "S2",
+    "agentic_explore": "S2",
+    "escalate_s2": "S2",
+    "harness_s2_5": "S2",
+    "s2_5": "S2",
+    "s2_5_harness": "S2",
+}
 
 
 class ChainValidationError(ValueError):
@@ -50,6 +74,8 @@ class ChainStepSpec:
     on_rollback: Callable[[dict[str, Any], Any], Any] | None = None
     opaque_leaf_meta: dict[str, Any] | None = None
     safety_source: str = ""
+    gear_tier: str | None = None
+    pack_uri: str = ""
 
 
 PackChainStep = ChainStepSpec
@@ -70,6 +96,9 @@ class StepExecutionReceipt:
     step_provenance_sha384: str
     error: str | None = None
     output_preview: Any = None
+    gear_tier: str | None = None
+    pack_uri: str = ""
+    elapsed_ms: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -84,6 +113,9 @@ class StepExecutionReceipt:
             "step_provenance_sha384": self.step_provenance_sha384,
             "error": self.error,
             "output_preview": copy.deepcopy(self.output_preview),
+            "gear_tier": self.gear_tier,
+            "pack_uri": self.pack_uri,
+            "elapsed_ms": self.elapsed_ms,
         }
 
 
@@ -122,6 +154,51 @@ class ChainExecutionReceipt:
     stage_rolled_back: bool
     chain_provenance_sha384: str
     step_outputs: dict[str, Any]
+    tier_counts: dict[str, int] = field(default_factory=lambda: {"S0": 0, "S1": 0, "S2": 0})
+    pack_uris: list[str] = field(default_factory=list)
+    total_steps: int | None = None
+    elapsed_ms: float = 0.0
+    receipt_sha384: str = ""
+    schema_version: str = ADOPTION_RECEIPT_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        self.tier_counts = _normalize_tier_counts(self.tier_counts)
+        self.pack_uris = [str(uri) for uri in self.pack_uris if str(uri).strip()]
+        if self.total_steps is None:
+            self.total_steps = len(self.step_receipts)
+        self.elapsed_ms = round(max(0.0, float(self.elapsed_ms)), 3)
+        if not self.receipt_sha384:
+            self.receipt_sha384 = _sha384_canonical(self._adoption_receipt_payload())
+
+    def _adoption_receipt_payload(self) -> dict[str, Any]:
+        counts = _normalize_tier_counts(self.tier_counts)
+        uris = list(self.pack_uris)
+        pack_uri = uris[0] if len(uris) == 1 else ",".join(uris)
+        total = len(self.step_receipts) if self.total_steps is None else int(self.total_steps)
+        dominant_gear = _dominant_gear_tier(counts)
+        return {
+            "schema_version": self.schema_version,
+            "execution_id": self.chain_id,
+            "chain_id": self.chain_id,
+            "status": self.status,
+            "pack_uri": pack_uri,
+            "pack_uris": uris,
+            "gear": dominant_gear,
+            "tier_counts": counts,
+            "total_steps": total,
+            "pareto_token_uplift": 0,
+            "pareto_usd_uplift": 0.0,
+            "elapsed_ms": round(max(0.0, float(self.elapsed_ms)), 3),
+            "started_utc": self.started_utc,
+            "completed_utc": self.completed_utc,
+            "chain_provenance_sha384": self.chain_provenance_sha384,
+        }
+
+    def to_adoption_receipt_dict(self) -> dict[str, Any]:
+        """Return a canonical JSON-serializable adoption telemetry receipt dict."""
+        payload = self._adoption_receipt_payload()
+        payload["receipt_sha384"] = self.receipt_sha384 or _sha384_canonical(payload)
+        return payload
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -137,7 +214,13 @@ class ChainExecutionReceipt:
             "pin_rolled_back": self.pin_rolled_back,
             "stage_rolled_back": self.stage_rolled_back,
             "chain_provenance_sha384": self.chain_provenance_sha384,
-            "step_outputs": copy.deepcopy(self.step_outputs),
+            "step_outputs": _normalize_for_json(self.step_outputs),
+            "tier_counts": dict(self.tier_counts),
+            "pack_uris": list(self.pack_uris),
+            "total_steps": int(self.total_steps or 0),
+            "elapsed_ms": self.elapsed_ms,
+            "receipt_sha384": self.receipt_sha384,
+            "schema_version": self.schema_version,
         }
 
 
@@ -147,6 +230,68 @@ def _utc_now_iso() -> str:
 
 def _sha384_canonical(payload: Any) -> str:
     return hashlib.sha384(canonical_json_bytes(payload)).hexdigest()
+
+
+def _normalize_gear_tier(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    token = value.strip().lower()
+    return _GEAR_TIER_ALIASES.get(token)
+
+
+def _normalize_tier_counts(raw: Mapping[str, Any] | None) -> dict[str, int]:
+    counts: dict[str, int] = dict.fromkeys(_GEAR_TIERS, 0)
+    if not isinstance(raw, Mapping):
+        return counts
+    for key, val in raw.items():
+        tier = _normalize_gear_tier(key)
+        if tier is None or isinstance(val, bool) or not isinstance(val, (int, float)):
+            continue
+        counts[tier] = max(0, int(val))
+    return counts
+
+
+def _dominant_gear_tier(tier_counts: Mapping[str, int]) -> str:
+    for tier in ("S2", "S1", "S0"):
+        if tier_counts.get(tier, 0) > 0:
+            return tier
+    return "S0"
+
+
+def _infer_step_gear_tier(step: ChainStepSpec, output: Any) -> str | None:
+    explicit = _normalize_gear_tier(step.gear_tier)
+    if explicit is not None:
+        return explicit
+    if not isinstance(output, Mapping):
+        return None
+    for key in ("gear_tier", "gear", "gear_used", "tier", "provenance"):
+        tier = _normalize_gear_tier(output.get(key))
+        if tier is not None:
+            return tier
+    inner_receipts = output.get("step_receipts")
+    if isinstance(inner_receipts, Sequence) and not isinstance(inner_receipts, (str, bytes)):
+        highest: str | None = None
+        rank = {"S0": 0, "S1": 1, "S2": 2}
+        for item in inner_receipts:
+            if not isinstance(item, Mapping):
+                continue
+            for key in ("gear_tier", "gear", "gear_used", "tier", "kind", "provenance"):
+                tier = _normalize_gear_tier(item.get(key))
+                if tier is not None and (highest is None or rank[tier] > rank[highest]):
+                    highest = tier
+        if highest is not None:
+            return highest
+    return None
+
+
+def _resolve_step_pack_uri(step: ChainStepSpec, output: Any) -> str:
+    if step.pack_uri.strip():
+        return step.pack_uri.strip()
+    if isinstance(output, Mapping):
+        pack_id = output.get("pack_id")
+        if isinstance(pack_id, str) and pack_id.strip():
+            return pack_id.strip()
+    return ""
 
 
 def _normalize_for_json(value: Any) -> Any:
@@ -388,9 +533,12 @@ def run_pack_chain(
     stage_snapshot = stage_controller.snapshot_state() if stage_controller is not None else None
 
     started_utc = _utc_now_iso()
+    chain_t0 = time.perf_counter()
     step_outputs: dict[str, Any] = {}
     step_provenances: dict[str, str] = {}
     step_receipts: list[StepExecutionReceipt] = []
+    tier_counts: dict[str, int] = dict.fromkeys(_GEAR_TIERS, 0)
+    pack_uris: list[str] = []
     completed: list[tuple[ChainStepSpec, dict[str, Any], Any]] = []
     prev_prov = ""
     failed_step_id: str | None = None
@@ -398,6 +546,11 @@ def run_pack_chain(
 
     for step in ordered:
         step_started = _utc_now_iso()
+        step_t0 = time.perf_counter()
+        explicit_tier = _normalize_gear_tier(step.gear_tier)
+        step_pack_uri = step.pack_uri.strip()
+        if step_pack_uri and step_pack_uri not in pack_uris:
+            pack_uris.append(step_pack_uri)
         dep_provs = {dep_id: step_provenances[dep_id] for dep_id in sorted(set(step.depends_on))}
         try:
             step_input = _build_step_input(step, step_outputs, initial_inputs)
@@ -415,6 +568,8 @@ def run_pack_chain(
                 prev_provenance_sha384=prev_prov,
                 dep_provenance_sha384s=dep_provs,
             )
+            if explicit_tier is not None:
+                tier_counts[explicit_tier] += 1
             step_receipts.append(
                 StepExecutionReceipt(
                     step_id=step.step_id,
@@ -428,6 +583,9 @@ def run_pack_chain(
                     step_provenance_sha384=prov,
                     error=err_msg,
                     output_preview=out_payload,
+                    gear_tier=explicit_tier,
+                    pack_uri=step_pack_uri,
+                    elapsed_ms=round((time.perf_counter() - step_t0) * 1000.0, 3),
                 )
             )
             failed_step_id = step.step_id
@@ -448,6 +606,8 @@ def run_pack_chain(
                 prev_provenance_sha384=prev_prov,
                 dep_provenance_sha384s=dep_provs,
             )
+            if explicit_tier is not None:
+                tier_counts[explicit_tier] += 1
             step_receipts.append(
                 StepExecutionReceipt(
                     step_id=step.step_id,
@@ -461,6 +621,9 @@ def run_pack_chain(
                     step_provenance_sha384=prov,
                     error=err_msg,
                     output_preview=out_payload,
+                    gear_tier=explicit_tier,
+                    pack_uri=step_pack_uri,
+                    elapsed_ms=round((time.perf_counter() - step_t0) * 1000.0, 3),
                 )
             )
             failed_step_id = step.step_id
@@ -479,6 +642,12 @@ def run_pack_chain(
             prev_provenance_sha384=prev_prov,
             dep_provenance_sha384s=dep_provs,
         )
+        inferred_tier = _infer_step_gear_tier(step, output)
+        if inferred_tier is not None:
+            tier_counts[inferred_tier] += 1
+        resolved_uri = _resolve_step_pack_uri(step, output)
+        if resolved_uri and resolved_uri not in pack_uris:
+            pack_uris.append(resolved_uri)
         step_receipts.append(
             StepExecutionReceipt(
                 step_id=step.step_id,
@@ -492,6 +661,9 @@ def run_pack_chain(
                 step_provenance_sha384=prov,
                 error=err_reason if is_err else None,
                 output_preview=normalized_out,
+                gear_tier=inferred_tier,
+                pack_uri=resolved_uri,
+                elapsed_ms=round((time.perf_counter() - step_t0) * 1000.0, 3),
             )
         )
         if is_err:
@@ -525,6 +697,7 @@ def run_pack_chain(
         pin_rolled_back=pin_rolled_back,
         stage_rolled_back=stage_rolled_back,
     )
+    elapsed_ms = round((time.perf_counter() - chain_t0) * 1000.0, 3)
     return ChainExecutionReceipt(
         chain_id=chain_id,
         status=chain_status,
@@ -539,6 +712,10 @@ def run_pack_chain(
         stage_rolled_back=stage_rolled_back,
         chain_provenance_sha384=chain_prov,
         step_outputs=step_outputs,
+        tier_counts=tier_counts,
+        pack_uris=pack_uris,
+        total_steps=len(step_receipts),
+        elapsed_ms=elapsed_ms,
     )
 
 
@@ -574,6 +751,7 @@ class PackChainRunner:
 
 
 __all__ = [
+    "ADOPTION_RECEIPT_SCHEMA_VERSION",
     "ChainExecutionReceipt",
     "ChainStepError",
     "ChainStepSpec",
