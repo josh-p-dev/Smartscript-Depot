@@ -2,19 +2,18 @@
 
 from __future__ import annotations
 
-import importlib
 import sys
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
-from pathlib import Path
+from typing import TYPE_CHECKING, NamedTuple
 
-_BRIDGE_DIR = Path(__file__).resolve().parent
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Sequence
+    from pathlib import Path
+
 _BRIDGE_PACKAGE = "smartscript_depot.bridge"
 _CLI_SUFFIX = "_cli"
 
 
-@dataclass(frozen=True, slots=True)
-class LazyCliEntry:
+class LazyCliEntry(NamedTuple):
     """Metadata for a dynamically discovered ``bridge/*_cli.py`` subcommand."""
 
     command: str
@@ -30,7 +29,9 @@ def discover_cli_entries(
     bridge_dir: Path | None = None,
 ) -> tuple[LazyCliEntry, ...]:
     """Discover all ``*_cli.py`` modules in ``smartscript_depot.bridge`` without importing them."""
-    search_dir = bridge_dir if bridge_dir is not None else _BRIDGE_DIR
+    from pathlib import Path
+
+    search_dir = bridge_dir if bridge_dir is not None else Path(__file__).resolve().parent
     builtins = frozenset(builtin_commands)
     entries: list[LazyCliEntry] = []
 
@@ -105,6 +106,8 @@ def resolve_lazy_command(
 
 def dispatch_lazy_command(entry: LazyCliEntry, argv: Sequence[str]) -> int:
     """Lazily import ``entry.module_name`` and forward ``argv`` to its ``main()``."""
+    import importlib
+
     module = importlib.import_module(entry.module_name)
     entry_main = getattr(module, "main", None)
     if not callable(entry_main):
