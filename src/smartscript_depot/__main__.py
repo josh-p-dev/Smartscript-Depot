@@ -84,7 +84,7 @@ def _print_fast_help() -> None:
 
 
 def _fast_dispatch(argv: list[str]) -> int | None:
-    """Handle trivial top-level flags without importing ``smartscript_depot.bridge.cli``."""
+    """Handle trivial top-level flags and lazy bridge CLIs without importing ``bridge.cli``."""
     if argv == ["--version"]:
         from smartscript_depot import __version__
 
@@ -93,6 +93,15 @@ def _fast_dispatch(argv: list[str]) -> int | None:
     if argv in (["--help"], ["-h"]):
         _print_fast_help()
         return 0
+    if argv and not argv[0].startswith("-") and argv[0] not in _BUILTIN_NAMES:
+        from smartscript_depot.bridge._cli_registry import (
+            dispatch_lazy_command,
+            resolve_lazy_command,
+        )
+
+        lazy_entry = resolve_lazy_command(argv[0], builtin_commands=_BUILTIN_NAMES)
+        if lazy_entry is not None:
+            return dispatch_lazy_command(lazy_entry, argv[1:])
     return None
 
 
