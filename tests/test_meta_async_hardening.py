@@ -237,7 +237,8 @@ def test_child_env_with_do_stack_real_subprocess_propagation(
         )
 
         code = (
-            "import json, os; "
+            "import json, os, sys; "
+            f"sys.path.insert(0, {src_root!r}); "
             "from smartscript_depot.meta._do_stack import current_do_stack; "
             "print(json.dumps({"
             "'primary': os.environ.get('SMARTSCRIPT_DO_STACK'), "
@@ -246,7 +247,7 @@ def test_child_env_with_do_stack_real_subprocess_propagation(
             "}))"
         )
         proc = subprocess.run(
-            [sys.executable, "-c", code],
+            [sys.executable, "-S", "-c", code],
             env=child_env,
             capture_output=True,
             text=True,

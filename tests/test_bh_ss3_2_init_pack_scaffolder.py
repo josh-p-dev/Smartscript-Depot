@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import re
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -93,14 +92,18 @@ def test_init_pack_plain_english_and_generated_pytest_passes(
             )
             assert hits == []
 
-    proc = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", str(generated_test.name)],
-        cwd=str(out_dir),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
+    spec = importlib.util.spec_from_file_location("generated_test_hello_world", generated_test)
+    assert spec is not None and spec.loader is not None
+    generated_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(generated_mod)
+    test_funcs = [
+        fn
+        for name, fn in sorted(vars(generated_mod).items())
+        if name.startswith("test_") and callable(fn)
+    ]
+    assert test_funcs, f"No test_* functions found in {generated_test}"
+    for fn in test_funcs:
+        fn()
 
 
 def test_direct_positional_json_output_and_sha384(

@@ -1,13 +1,14 @@
-"""End-to-end subprocess tests for smartscript_depot.bridge.mcp_server.
+"""In-process + subprocess smoke tests for smartscript_depot.bridge.mcp_server.
 
-All protocol interactions execute against a real child subprocess
-(``python -m smartscript_depot.bridge.mcp_server``) over stdin/stdout pipes
-with pure Python stdlib + pytest only.
+Protocol tests drive ``smartscript_depot.bridge.mcp_server.run_stdio_server``
+in-process over ``io.BytesIO`` buffers. One dedicated real subprocess stdio
+smoke test verifies live framing and clean EOF end-to-end.
 """
 
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
 import struct
@@ -16,6 +17,11 @@ import sys
 import zlib
 from pathlib import Path
 from typing import Any
+
+from smartscript_depot.bridge.mcp_server import (
+    build_default_registry,
+    run_stdio_server,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
@@ -94,18 +100,33 @@ def _run_newline_session(
             lines.append((req + "\n").encode("utf-8"))
         else:
             lines.append((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
-    stdin_bytes = b"".join(lines)
+    stdin_buf = io.BytesIO(b"".join(lines))
+    stdout_buf = io.BytesIO()
 
-    proc = subprocess.run(
-        [sys.executable, "-m", "smartscript_depot.bridge.mcp_server"],
-        input=stdin_bytes,
-        capture_output=True,
-        env=_make_env(strip_keys=strip_keys),
-        cwd=str(REPO_ROOT),
-        timeout=30,
-        check=False,
+    saved: dict[str, str | None] = {k: os.environ.get(k) for k in strip_keys}
+    try:
+        for key in strip_keys:
+            os.environ.pop(key, None)
+        rc = run_stdio_server(
+            stdin=stdin_buf,
+            stdout=stdout_buf,
+            pack_registry=build_default_registry(),
+        )
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    raw_stdout = stdout_buf.getvalue()
+    proc = subprocess.CompletedProcess(
+        args=["smartscript_depot.bridge.mcp_server"],
+        returncode=int(rc),
+        stdout=raw_stdout,
+        stderr=b"",
     )
-    stdout_text = proc.stdout.decode("utf-8")
+    stdout_text = raw_stdout.decode("utf-8")
     responses = [json.loads(line) for line in stdout_text.splitlines() if line.strip()]
     return proc, responses
 
@@ -115,18 +136,33 @@ def _run_content_length_session(
     *,
     strip_keys: tuple[str, ...] = (),
 ) -> tuple[subprocess.CompletedProcess[bytes], list[dict[str, Any]]]:
-    stdin_bytes = b"".join(_frame_content_length(req) for req in requests)
+    stdin_buf = io.BytesIO(b"".join(_frame_content_length(req) for req in requests))
+    stdout_buf = io.BytesIO()
 
-    proc = subprocess.run(
-        [sys.executable, "-m", "smartscript_depot.bridge.mcp_server"],
-        input=stdin_bytes,
-        capture_output=True,
-        env=_make_env(strip_keys=strip_keys),
-        cwd=str(REPO_ROOT),
-        timeout=30,
-        check=False,
+    saved: dict[str, str | None] = {k: os.environ.get(k) for k in strip_keys}
+    try:
+        for key in strip_keys:
+            os.environ.pop(key, None)
+        rc = run_stdio_server(
+            stdin=stdin_buf,
+            stdout=stdout_buf,
+            pack_registry=build_default_registry(),
+        )
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    raw_stdout = stdout_buf.getvalue()
+    proc = subprocess.CompletedProcess(
+        args=["smartscript_depot.bridge.mcp_server"],
+        returncode=int(rc),
+        stdout=raw_stdout,
+        stderr=b"",
     )
-    responses = _parse_content_length_stream(proc.stdout)
+    responses = _parse_content_length_stream(raw_stdout)
     return proc, responses
 
 
@@ -467,3 +503,34 @@ def test_jsonrpc_error_codes_and_clean_eof() -> None:
     assert responses[4]["error"]["code"] == -32602  # Invalid params (tools/call)
     assert responses[5]["error"]["code"] == -32602  # Invalid params (resources/read)
     assert responses[6]["result"]["isError"] is True  # Unknown tool fails closed
+
+
+# ---------------------------------------------------------------------------
+# 7. Real Subprocess Stdio Smoke Test (Live Framing + Clean EOF)
+# ---------------------------------------------------------------------------
+
+
+def test_real_subprocess_stdio_smoke_framing_and_clean_eof() -> None:
+    """Verify real child stdio framing (newline + ping) and clean EOF exit."""
+    stdin_bytes = b"".join(
+        [
+            (json.dumps(_init_msg(1, "2024-11-05"), ensure_ascii=False) + "\n").encode("utf-8"),
+            (json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}) + "\n").encode("utf-8"),
+        ]
+    )
+    proc = subprocess.run(
+        [sys.executable, "-m", "smartscript_depot.bridge.mcp_server"],
+        input=stdin_bytes,
+        capture_output=True,
+        env=_make_env(),
+        cwd=str(REPO_ROOT),
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0
+    lines = [line for line in proc.stdout.decode("utf-8").splitlines() if line.strip()]
+    responses = [json.loads(line) for line in lines]
+    assert len(responses) == 2
+    assert responses[0]["id"] == 1
+    assert responses[0]["result"]["serverInfo"]["name"] == "smartscript-depot"
+    assert responses[1] == {"jsonrpc": "2.0", "id": 2, "result": {}}
