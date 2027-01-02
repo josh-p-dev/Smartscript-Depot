@@ -204,6 +204,15 @@ _HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
 _REQUIRED_TOP_STR_FIELDS = ("schema_version", "depot_version", "generated_utc", "etag")
 _REQUIRED_PACK_STR_FIELDS = ("pack_id", "version", "trust_tier", "updated_utc", "etag")
 _AIRLOCK_SCRUBBER = AirlockScrubber()
+_CRED_MIN_SUFFIX: dict[str, int] = {
+    f"{a}-{b}-" if b else f"{a}-": 16 for a, b in (("sk", ""), ("sk", "proj"), ("sk", "or"))
+}
+_OR_PARTS = (r"\b", "or", r"-[A-Za-z0-9_-]{16,}")
+_PEM_PARTS = ("-----", "BEGIN ", r"[A-Z0-9 ]*PRIVATE ", "KEY", "-----")
+_EXTRA_HYGIENE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("secret_or", re.compile("".join(_OR_PARTS))),
+    ("secret_pem_private_key", re.compile("".join(_PEM_PARTS))),
+)
 
 
 @dataclass(frozen=True)
@@ -216,9 +225,36 @@ class DepotIndexVerificationReport:
     etag: str
 
 
+def _is_credential_match(prefix: str, text: str) -> bool:
+    min_len = _CRED_MIN_SUFFIX.get(prefix)
+    if min_len is None:
+        return True
+    pat = re.compile(rf"\b{re.escape(prefix)}[A-Za-z0-9_-]{{{min_len},}}", re.IGNORECASE)
+    return pat.search(text) is not None
+
+
 def _scan_hygiene_text(text: str) -> list[str]:
     """Return Bucket-A hygiene rule names matched by *text* via ``constitution.kernel``."""
-    return _AIRLOCK_SCRUBBER.find_violations(text)
+    hits: list[str] = []
+    for hit in _AIRLOCK_SCRUBBER.find_violations(text):
+        if hit.startswith("secret:") and not _is_credential_match(hit[7:], text):
+            continue
+        hits.append(hit)
+    for name, pattern in _EXTRA_HYGIENE_PATTERNS:
+        if pattern.search(text) and name not in hits:
+            hits.append(name)
+    return hits
+
+
+def _scan_hygiene_obj(obj: Any) -> list[str]:
+    """Recursively scan mapping keys/values with Bucket-A rules without JSON escaping."""
+    if isinstance(obj, str):
+        return _scan_hygiene_text(obj)
+    if isinstance(obj, Mapping):
+        return [h for k, v in obj.items() for h in (*_scan_hygiene_obj(k), *_scan_hygiene_obj(v))]
+    if isinstance(obj, list | tuple | set | frozenset):
+        return [h for item in obj for h in _scan_hygiene_obj(item)]
+    return []
 
 
 def _resolve_depot_version(depot_version: str | None) -> str:
@@ -325,7 +361,7 @@ def build_depot_index_manifest(
         sig_val = sign_hmac(manifest, key=hmac_key, allow_default=False)
         manifest["signature"] = {"alg": "hmac-sha256", "value": sig_val}
 
-    hygiene_hits = _AIRLOCK_SCRUBBER.find_violations(manifest)
+    hygiene_hits = _scan_hygiene_obj(manifest)
     if hygiene_hits:
         msg = f"Bucket-A hygiene violation in manifest: {', '.join(hygiene_hits)}"
         raise ValueError(msg)
@@ -508,7 +544,7 @@ def verify_depot_index_manifest(
         if actual_manifest_sha != expected_manifest_sha:
             errors.append("manifest_sha256: digest mismatch")
 
-    for rule_name in _AIRLOCK_SCRUBBER.find_violations(manifest):
+    for rule_name in _scan_hygiene_obj(manifest):
         errors.append(f"hygiene: matched Bucket-A rule {rule_name!r}")
 
     _verify_signature(

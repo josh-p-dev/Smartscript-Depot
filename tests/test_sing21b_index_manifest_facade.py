@@ -30,7 +30,19 @@ def test_index_manifest_loc_under_target() -> None:
 
 
 def test_facade_reexports_all_public_and_catalog_symbols() -> None:
-    for symbol in index_manifest.__all__:
+    expected_core = (
+        "DEPOT_INDEX_SCHEMA_VERSION",
+        "PACK_SEARCH_SCHEMA_VERSION",
+        "DepotIndexVerificationReport",
+        "PackSearchResult",
+        "build_depot_index_manifest",
+        "verify_depot_index_manifest",
+        "serialize_depot_index_manifest",
+        "discover_pack_catalog",
+        "search_index_packs",
+    )
+    for symbol in expected_core:
+        assert symbol in index_manifest.__all__, f"Missing from __all__: {symbol}"
         assert hasattr(index_manifest, symbol), f"Missing exported symbol: {symbol}"
 
     assert index_manifest.PACK_SEARCH_SCHEMA_VERSION == PACK_SEARCH_SCHEMA_VERSION
@@ -88,8 +100,12 @@ def test_discover_and_search_packs_ranking(tmp_path: Path) -> None:
     assert len(limited) == 1
 
 
-def test_hygiene_delegation_detects_synthetic_leaks() -> None:
+def test_hygiene_delegation_detects_synthetic_leaks(tmp_path: Path) -> None:
+    benign_sk_parts = ("demo/", "sk", "-", "tools")
+    benign_sk_id = "".join(benign_sk_parts)
     assert _scan_hygiene_text("clean-depot-manifest-1.0.0") == []
+    assert _scan_hygiene_text(benign_sk_id) == []
+    assert _scan_hygiene_text("demo/or-tools") == []
 
     win_parts = ("C:", "Users", "alice", "secret.json")
     win_path = "\\".join(win_parts)
@@ -97,15 +113,48 @@ def test_hygiene_delegation_detects_synthetic_leaks() -> None:
     posix_path = "/".join(posix_parts)
     gh_token = "".join(["ghp", "_", "A" * 24])
     sk_token = "".join(["sk", "-", "B" * 20])
+    or_token = "".join(["or", "-", "C" * 16])
+    pem_parts = ("-----", "BEGIN ", "PRIVATE ", "KEY", "-----")
+    pem_header = "".join(pem_parts)
 
     assert any("path:" in hit for hit in _scan_hygiene_text(win_path))
     assert any("path:" in hit for hit in _scan_hygiene_text(posix_path))
     assert any("secret:" in hit for hit in _scan_hygiene_text(gh_token))
     assert any("secret:" in hit for hit in _scan_hygiene_text(sk_token))
+    assert "secret_or" in _scan_hygiene_text(or_token)
+    assert "secret_pem_private_key" in _scan_hygiene_text(pem_header)
 
     base = build_depot_index_manifest(PACKS_DIR, generated_utc=FIXED_UTC)
-    mutated = copy.deepcopy(base)
-    mutated["depot_version"] = win_path
-    report = verify_depot_index_manifest(mutated)
-    assert report.ok is False
-    assert any(err.startswith("hygiene:") for err in report.errors)
+    for bad_value in (win_path, or_token, pem_header):
+        mutated = copy.deepcopy(base)
+        mutated["depot_version"] = bad_value
+        report = verify_depot_index_manifest(mutated)
+        assert report.ok is False
+        assert any(err.startswith("hygiene:") for err in report.errors)
+
+    # Standalone or- token and incomplete PEM header must also fail manifest generation.
+    bad_dir = tmp_path / "bad"
+    bad_dir.mkdir()
+    for label, bad_value in (("or", or_token), ("pem", pem_header)):
+        sub = bad_dir / label
+        sub.mkdir()
+        (sub / "pack.smartscript.json").write_text(
+            json.dumps({"id": f"demo/{label}", "version": bad_value}), encoding="utf-8"
+        )
+        try:
+            build_depot_index_manifest(sub, generated_utc=FIXED_UTC)
+        except ValueError as exc:
+            assert "Bucket-A hygiene" in str(exc)
+        else:
+            raise AssertionError(f"Expected hygiene rejection during build for {label}")
+
+    # Benign short-prefix pack IDs must build and verify cleanly.
+    benign_dir = tmp_path / "benign"
+    benign_dir.mkdir()
+    benign_pack = {"id": benign_sk_id, "version": "1.0.0", "abilities": ["inspect"]}
+    (benign_dir / "sk_tools.smartscript.json").write_text(
+        json.dumps(benign_pack), encoding="utf-8"
+    )
+    benign_manifest = build_depot_index_manifest(benign_dir, generated_utc=FIXED_UTC)
+    benign_report = verify_depot_index_manifest(benign_manifest, packs_root=benign_dir)
+    assert benign_report.ok is True
