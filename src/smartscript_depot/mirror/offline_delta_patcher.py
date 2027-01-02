@@ -21,6 +21,9 @@ import re
 import shutil
 import tarfile
 import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -662,6 +665,89 @@ def apply_offline_delta_patch(
     )
 
 
+def _validate_delta_patch_url(patch_url: str, *, allow_loopback_only: bool) -> str:
+    if not isinstance(patch_url, str) or not patch_url or any(ch.isspace() for ch in patch_url):
+        raise DeltaPathSecurityError(f"Invalid delta patch URL: {patch_url!r}")
+    parsed = urllib.parse.urlparse(patch_url)
+    if parsed.scheme not in {"http", "https"}:
+        raise DeltaPathSecurityError(
+            f"Unsupported delta patch URL scheme (only http/https allowed): {parsed.scheme!r}"
+        )
+    if not parsed.hostname:
+        raise DeltaPathSecurityError(f"Delta patch URL is missing a hostname: {patch_url!r}")
+    if allow_loopback_only and parsed.hostname != "127.0.0.1":
+        raise DeltaPathSecurityError(
+            f"Non-loopback delta patch host rejected (expected 127.0.0.1): {parsed.hostname!r}"
+        )
+    return parsed.scheme
+
+
+def _download_http_delta_patch(
+    patch_url: str,
+    scheme: str,
+    dest_path: Path,
+    *,
+    timeout_s: float,
+) -> str:
+    handlers: list[urllib.request.BaseHandler] = [urllib.request.HTTPHandler()]
+    if scheme == "https":
+        handlers.append(urllib.request.HTTPSHandler())
+    opener = urllib.request.build_opener(*handlers)
+    hasher = hashlib.sha384()
+    try:
+        with opener.open(patch_url, timeout=timeout_s) as response, dest_path.open("wb") as out_fh:
+            while chunk := response.read(_HASH_CHUNK_SIZE):
+                hasher.update(chunk)
+                out_fh.write(chunk)
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise DeltaPatchError(f"Failed to fetch delta patch from {patch_url!r}: {exc}") from exc
+    return hasher.hexdigest()
+
+
+def fetch_and_apply_http_delta_patch(
+    mirror_dir: Path | str,
+    patch_url: str,
+    *,
+    expected_base_root_sha384: str | None = None,
+    expected_target_root_sha384: str | None = None,
+    expected_patch_sha384: str | None = None,
+    timeout_s: float = 10.0,
+    allow_loopback_only: bool = True,
+    applied_utc: str | None = None,
+) -> DeltaApplyReceipt:
+    """Download an HTTP(S) SHA-384 delta patch to a temp dir and apply it fail-closed."""
+    scheme = _validate_delta_patch_url(patch_url, allow_loopback_only=allow_loopback_only)
+    if timeout_s <= 0:
+        raise DeltaPatchError(f"timeout_s must be positive, got {timeout_s!r}")
+    if expected_patch_sha384 is not None and not _is_lowercase_sha384(expected_patch_sha384):
+        raise DeltaIntegrityError(
+            f"expected_patch_sha384 must be a 96-char lowercase hex digest: {expected_patch_sha384!r}"
+        )
+
+    with tempfile.TemporaryDirectory(prefix="delta_http_dl_") as dl_dir_str:
+        downloaded_patch = Path(dl_dir_str) / "downloaded_delta.tar.gz"
+        actual_patch_sha384 = _download_http_delta_patch(
+            patch_url,
+            scheme,
+            downloaded_patch,
+            timeout_s=timeout_s,
+        )
+        if expected_patch_sha384 is not None and not hmac.compare_digest(
+            actual_patch_sha384, expected_patch_sha384
+        ):
+            raise DeltaIntegrityError(
+                f"Downloaded delta patch SHA-384 mismatch: "
+                f"expected {expected_patch_sha384}, got {actual_patch_sha384}"
+            )
+        return apply_offline_delta_patch(
+            mirror_dir,
+            downloaded_patch,
+            expected_base_root_sha384=expected_base_root_sha384,
+            expected_target_root_sha384=expected_target_root_sha384,
+            applied_utc=applied_utc,
+        )
+
+
 __all__ = [
     "DELTA_MANIFEST_NAME",
     "OFFLINE_DELTA_PATCH_SCHEMA_VERSION",
@@ -675,4 +761,5 @@ __all__ = [
     "apply_offline_delta_patch",
     "build_offline_delta_patch",
     "compute_mirror_root_sha384",
+    "fetch_and_apply_http_delta_patch",
 ]
