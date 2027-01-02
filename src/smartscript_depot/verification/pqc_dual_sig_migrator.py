@@ -18,6 +18,16 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from smartscript_depot.verification.pqc_dual_sig_continuity_verifier import (
+    APPROVED_PQC_FAMILIES,
+    CLASSICAL_ONLY_ALGS,
+    CONTINUITY_SCHEMA_VERSION,
+    GENESIS_TRANSITION_DIGEST_SHA384,
+    DualSigContinuityReceipt,
+    DualSigTransitionRecord,
+    build_dual_sig_transition_record,
+    verify_pqc_dual_sig_continuity,
+)
 from smartscript_depot.verification.pqc_envelope import (
     DEFAULT_DIGEST_ALG,
     DEFAULT_PQC_ALG,
@@ -634,18 +644,29 @@ def verify_dual_sig_migration(
     )
 
 
+verify_migration_continuity = verify_pqc_dual_sig_continuity
+
 __all__ = [
+    "APPROVED_PQC_FAMILIES",
+    "CLASSICAL_ONLY_ALGS",
+    "CONTINUITY_SCHEMA_VERSION",
     "DUAL_SIG_SCHEMA_VERSION",
+    "GENESIS_TRANSITION_DIGEST_SHA384",
     "POLICY_DUAL_OPTIONAL",
     "POLICY_DUAL_REQUIRED",
     "POLICY_PQC_ONLY",
     "SUPPORTED_MIGRATION_POLICIES",
     "DualSigBundle",
+    "DualSigContinuityReceipt",
     "DualSigMigrationReceipt",
+    "DualSigTransitionRecord",
+    "build_dual_sig_transition_record",
     "ed25519_generate_keypair",
     "ed25519_public_key_from_seed",
     "ed25519_sign",
     "ed25519_verify",
     "sign_dual_sig_bundle",
     "verify_dual_sig_migration",
+    "verify_migration_continuity",
+    "verify_pqc_dual_sig_continuity",
 ]
