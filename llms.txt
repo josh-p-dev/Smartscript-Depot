@@ -27,14 +27,14 @@ Current release: `v0.37.0` | License: `MITNC-1.0` | Runtime deps: `dependencies 
 ## Key CLI Commands
 
 - `smartscript-depot doctor --json` — Verify environment, registry, and hygiene (`--live` probes optional hosted endpoints).
-- `smartscript-depot do "<intent>" --offline --json` — Route an intent through `depot://meta/do` in deterministic `$0` local S0 mode.
+- `smartscript-depot do "<intent>" --read-only-leaf --json` — Route an intent through `depot://meta/do` in deterministic `$0` local S0 mode.
 - `smartscript-depot run <uri-or-path> --offline --json` — Execute a pack URI or manifest directly (`--dry-run`, `--trace`, `--offline`).
 - `smartscript-depot compose --preset pre-pr --emit-adoption-receipt --offline --json` — Discover, policy-gate, plan, and chain multi-pack workflows (supports `--dry-run`, `--pack`, `--pqc-strict`).
 - `smartscript-depot verify <uri-or-path> --envelope <env> --public-key <pk> --pqc-strict` — Static IFC, effect-row, bounds, and strict FIPS 205 SLH-DSA signature verification.
 - `smartscript-depot install <path> --envelope <env> --public-key <pk> --pqc-strict` — Verify and install a pack with fail-closed PQC gating.
 - `smartscript-depot compliance <target> --strict --json` — Export or verify deterministic compliance bundles bound by canonical `bundle_sha384`.
 - `smartscript-depot plan <uri-or-path>` — Preview execution plan and dependency DAG.
-- `smartscript-depot trust` — Manage pinned FIPS 205 SLH-DSA `*.pk.json` trust stores.
+- `smartscript-depot trust --help` — Manage pinned FIPS 205 SLH-DSA `*.pk.json` trust stores.
 - `smartscript-depot attestation verify <bundle.json>` — Verify offline `attestation.v1` bundles.
 - `smartscript-depot sign <pack.json> --key <sk.json> --out <env.json>` — Sign a pack into a `PackEnvelopeV2` (SLH-DSA + SHA-384).
 - `smartscript-depot rotate-key --key-dir <dir>` — Generate an SLH-DSA keypair for the next signing epoch.

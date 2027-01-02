@@ -61,8 +61,8 @@ SmartScript Depot is **useful on its own** and serves as the **composable SmartS
 # 5-line CI / Fractalpus integration snippet
 smartscript-depot doctor --json
 smartscript-depot compose --preset pre-pr --emit-adoption-receipt --offline --json
-smartscript-depot verify depot://library/ci-failure-triage --pqc-strict --json
-smartscript-depot compliance ./src/smartscript_depot/packs/library --strict --json
+smartscript-depot verify depot://library/ci-failure-triage --json  # add --envelope <env> --public-key <pk> --pqc-strict for signed packs
+smartscript-depot compliance ./src/smartscript_depot/packs/library --json  # add --strict to fail closed on unsigned or missing-SPDX packs
 smartscript-depot mcp  # exposes depot_* tools and depot:// resources to Fractalpus & any MCP host
 ```
 
@@ -196,7 +196,7 @@ Connect Antigravity, Codex CLI, Claude Code, or Cursor to SmartScript Depot over
 SmartScript Depot runs **100% locally at `$0` with zero API keys** when you pass `--offline --json`:
 
 ```bash
-smartscript-depot do "triage CI failure logs" --offline --json
+smartscript-depot do "triage CI failure logs" --read-only-leaf --json
 smartscript-depot run depot://meta/do --offline --json
 ```
 
@@ -279,12 +279,12 @@ smartscript-depot doctor --json              # Verify environment, registry, and
 
 # Author, compose, execute & route
 smartscript-depot new my-pack                # Scaffold a new smartscript.v2.1 pack file
-smartscript-depot do "distill my last memo" --offline --json
+smartscript-depot do "distill my last memo" --read-only-leaf --json
                                              # Live /do routing through depot://meta/do ($0 local S0 mode)
 smartscript-depot run depot://meta/do --offline --json
                                              # Execute a pack URI or manifest directly (--dry-run, --trace, --offline)
-smartscript-depot compose "triage CI logs" --dry-run --offline --json
-                                             # Discover, policy-gate, plan, and chain multiple packs
+smartscript-depot compose --preset pre-pr --dry-run --offline --json
+                                             # Discover, policy-gate, plan, and chain packs (pass --policy <file> for custom goals)
 smartscript-depot plan depot://meta/do       # Preview execution plan and dependency DAG
 smartscript-depot list --json                # List registered depot:// SmartScript packs
 smartscript-depot inspect depot://meta/do    # Inspect resolved manifest metadata
@@ -296,8 +296,8 @@ smartscript-depot verify depot://meta/do --envelope pack.env.json --public-key p
                                              # Static IFC, effect-row, bounds & strict FIPS 205 SLH-DSA verification
 smartscript-depot install ./pack.json --envelope pack.env.json --public-key pk.json --pqc-strict
                                              # Verify and install a pack with fail-closed PQC gating
-smartscript-depot compliance ./src/smartscript_depot/packs/library --strict --json
-                                             # Export/verify deterministic compliance bundles with SHA-384 digests
+smartscript-depot compliance ./src/smartscript_depot/packs/library --json
+                                             # Export/verify deterministic compliance bundles with SHA-384 digests (add --strict for signed+SPDX enforcement)
 smartscript-depot trust --help               # Manage pinned PQC public-key trust stores
 smartscript-depot attestation verify bundle.json
                                              # Verify offline bundle attestations
