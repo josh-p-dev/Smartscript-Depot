@@ -216,8 +216,14 @@ def run_loopback_airgap_bundle_crucible(
             corrupt_1byte_bytes=corrupt_1byte_bytes,
         )
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        server.timeout = 5.0
+        server.daemon_threads = True
         server_port = int(server.server_address[1])
-        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread = threading.Thread(
+            target=server.serve_forever,
+            kwargs={"poll_interval": 0.02},
+            daemon=True,
+        )
         server_thread.start()
 
         base_url = f"http://127.0.0.1:{server_port}"
@@ -286,9 +292,13 @@ def run_loopback_airgap_bundle_crucible(
             if not http_503_rejected:
                 failure_reasons.append("http_503_not_rejected")
         finally:
-            server.shutdown()
-            server_thread.join(timeout=5.0)
-            server.server_close()
+            try:
+                server.shutdown()
+            finally:
+                try:
+                    server.server_close()
+                finally:
+                    server_thread.join(timeout=5.0)
 
         corrupt_dest_empty = _is_dir_empty_or_absent(dest_corrupt)
         if not corrupt_dest_empty:

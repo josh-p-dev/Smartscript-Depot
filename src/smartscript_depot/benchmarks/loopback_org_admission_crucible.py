@@ -319,8 +319,14 @@ class LoopbackOrgAdmissionServer:
                 revoked_signers=revoked_signers,
             ),
         )
+        self._server.timeout = 5.0
+        self._server.daemon_threads = True
         self._port = int(self._server.server_address[1])
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.02},
+            daemon=True,
+        )
         self._started = False
 
     @property
@@ -337,11 +343,17 @@ class LoopbackOrgAdmissionServer:
             self._started = True
 
     def close(self) -> None:
-        if self._started:
-            self._server.shutdown()
-            self._thread.join(timeout=5.0)
-            self._started = False
-        self._server.server_close()
+        was_started = self._started
+        self._started = False
+        try:
+            if was_started:
+                self._server.shutdown()
+        finally:
+            try:
+                self._server.server_close()
+            finally:
+                if was_started:
+                    self._thread.join(timeout=5.0)
 
     def __enter__(self) -> Self:
         self.start()

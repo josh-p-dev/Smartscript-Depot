@@ -67,9 +67,13 @@ class RunningOriginServer:
     thread: threading.Thread
 
     def close(self) -> None:
-        self.server.shutdown()
-        self.thread.join(timeout=5.0)
-        self.server.server_close()
+        try:
+            self.server.shutdown()
+        finally:
+            try:
+                self.server.server_close()
+            finally:
+                self.thread.join(timeout=5.0)
 
 
 @dataclass(frozen=True)
@@ -165,8 +169,14 @@ def start_origin_server(spec: OriginCatalogSpec) -> RunningOriginServer:
         ("127.0.0.1", 0),
         _make_origin_handler(routes),
     )
+    server.timeout = 5.0
+    server.daemon_threads = True
     port = int(server.server_address[1])
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.02},
+        daemon=True,
+    )
     thread.start()
     return RunningOriginServer(
         org=spec.org,

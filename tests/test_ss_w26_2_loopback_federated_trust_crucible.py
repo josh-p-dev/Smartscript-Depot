@@ -56,8 +56,14 @@ def _serve_json_routes(
             _ = (format, args)
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    server.timeout = 5.0
+    server.daemon_threads = True
     port = int(server.server_address[1])
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.02},
+        daemon=True,
+    )
     thread.start()
     return server, thread, port
 
@@ -149,9 +155,13 @@ def test_fetch_and_verify_rejects_self_authored_policy_swap_and_bad_urls() -> No
         assert missing.decision == "DENY"
         assert "BRIDGE_TRANSPORT_ERROR" in missing.denial_codes
     finally:
-        server.shutdown()
-        thread.join(timeout=5.0)
-        server.server_close()
+        try:
+            server.shutdown()
+        finally:
+            try:
+                server.server_close()
+            finally:
+                thread.join(timeout=5.0)
 
     rejected_url = fetch_and_verify_federated_trust_bridge(
         "https://example.invalid/bridge.json",

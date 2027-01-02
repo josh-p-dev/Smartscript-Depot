@@ -205,9 +205,15 @@ def run_loopback_quorum_ceremony_crucible(
                 continuity_key=continuity_key,
             )
             server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+            server.timeout = 5.0
+            server.daemon_threads = True
             servers.append(server)
             ports.append(int(server.server_address[1]))
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread = threading.Thread(
+                target=server.serve_forever,
+                kwargs={"poll_interval": 0.02},
+                daemon=True,
+            )
             threads.append(thread)
             thread.start()
 
@@ -317,12 +323,14 @@ def run_loopback_quorum_ceremony_crucible(
             failure_reason="; ".join(failure_reasons) if failure_reasons else None,
         )
     finally:
-        for server in servers:
-            server.shutdown()
-        for thread in threads:
-            thread.join(timeout=5.0)
-        for server in servers:
-            server.server_close()
+        for server, thread in zip(servers, threads, strict=False):
+            try:
+                server.shutdown()
+            finally:
+                try:
+                    server.server_close()
+                finally:
+                    thread.join(timeout=5.0)
 
 
 __all__ = [
