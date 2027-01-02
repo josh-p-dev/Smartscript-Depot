@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import importlib
-from typing import Any
+
+TYPE_CHECKING = False
+
+if TYPE_CHECKING:
+    from typing import Any
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "JsonRpcServer": ("smartscript_depot.bridge.jsonrpc", "JsonRpcServer"),

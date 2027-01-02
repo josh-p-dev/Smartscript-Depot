@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import importlib
 import sys
-from typing import TYPE_CHECKING, Any
 
 from smartscript_depot import __version__
 
+TYPE_CHECKING = False
+
 if TYPE_CHECKING:
     import argparse
+    from typing import Any
 
     from smartscript_depot.core.registry import PackRegistry
 
