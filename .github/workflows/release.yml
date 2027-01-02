@@ -56,3 +56,8 @@ jobs:
           else
             gh release create "${GITHUB_REF_NAME}" dist/*.whl dist/*.tar.gz dist/SHA256SUMS.txt --generate-notes
           fi
+
+      - name: Verify published release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python scripts/release_assets.py --verify-published --repo "${{ github.repository }}" --tag "${GITHUB_REF_NAME}"
