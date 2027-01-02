@@ -355,6 +355,58 @@ class PackRegistry:
             msg = f"PQC_VERIFY_FAILED: {result.error or 'SIGNATURE_INVALID'} for {path.name!r}"
             raise PackTrustError(msg)
 
+    @staticmethod
+    def _is_pack_step_ref(step_kind: str, ref: str) -> bool:
+        clean = ref.strip()
+        if not clean:
+            return False
+        if step_kind == "call":
+            return True
+        if clean.startswith("depot://"):
+            return True
+        return clean.lower().endswith(".json")
+
+    def _collect_subpack_refs(self, manifest: DagManifest) -> list[str]:
+        refs: list[str] = []
+        for ref in manifest.uses:
+            if ref and ref not in refs:
+                refs.append(ref)
+        if isinstance(manifest.extends, str):
+            if manifest.extends and manifest.extends not in refs:
+                refs.append(manifest.extends)
+        elif isinstance(manifest.extends, list):
+            for ext in manifest.extends:
+                if ext and ext not in refs:
+                    refs.append(ext)
+        for step in manifest.steps:
+            if step.ref and self._is_pack_step_ref(step.kind, step.ref) and step.ref not in refs:
+                refs.append(step.ref)
+        return refs
+
+    def _verify_subpack_refs(
+        self,
+        manifest: DagManifest,
+        *,
+        pack_root: Path,
+        verified: set[Path],
+    ) -> None:
+        self._airlock_manifest_refs(manifest, pack_root=pack_root)
+        for ref in self._collect_subpack_refs(manifest):
+            self._airlock_uri_input(ref)
+            sub_path = self.resolve_uri(ref)
+            self._airlock_resolved_path(ref, sub_path)
+            resolved_sub = sub_path.resolve()
+            if resolved_sub in verified:
+                continue
+            self._verify_pack_trust(sub_path)
+            verified.add(resolved_sub)
+            sub_manifest = load_manifest_from_file(sub_path)
+            self._verify_subpack_refs(
+                sub_manifest,
+                pack_root=sub_path.parent,
+                verified=verified,
+            )
+
     def _airlock_manifest_refs(self, manifest: DagManifest, *, pack_root: Path) -> None:
         for ref in manifest.uses:
             self._airlock_uri_input(ref)
@@ -398,7 +450,8 @@ class PackRegistry:
             path = self.resolve_uri(uri_or_path)
         manifest = load_manifest_from_file(path)
         if strict:
-            self._airlock_manifest_refs(manifest, pack_root=path.parent)
+            verified: set[Path] = {path.resolve()}
+            self._verify_subpack_refs(manifest, pack_root=path.parent, verified=verified)
         if not resolve_inheritance or not manifest.extends:
             return manifest
         return resolve_manifest_inheritance(

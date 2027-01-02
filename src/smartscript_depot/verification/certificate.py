@@ -33,6 +33,7 @@ from smartscript_depot.security.revocation_transparency_log import (
     verify_consistency_proof,
     verify_inclusion_proof,
 )
+from smartscript_depot.security.verify_signature_gate import verify_signature_gate
 from smartscript_depot.verification.key_rotation_audit_trail import (
     GENESIS_PREV_SHA384,
     KeyAuditVerificationResult,
@@ -213,6 +214,28 @@ def _manifest_to_mapping(manifest: Mapping[str, Any] | DagManifest) -> Mapping[s
     return manifest
 
 
+def _resolve_signature_source(
+    manifest: Mapping[str, Any] | DagManifest,
+    signature_source_manifest: Mapping[str, Any] | None,
+    raw_pack_bytes: bytes | None,
+) -> tuple[Mapping[str, Any], bytes | None]:
+    if signature_source_manifest is not None:
+        return signature_source_manifest, raw_pack_bytes
+    if isinstance(manifest, DagManifest):
+        source_path = getattr(manifest, "_source_path", None)
+        if source_path is not None:
+            path = Path(source_path)
+            if path.is_file():
+                try:
+                    loaded_bytes = raw_pack_bytes if raw_pack_bytes is not None else path.read_bytes()
+                    parsed = json.loads(loaded_bytes.decode("utf-8-sig"))
+                    if isinstance(parsed, Mapping):
+                        return parsed, loaded_bytes
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                    pass
+    return _manifest_to_mapping(manifest), raw_pack_bytes
+
+
 def compute_manifest_sha256(manifest: Mapping[str, Any] | DagManifest) -> str:
     """Compute canonical SHA-256 hex digest of a SmartScript manifest."""
     return hashlib.sha256(_fast_canonical_bytes(_manifest_to_mapping(manifest))).hexdigest()
@@ -264,6 +287,13 @@ class StaticProofCertificateV1:
     issued_at_utc: str = ""
     certificate_sha256: str = ""
     hmac_signature: str = ""
+    signature_verified: bool = False
+    signature_reason: str | None = None
+
+    @property
+    def static_policy_ok(self) -> bool:
+        """Return True when effect, taint, and bounds static checks all passed."""
+        return bool(self.effect_ok and self.taint_ok and self.bounds_ok)
 
     def unsigned_payload(self) -> dict[str, Any]:
         """Return deterministic unsigned payload excluding digest and signature fields."""
@@ -363,6 +393,12 @@ class StaticProofCertificateV1:
         revocation_log_inclusion_leaf: bytes | str | Mapping[str, Any] | None = None,
         revocation_log_inclusion_index: int | None = None,
         revocation_log_inclusion_proof: Sequence[str] | None = None,
+        require_signature: bool = False,
+        signature_public_key: bytes | None = None,
+        signature_trusted_keys: Mapping[str, bytes] | None = None,
+        signature_envelope: PackEnvelopeV2 | Mapping[str, Any] | None = None,
+        raw_pack_bytes: bytes | None = None,
+        signature_source_manifest: Mapping[str, Any] | None = None,
     ) -> bool:
         """Verify schema, digests, HMAC signature, internal consistency, and policy/manifest bindings."""
         if self.schema_version != CERTIFICATE_SCHEMA_VERSION:
@@ -423,6 +459,31 @@ class StaticProofCertificateV1:
             except (ValueError, TypeError):
                 return False
             if not hmac.compare_digest(expected_manifest_sha, self.manifest_sha256):
+                return False
+
+        if (
+            manifest is not None
+            or require_signature
+            or signature_envelope is not None
+            or signature_source_manifest is not None
+        ):
+            if manifest is None and signature_source_manifest is None:
+                return False
+            sig_source, sig_raw_bytes = _resolve_signature_source(
+                manifest if manifest is not None else signature_source_manifest,  # type: ignore[arg-type]
+                signature_source_manifest,
+                raw_pack_bytes,
+            )
+            sig_gate = verify_signature_gate(
+                sig_source,
+                raw_bytes=sig_raw_bytes,
+                envelope=signature_envelope,
+                public_key=signature_public_key,
+                trusted_keys=signature_trusted_keys,
+                require_signature=require_signature,
+                pqc_strict=pqc_strict,
+            )
+            if not sig_gate.ok:
                 return False
 
         quorum_requested = (
@@ -530,6 +591,13 @@ def seal_proof_certificate(
     key: str | bytes | None = None,
     issued_at_utc: str | None = None,
     allow_insecure_default_key: bool = False,
+    require_signature: bool = False,
+    signature_public_key: bytes | None = None,
+    signature_trusted_keys: Mapping[str, bytes] | None = None,
+    signature_envelope: PackEnvelopeV2 | Mapping[str, Any] | None = None,
+    raw_pack_bytes: bytes | None = None,
+    signature_source_manifest: Mapping[str, Any] | None = None,
+    pqc_strict: bool = True,
 ) -> StaticProofCertificateV1:
     """Seal a ``StaticProofCertificateV1`` from effect, taint, and bounds verification results."""
     resolved_key = _resolve_cert_hmac_key(
@@ -559,6 +627,29 @@ def seal_proof_certificate(
         raw_w = _get_attr_or_key(res, "warnings", ()) or ()
         for w in raw_w:
             all_warnings.append(str(w))
+
+    sig_source, sig_raw_bytes = _resolve_signature_source(
+        manifest,
+        signature_source_manifest,
+        raw_pack_bytes,
+    )
+    sig_gate = verify_signature_gate(
+        sig_source,
+        raw_bytes=sig_raw_bytes,
+        envelope=signature_envelope,
+        public_key=signature_public_key,
+        trusted_keys=signature_trusted_keys,
+        require_signature=require_signature,
+        pqc_strict=pqc_strict,
+    )
+    if not sig_gate.ok:
+        all_violations.append(
+            {
+                "gate": "signature",
+                "code": sig_gate.reason or "SIGNATURE_VERIFICATION_FAILED",
+                "message": sig_gate.message,
+            }
+        )
 
     verified = bool(effect_ok and taint_ok and bounds_ok and len(all_violations) == 0)
     verdict = "ALIGNED" if verified else "VIOLATION"
@@ -617,6 +708,8 @@ def seal_proof_certificate(
         issued_at_utc=draft.issued_at_utc,
         certificate_sha256=cert_sha256,
         hmac_signature=sig,
+        signature_verified=sig_gate.signature_verified,
+        signature_reason=sig_gate.reason,
     )
 
 
@@ -648,6 +741,12 @@ def verify_proof_certificate(
     revocation_log_inclusion_leaf: bytes | str | Mapping[str, Any] | None = None,
     revocation_log_inclusion_index: int | None = None,
     revocation_log_inclusion_proof: Sequence[str] | None = None,
+    require_signature: bool = False,
+    signature_public_key: bytes | None = None,
+    signature_trusted_keys: Mapping[str, bytes] | None = None,
+    signature_envelope: PackEnvelopeV2 | Mapping[str, Any] | None = None,
+    raw_pack_bytes: bytes | None = None,
+    signature_source_manifest: Mapping[str, Any] | None = None,
 ) -> bool:
     """Verify a ``StaticProofCertificateV1`` instance or serialized dict, failing closed."""
     if isinstance(cert, StaticProofCertificateV1):
@@ -681,6 +780,12 @@ def verify_proof_certificate(
         revocation_log_inclusion_leaf=revocation_log_inclusion_leaf,
         revocation_log_inclusion_index=revocation_log_inclusion_index,
         revocation_log_inclusion_proof=revocation_log_inclusion_proof,
+        require_signature=require_signature,
+        signature_public_key=signature_public_key,
+        signature_trusted_keys=signature_trusted_keys,
+        signature_envelope=signature_envelope,
+        raw_pack_bytes=raw_pack_bytes,
+        signature_source_manifest=signature_source_manifest,
     )
 
 
@@ -721,6 +826,12 @@ def verify_certificate_revocation_transparency(
     revocation_log_inclusion_leaf: bytes | str | Mapping[str, Any] | None = None,
     revocation_log_inclusion_index: int | None = None,
     revocation_log_inclusion_proof: Sequence[str] | None = None,
+    require_signature: bool = False,
+    signature_public_key: bytes | None = None,
+    signature_trusted_keys: Mapping[str, bytes] | None = None,
+    signature_envelope: PackEnvelopeV2 | Mapping[str, Any] | None = None,
+    raw_pack_bytes: bytes | None = None,
+    signature_source_manifest: Mapping[str, Any] | None = None,
 ) -> bool:
     """Verify optional revocation transparency log consistency and inclusion proofs."""
     try:
