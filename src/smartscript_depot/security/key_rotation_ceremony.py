@@ -12,6 +12,9 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -576,6 +579,142 @@ def verify_key_rotation_ceremony(
     )
 
 
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _validate_custodian_url(url: str, *, allow_loopback_only: bool) -> str:
+    """Validate custodian endpoint URL scheme and optional loopback restriction."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in {"http", "https"}:
+        msg = f"Unsupported custodian URL scheme: {parsed.scheme!r}"
+        raise ValueError(msg)
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        msg = f"Custodian URL missing hostname: {url!r}"
+        raise ValueError(msg)
+    if allow_loopback_only and (parsed.scheme != "http" or host not in _LOOPBACK_HOSTS):
+        msg = f"Non-loopback custodian URL rejected: {url!r}"
+        raise ValueError(msg)
+    return url
+
+
+def _fetch_custodian_approval(
+    url: str,
+    *,
+    request_body: bytes,
+    timeout_s: float,
+    allow_loopback_only: bool,
+) -> dict[str, str] | None:
+    """POST a rotation ceremony request to one custodian endpoint and parse its approval."""
+    validated_url = _validate_custodian_url(url, allow_loopback_only=allow_loopback_only)
+    parsed = urllib.parse.urlparse(validated_url)
+    handlers: list[urllib.request.BaseHandler] = [urllib.request.HTTPHandler()]
+    if parsed.scheme == "https":
+        handlers.append(urllib.request.HTTPSHandler())
+    opener = urllib.request.build_opener(*handlers)
+    opener.addheaders = [
+        ("Content-Type", "application/json"),
+        ("Accept", "application/json"),
+    ]
+    try:
+        with opener.open(validated_url, data=request_body, timeout=timeout_s) as resp:
+            if getattr(resp, "status", 0) != 200:
+                return None
+            raw = resp.read()
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return None
+
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, Mapping):
+        return None
+
+    return {
+        "signer_id": str(data.get("signer_id", "")),
+        "pqc_algorithm": str(data.get("pqc_algorithm", "")),
+        "signature": str(data.get("signature", "")),
+    }
+
+
+def collect_and_verify_loopback_quorum_ceremony(
+    custodian_urls: Sequence[str],
+    *,
+    old_epoch: int,
+    new_epoch: int,
+    old_root_sha384: str,
+    new_root_sha384: str,
+    threshold_m: int,
+    total_signers_n: int,
+    pqc_algorithm: str,
+    trusted_signers: Mapping[str, bytes] | None = None,
+    expected_old_root_sha384: str | None = None,
+    continuity_key: bytes | None = None,
+    timeout_s: float = 10.0,
+    allow_loopback_only: bool = True,
+    created_utc: str | None = None,
+) -> tuple[KeyRotationCeremony, CeremonyVerificationReceipt]:
+    """Collect M-of-N PQC approvals over loopback HTTP and verify fail-closed."""
+    norm_alg = normalize_pqc_algorithm(pqc_algorithm)
+    old_root = old_root_sha384.strip().lower()
+    new_root = new_root_sha384.strip().lower()
+    proof = compute_continuity_proof(
+        old_epoch=old_epoch,
+        new_epoch=new_epoch,
+        old_root_sha384=old_root,
+        new_root_sha384=new_root,
+        pqc_algorithm=norm_alg,
+        signing_key=continuity_key,
+    )
+    request_body = json.dumps(
+        {
+            "old_epoch": old_epoch,
+            "new_epoch": new_epoch,
+            "old_root_sha384": old_root,
+            "new_root_sha384": new_root,
+            "threshold_m": threshold_m,
+            "total_signers_n": total_signers_n,
+            "pqc_algorithm": norm_alg,
+            "continuity_proof": proof,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+
+    approvals: list[dict[str, str]] = []
+    for url in custodian_urls:
+        approval = _fetch_custodian_approval(
+            url,
+            request_body=request_body,
+            timeout_s=timeout_s,
+            allow_loopback_only=allow_loopback_only,
+        )
+        if approval is not None:
+            approvals.append(approval)
+
+    ceremony = KeyRotationCeremony(
+        old_epoch=old_epoch,
+        new_epoch=new_epoch,
+        old_root_sha384=old_root,
+        new_root_sha384=new_root,
+        threshold_m=threshold_m,
+        total_signers_n=total_signers_n,
+        pqc_algorithm=norm_alg,
+        continuity_proof=proof,
+        signer_approvals=tuple(approvals),
+        created_utc=created_utc or _utc_now_iso(),
+    )
+    receipt = verify_key_rotation_ceremony(
+        ceremony,
+        expected_old_root_sha384=expected_old_root_sha384,
+        trusted_signers=trusted_signers,
+        continuity_key=continuity_key,
+    )
+    return ceremony, receipt
+
+
 __all__ = [
     "ERROR_CONTINUITY_BROKEN",
     "ERROR_DUPLICATE_SIGNER_REJECTED",
@@ -591,6 +730,7 @@ __all__ = [
     "SUPPORTED_PQC_ALGORITHMS",
     "CeremonyVerificationReceipt",
     "KeyRotationCeremony",
+    "collect_and_verify_loopback_quorum_ceremony",
     "compute_continuity_proof",
     "compute_signer_signature",
     "create_key_rotation_ceremony",
