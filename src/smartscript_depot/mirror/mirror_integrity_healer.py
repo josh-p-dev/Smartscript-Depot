@@ -13,6 +13,9 @@ import hmac
 import os
 import shutil
 import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -35,6 +38,8 @@ BlobHealthStatus = Literal[
 
 _HASH_CHUNK_SIZE = 65536
 _SHA384_HEX_LEN = 96
+_LOOPBACK_HOST = "127.0.0.1"
+_ALLOWED_REPLICA_SCHEMES = frozenset({"http", "https"})
 
 
 @dataclass(frozen=True)
@@ -259,6 +264,141 @@ def _empty_failed_receipt(errors: Sequence[str]) -> MirrorHealReceipt:
     )
 
 
+def _validate_replica_url(url: str, *, allow_loopback_only: bool) -> str:
+    if not isinstance(url, str) or not url:
+        raise ValueError("Replica URL must be a non-empty string")
+    if any(ch.isspace() for ch in url):
+        raise ValueError(f"Replica URL contains whitespace: {url!r}")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() not in _ALLOWED_REPLICA_SCHEMES:
+        raise ValueError(f"Disallowed replica URL scheme: {parsed.scheme!r}")
+    hostname = parsed.hostname
+    if not hostname:
+        raise ValueError(f"Replica URL missing hostname: {url!r}")
+    if allow_loopback_only and hostname != _LOOPBACK_HOST:
+        raise ValueError(
+            f"Non-loopback replica URL rejected when allow_loopback_only=True: {hostname!r}"
+        )
+    if parsed.query or parsed.fragment:
+        raise ValueError(f"Replica URL must not include query or fragment: {url!r}")
+    return url.rstrip("/")
+
+
+def _build_replica_candidate_url(base_url: str, rel_posix: str) -> str:
+    quoted_rel = urllib.parse.quote(rel_posix, safe="/")
+    return f"{base_url.rstrip('/')}/{quoted_rel}"
+
+
+def _build_no_proxy_opener(scheme: str) -> urllib.request.OpenerDirector:
+    handlers: list[urllib.request.BaseHandler] = [
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPHandler(),
+    ]
+    if scheme.lower() == "https":
+        handlers.append(urllib.request.HTTPSHandler())
+    return urllib.request.build_opener(*handlers)
+
+
+def _stream_and_verify_http_replica(
+    candidate_url: str,
+    expected_sha384: str,
+    target_path: Path,
+    *,
+    timeout_s: float,
+    dry_run: bool,
+) -> bool:
+    parsed = urllib.parse.urlsplit(candidate_url)
+    if parsed.scheme.lower() not in _ALLOWED_REPLICA_SCHEMES:
+        return False
+    opener = _build_no_proxy_opener(parsed.scheme)
+    tmp_path: Path | None = None
+    try:
+        with opener.open(candidate_url, timeout=timeout_s) as response:
+            status = getattr(response, "status", None)
+            if status is not None and status != 200:
+                return False
+            hasher = hashlib.sha384()
+            if dry_run:
+                while chunk := response.read(_HASH_CHUNK_SIZE):
+                    hasher.update(chunk)
+                return hmac.compare_digest(hasher.hexdigest(), expected_sha384)
+
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=target_path.parent,
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+                while chunk := response.read(_HASH_CHUNK_SIZE):
+                    hasher.update(chunk)
+                    tmp_file.write(chunk)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+
+        if not hmac.compare_digest(hasher.hexdigest(), expected_sha384):
+            tmp_path.unlink(missing_ok=True)
+            return False
+
+        os.replace(tmp_path, target_path)
+    except (urllib.error.HTTPError, urllib.error.URLError, OSError, TimeoutError, ValueError):
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        return False
+    else:
+        return True
+
+
+def _attempt_http_repair(
+    clean_path: str,
+    expected_sha384: str,
+    actual_sha384: str | None,
+    target_path: Path,
+    *,
+    quarantine_path: str | None,
+    replica_urls: Sequence[str],
+    timeout_s: float,
+    dry_run: bool,
+) -> tuple[MirrorBlobHealthEntry, str | None] | None:
+    for base_url in replica_urls:
+        candidate_url = _build_replica_candidate_url(base_url, clean_path)
+        if _stream_and_verify_http_replica(
+            candidate_url,
+            expected_sha384,
+            target_path,
+            timeout_s=timeout_s,
+            dry_run=dry_run,
+        ):
+            if dry_run:
+                pending_status: BlobHealthStatus = "missing" if actual_sha384 is None else "corrupt"
+                return (
+                    MirrorBlobHealthEntry(
+                        path=clean_path,
+                        expected_sha384=expected_sha384,
+                        actual_sha384=actual_sha384,
+                        status=pending_status,
+                        quarantine_path=None,
+                        repaired_from=candidate_url,
+                        error=None,
+                    ),
+                    None,
+                )
+            return (
+                MirrorBlobHealthEntry(
+                    path=clean_path,
+                    expected_sha384=expected_sha384,
+                    actual_sha384=actual_sha384,
+                    status="healed",
+                    quarantine_path=quarantine_path,
+                    repaired_from=candidate_url,
+                    error=None,
+                ),
+                None,
+            )
+    return None
+
+
 def _attempt_repair(
     clean_path: str,
     expected_sha384: str,
@@ -267,67 +407,83 @@ def _attempt_repair(
     *,
     quarantine_path: str | None,
     replica_roots: Sequence[Path],
+    replica_urls: Sequence[str],
+    timeout_s: float,
     dry_run: bool,
 ) -> tuple[MirrorBlobHealthEntry, str | None]:
     replica_source = _find_verified_replica(clean_path, expected_sha384, replica_roots)
-    if replica_source is None:
-        err = f"UNHEALED_BLOB:{clean_path}"
-        return (
-            MirrorBlobHealthEntry(
-                path=clean_path,
-                expected_sha384=expected_sha384,
-                actual_sha384=actual_sha384,
-                status="unhealed",
-                quarantine_path=quarantine_path,
-                repaired_from=None,
-                error=err,
-            ),
-            err,
-        )
+    if replica_source is not None:
+        if dry_run:
+            pending_status: BlobHealthStatus = "missing" if actual_sha384 is None else "corrupt"
+            return (
+                MirrorBlobHealthEntry(
+                    path=clean_path,
+                    expected_sha384=expected_sha384,
+                    actual_sha384=actual_sha384,
+                    status=pending_status,
+                    quarantine_path=None,
+                    repaired_from=str(replica_source),
+                    error=None,
+                ),
+                None,
+            )
 
-    if dry_run:
-        pending_status: BlobHealthStatus = "missing" if actual_sha384 is None else "corrupt"
+        try:
+            _atomic_write_from_source(replica_source, target_path)
+        except OSError as exc:
+            err = f"REPAIR_WRITE_FAILED:{clean_path}:{exc}"
+            return (
+                MirrorBlobHealthEntry(
+                    path=clean_path,
+                    expected_sha384=expected_sha384,
+                    actual_sha384=actual_sha384,
+                    status="unhealed",
+                    quarantine_path=quarantine_path,
+                    repaired_from=None,
+                    error=err,
+                ),
+                err,
+            )
+
         return (
             MirrorBlobHealthEntry(
                 path=clean_path,
                 expected_sha384=expected_sha384,
                 actual_sha384=actual_sha384,
-                status=pending_status,
-                quarantine_path=None,
+                status="healed",
+                quarantine_path=quarantine_path,
                 repaired_from=str(replica_source),
                 error=None,
             ),
             None,
         )
 
-    try:
-        _atomic_write_from_source(replica_source, target_path)
-    except OSError as exc:
-        err = f"REPAIR_WRITE_FAILED:{clean_path}:{exc}"
-        return (
-            MirrorBlobHealthEntry(
-                path=clean_path,
-                expected_sha384=expected_sha384,
-                actual_sha384=actual_sha384,
-                status="unhealed",
-                quarantine_path=quarantine_path,
-                repaired_from=None,
-                error=err,
-            ),
-            err,
+    if replica_urls:
+        http_result = _attempt_http_repair(
+            clean_path,
+            expected_sha384,
+            actual_sha384,
+            target_path,
+            quarantine_path=quarantine_path,
+            replica_urls=replica_urls,
+            timeout_s=timeout_s,
+            dry_run=dry_run,
         )
+        if http_result is not None:
+            return http_result
 
+    err = f"UNHEALED_BLOB:{clean_path}"
     return (
         MirrorBlobHealthEntry(
             path=clean_path,
             expected_sha384=expected_sha384,
             actual_sha384=actual_sha384,
-            status="healed",
+            status="unhealed",
             quarantine_path=quarantine_path,
-            repaired_from=str(replica_source),
-            error=None,
+            repaired_from=None,
+            error=err,
         ),
-        None,
+        err,
     )
 
 
@@ -338,6 +494,8 @@ def _process_expected_blob(
     mirror_root: Path,
     quarantine_root: Path,
     replica_roots: Sequence[Path],
+    replica_urls: Sequence[str],
+    timeout_s: float,
     dry_run: bool,
 ) -> tuple[MirrorBlobHealthEntry, bool, bool, str | None]:
     """Process one expected blob.
@@ -372,6 +530,8 @@ def _process_expected_blob(
             target_path,
             quarantine_path=None,
             replica_roots=replica_roots,
+            replica_urls=replica_urls,
+            timeout_s=timeout_s,
             dry_run=dry_run,
         )
         return (entry, False, True, err)
@@ -422,6 +582,8 @@ def _process_expected_blob(
         target_path,
         quarantine_path=quarantine_path_str,
         replica_roots=replica_roots,
+        replica_urls=replica_urls,
+        timeout_s=timeout_s,
         dry_run=dry_run,
     )
     return (entry, True, False, err)
@@ -432,13 +594,28 @@ def heal_offline_mirror_integrity(
     manifest_or_expected: Mapping[str, Any],
     *,
     replica_dirs: Sequence[Path | str] = (),
+    replica_urls: Sequence[str] = (),
     quarantine_dir: Path | str | None = None,
     dry_run: bool = False,
+    timeout_s: float = 10.0,
+    allow_loopback_only: bool = True,
 ) -> MirrorHealReceipt:
     """Verify an offline mirror directory and auto-repair corrupt or missing blobs."""
     mirror_root = Path(mirror_dir).resolve()
     if not mirror_root.is_dir():
         return _empty_failed_receipt([f"MIRROR_DIR_MISSING:{mirror_dir}"])
+
+    validated_replica_urls: list[str] = []
+    url_errors: list[str] = []
+    for raw_url in replica_urls:
+        try:
+            validated_replica_urls.append(
+                _validate_replica_url(raw_url, allow_loopback_only=allow_loopback_only)
+            )
+        except ValueError as exc:
+            url_errors.append(f"INVALID_REPLICA_URL:{exc}")
+    if url_errors:
+        return _empty_failed_receipt(url_errors)
 
     expected_items, parse_errors = _extract_expected_entries(manifest_or_expected)
     quarantine_root = (
@@ -467,6 +644,8 @@ def heal_offline_mirror_integrity(
             mirror_root=mirror_root,
             quarantine_root=quarantine_root,
             replica_roots=replica_roots,
+            replica_urls=validated_replica_urls,
+            timeout_s=timeout_s,
             dry_run=dry_run,
         )
         entries.append(entry)
@@ -508,8 +687,31 @@ def heal_offline_mirror_integrity(
     )
 
 
+def heal_offline_mirror_from_http_replicas(
+    mirror_dir: Path | str,
+    manifest_or_expected: Mapping[str, Any],
+    *,
+    replica_urls: Sequence[str],
+    quarantine_dir: Path | str | None = None,
+    dry_run: bool = False,
+    timeout_s: float = 10.0,
+    allow_loopback_only: bool = True,
+) -> MirrorHealReceipt:
+    """Verify an offline mirror and auto-repair corrupt or missing blobs via HTTP replicas."""
+    return heal_offline_mirror_integrity(
+        mirror_dir,
+        manifest_or_expected,
+        replica_urls=replica_urls,
+        quarantine_dir=quarantine_dir,
+        dry_run=dry_run,
+        timeout_s=timeout_s,
+        allow_loopback_only=allow_loopback_only,
+    )
+
+
 __all__ = [
     "MirrorBlobHealthEntry",
     "MirrorHealReceipt",
+    "heal_offline_mirror_from_http_replicas",
     "heal_offline_mirror_integrity",
 ]
