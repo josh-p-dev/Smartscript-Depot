@@ -38,9 +38,6 @@ _ENTRYPOINT_FILENAMES: frozenset[str] = frozenset({"__init__.py", "__main__.py"}
 # Reason: strictly disjoint file ownership for #546. Expiry: remove each entry
 # immediately when its owning file is cured.
 LEGACY_OUT_OF_SCOPE_SILENT_HANDLERS: dict[tuple[str, str], str] = {
-    ("bridge/cli.py", "_try_default_router"): (
-        "Pre-existing out-of-scope for #546; follow-up: narrow+log CapabilityRouter fallback."
-    ),
     ("core/executor.py", "_try_create_default_router"): (
         "Pre-existing out-of-scope for #546; follow-up: narrow+log CapabilityRouter fallback."
     ),
