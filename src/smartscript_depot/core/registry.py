@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from smartscript_depot.core._registry_index_cache import PackIndexCache
 from smartscript_depot.core.dag import (
     DagManifest,
     load_manifest_from_file,
@@ -100,6 +101,7 @@ class PackRegistry:
         allowed_entry_point_suffixes: tuple[str, ...] = _DEFAULT_ALLOWED_ENTRY_POINT_SUFFIXES,
     ) -> None:
         self._roots: dict[str, list[Path]] = {}
+        self._index_cache = PackIndexCache()
         self.pqc_strict = bool(pqc_strict)
         self._allowed_suffixes = tuple(s.lower() for s in allowed_entry_point_suffixes)
         self._trusted_keys: dict[str, bytes] = {}
@@ -194,6 +196,12 @@ class PackRegistry:
     def _resolve_depot_uri(self, uri_or_path: str, remainder: str) -> Path:
         if not remainder:
             msg = f"Invalid pack URI: {uri_or_path!r}"
+            raise PackNotFoundError(msg)
+        handled, indexed_hit = self._index_cache.resolve_in_roots(self._roots, remainder)
+        if handled:
+            if indexed_hit is not None:
+                return indexed_hit
+            msg = f"Pack not found for URI: {uri_or_path!r}"
             raise PackNotFoundError(msg)
         if "/" in remainder:
             ns, name = remainder.split("/", 1)
@@ -461,42 +469,15 @@ class PackRegistry:
 
     def list_packs(self) -> list[dict[str, Any]]:
         """List all discoverable SmartScript packs across registered roots."""
-        entries: list[dict[str, Any]] = []
-        seen_paths: set[Path] = set()
-        for ns, roots in sorted(self._roots.items()):
-            for root in roots:
-                if not root.is_dir():
-                    continue
-                for path in sorted(root.rglob("*.json")):
-                    resolved = path.resolve()
-                    if resolved in seen_paths:
-                        continue
-                    seen_paths.add(resolved)
-                    rel = path.relative_to(root).as_posix()
-                    if rel.endswith(".smartscript.json"):
-                        pack_name = rel.removesuffix(".smartscript.json")
-                    else:
-                        pack_name = rel.removesuffix(".json")
-                    try:
-                        data = json.loads(path.read_text(encoding="utf-8-sig"))
-                        pack_id = str(data.get("id") or f"{ns}/{pack_name}")
-                        version = str(data.get("version", "0.1.0"))
-                        ability = str(data.get("ability", ""))
-                    except (OSError, json.JSONDecodeError):
-                        pack_id = f"{ns}/{pack_name}"
-                        version = "0.0.0"
-                        ability = ""
-                    entries.append(
-                        {
-                            "namespace": ns,
-                            "uri": f"depot://{ns}/{pack_name}",
-                            "id": pack_id,
-                            "version": version,
-                            "ability": ability,
-                            "path": str(path),
-                        }
-                    )
-        return entries
+        return self._index_cache.list_packs(self._roots)
+
+    def discovery_telemetry(self) -> dict[str, Any]:
+        """Return lazy pack index telemetry (hits, misses, invalidations, elapsed_ms)."""
+        return self._index_cache.telemetry()
+
+    def index_stats(self) -> dict[str, Any]:
+        """Alias for :meth:`discovery_telemetry`."""
+        return self._index_cache.telemetry()
 
     def measure_discovery_latency(
         self,
