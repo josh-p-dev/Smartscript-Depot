@@ -30,6 +30,8 @@ from smartscript_depot.feed.catalog_builder_v2 import (
     query_sharded_catalog_v2,
 )
 
+from ._crucible_shared import count_do_router_loc as _measure_do_router_loc
+
 __all__ = [
     "DO_ROUTER_MAX_LOC",
     "VERIFICATION_TIER",
@@ -64,13 +66,6 @@ class DiskCatalogScaleCrucibleReceipt:
     def to_dict(self) -> dict[str, Any]:
         """Serialize receipt to a plain JSON-compatible dictionary."""
         return asdict(self)
-
-
-def _measure_do_router_loc() -> int:
-    router_path = Path(__file__).resolve().parents[1] / "meta" / "do_router.py"
-    if not router_path.is_file():
-        return 0
-    return len(router_path.read_text(encoding="utf-8").splitlines())
 
 
 def _generate_pack_corpus(

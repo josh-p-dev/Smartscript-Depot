@@ -13,7 +13,6 @@ import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from typing import Any
 
 from smartscript_depot.core.dag import (
@@ -23,6 +22,8 @@ from smartscript_depot.core.dag import (
     NestedUseCycleError,
     topological_sort_steps,
 )
+
+from ._crucible_shared import utc_now_iso as _utc_now_iso
 
 
 def _canonical_json(payload: Any) -> str:
@@ -46,10 +47,6 @@ def _compute_verdict_sha384(
     }
     encoded = _canonical_json(digest_payload).encode("utf-8")
     return hashlib.sha384(encoded).hexdigest()
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
 @dataclass(frozen=True)

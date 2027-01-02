@@ -27,7 +27,6 @@ import os
 import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
 from smartscript_depot.registry.federated_namespace_resolver import (
@@ -37,6 +36,9 @@ from smartscript_depot.registry.federated_namespace_resolver import (
     PackRecord,
     SemVerConflictError,
 )
+
+from ._crucible_shared import count_do_router_loc as _count_do_router_loc
+from ._crucible_shared import flip_single_byte as _flip_single_byte
 
 VERIFICATION_TIER = "live_verified_loopback_http"
 _HTTP_OK = 200
@@ -113,19 +115,6 @@ class LoopbackNamespaceResolverCrucibleReceipt:
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), indent=2, sort_keys=True)
-
-
-def _count_do_router_loc() -> int:
-    router_path = Path(__file__).resolve().parents[1] / "meta" / "do_router.py"
-    return len(router_path.read_text(encoding="utf-8").splitlines())
-
-
-def _flip_single_byte(data: bytes) -> bytes:
-    if not data:
-        return b"\x01"
-    mutated = bytearray(data)
-    mutated[len(mutated) // 2] ^= 0x01
-    return bytes(mutated)
 
 
 def _make_origin_handler(

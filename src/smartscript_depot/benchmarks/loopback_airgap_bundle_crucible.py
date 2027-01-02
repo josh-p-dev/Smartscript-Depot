@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import hashlib
 import http.server
-import json
 import tempfile
 import threading
 from dataclasses import dataclass
@@ -29,6 +28,11 @@ from smartscript_depot.feed.airgap_mirror_bundle import (
     export_airgap_mirror_bundle,
     fetch_and_extract_http_airgap_bundle,
 )
+
+from ._crucible_shared import canonical_json_bytes as _canonical_json_bytes
+from ._crucible_shared import count_do_router_loc as _count_do_router_loc
+from ._crucible_shared import count_stray_tmp_files as _count_stray_tmp_files
+from ._crucible_shared import flip_single_byte as _flip_single_byte
 
 VERIFICATION_TIER = "live_verified_disk_and_http"
 _FIXED_GENERATED_UTC = "2027-01-01T00:00:00Z"
@@ -72,31 +76,6 @@ class LoopbackAirgapBundleCrucibleReceipt:
             "stray_temp_files_found": self.stray_temp_files_found,
             "failure_reason": self.failure_reason,
         }
-
-
-def _count_do_router_loc() -> int:
-    router_path = Path(__file__).resolve().parents[1] / "meta" / "do_router.py"
-    return len(router_path.read_text(encoding="utf-8").splitlines())
-
-
-def _canonical_json_bytes(payload: dict[str, Any]) -> bytes:
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
-        "utf-8"
-    )
-
-
-def _flip_single_byte(data: bytes) -> bytes:
-    if not data:
-        return b"\x01"
-    mutated = bytearray(data)
-    mutated[len(mutated) // 2] ^= 0x01
-    return bytes(mutated)
-
-
-def _count_stray_tmp_files(root: Path) -> int:
-    if not root.exists():
-        return 0
-    return sum(1 for p in root.rglob("*") if p.is_file() and p.name.endswith(".tmp"))
 
 
 def _is_dir_empty_or_absent(path: Path) -> bool:
