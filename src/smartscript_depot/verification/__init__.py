@@ -16,6 +16,10 @@ from typing import Any
 
 from smartscript_depot.core.dag import DagManifest
 from smartscript_depot.meta.do_router import DoCostLedger
+from smartscript_depot.security.verify_signature_gate import (
+    SignatureGateResult,
+    verify_signature_gate,
+)
 from smartscript_depot.verification.bounds_checker import (
     BoundsCheckResult,
     BoundsViolation,
@@ -91,6 +95,11 @@ class VerificationPolicy:
     cost_model: CostModel | None = None
     hmac_key: str | bytes | None = None
     allow_insecure_default_key: bool = True
+    require_signature: bool = False
+    public_key: bytes | None = None
+    trusted_keys: Mapping[str, bytes] | None = None
+    envelope: PackEnvelopeV2 | Mapping[str, Any] | None = None
+    pqc_strict: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize policy parameters for canonical digesting (excluding hmac_key)."""
@@ -117,12 +126,22 @@ class StaticVerificationReport:
     bounds_result: BoundsCheckResult
     certificate: StaticProofCertificateV1
     elapsed_ms: float
+    static_policy_ok: bool = True
+    signature_verified: bool = False
+    signature_reason: str | None = None
+    signature_result: SignatureGateResult | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert the verification report into a JSON-serializable dictionary."""
         return {
             "ok": self.ok,
             "manifest_id": self.manifest_id,
+            "static_policy_ok": self.static_policy_ok,
+            "signature_verified": self.signature_verified,
+            "signature_reason": self.signature_reason,
+            "signature_result": (
+                self.signature_result.to_dict() if self.signature_result is not None else None
+            ),
             "effect_result": self.effect_result.to_dict(),
             "taint_result": self.taint_result.to_dict(),
             "bounds_result": self.bounds_result.to_dict(),
@@ -133,18 +152,31 @@ class StaticVerificationReport:
 
 def _coerce_manifest(
     manifest: Mapping[str, Any] | DagManifest | Path | str,
-) -> tuple[Mapping[str, Any], str | None]:
-    """Normalize a manifest input into a read-only mapping plus optional file stem."""
+) -> tuple[Mapping[str, Any], Mapping[str, Any], bytes | None, str | None]:
+    """Normalize a manifest input into ``(manifest_dict, raw_manifest, raw_bytes, file_stem)``."""
     if isinstance(manifest, (Path, str)):
         path = Path(manifest)
-        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        raw_bytes = path.read_bytes()
+        raw = json.loads(raw_bytes.decode("utf-8-sig"))
         if not isinstance(raw, Mapping):
             raise TypeError(f"Expected JSON object in manifest file: {path}")
-        return raw, path.stem
+        return raw, raw, raw_bytes, path.stem
     if isinstance(manifest, DagManifest):
-        return manifest.to_dict(), None
+        manifest_dict = manifest.to_dict()
+        source_path = getattr(manifest, "_source_path", None)
+        if source_path is not None:
+            path = Path(source_path)
+            if path.is_file():
+                try:
+                    raw_bytes = path.read_bytes()
+                    raw = json.loads(raw_bytes.decode("utf-8-sig"))
+                    if isinstance(raw, Mapping):
+                        return manifest_dict, raw, raw_bytes, path.stem
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                    pass
+        return manifest_dict, manifest_dict, None, None
     if isinstance(manifest, Mapping):
-        return manifest, None
+        return manifest, manifest, None, None
     raise TypeError(f"Unsupported manifest type: {type(manifest).__name__}")
 
 
@@ -167,10 +199,14 @@ def verify_manifest_static(
     manifest_loader: Callable[[str], Mapping[str, Any] | DagManifest] | None = None,
     issued_at_utc: str | None = None,
     allow_insecure_default_key: bool | None = None,
+    raw_manifest: Mapping[str, Any] | None = None,
+    raw_bytes: bytes | None = None,
 ) -> StaticVerificationReport:
     """Run all static verification passes and seal a ``StaticProofCertificateV1``."""
     start = time.perf_counter()
-    manifest_dict, file_stem = _coerce_manifest(manifest)
+    manifest_dict, coerced_raw, coerced_bytes, file_stem = _coerce_manifest(manifest)
+    effective_raw = raw_manifest if raw_manifest is not None else coerced_raw
+    effective_bytes = raw_bytes if raw_bytes is not None else coerced_bytes
     manifest_id = _resolve_manifest_id(manifest_dict, file_stem)
     pol = policy or VerificationPolicy()
     effective_allow_default = (
@@ -199,6 +235,15 @@ def verify_manifest_static(
         cost_model=pol.cost_model,
         manifest_loader=manifest_loader,
     )
+    signature_result = verify_signature_gate(
+        effective_raw,
+        raw_bytes=effective_bytes,
+        envelope=pol.envelope,
+        public_key=pol.public_key,
+        trusted_keys=pol.trusted_keys,
+        require_signature=pol.require_signature,
+        pqc_strict=pol.pqc_strict,
+    )
 
     elapsed_ms = (time.perf_counter() - start) * 1000.0
     certificate = seal_proof_certificate(
@@ -212,8 +257,16 @@ def verify_manifest_static(
         key=pol.hmac_key,
         issued_at_utc=issued_at_utc,
         allow_insecure_default_key=effective_allow_default,
+        require_signature=pol.require_signature,
+        signature_public_key=pol.public_key,
+        signature_trusted_keys=pol.trusted_keys,
+        signature_envelope=pol.envelope,
+        raw_pack_bytes=effective_bytes,
+        signature_source_manifest=effective_raw,
+        pqc_strict=pol.pqc_strict,
     )
-    ok = bool(effect_result.ok and taint_result.ok and bounds_result.ok and certificate.verified)
+    static_policy_ok = bool(effect_result.ok and taint_result.ok and bounds_result.ok)
+    ok = bool(static_policy_ok and signature_result.ok and certificate.verified)
 
     return StaticVerificationReport(
         ok=ok,
@@ -223,6 +276,10 @@ def verify_manifest_static(
         bounds_result=bounds_result,
         certificate=certificate,
         elapsed_ms=elapsed_ms,
+        static_policy_ok=static_policy_ok,
+        signature_verified=signature_result.signature_verified,
+        signature_reason=signature_result.reason,
+        signature_result=signature_result,
     )
 
 
@@ -253,6 +310,7 @@ __all__ = [
     "IFCLabel",
     "PackEnvelopeV2",
     "PackEnvelopeVerificationResult",
+    "SignatureGateResult",
     "SlhDsaParams",
     "StaticProofCertificateV1",
     "StaticVerificationReport",
@@ -277,4 +335,5 @@ __all__ = [
     "verify_manifest_static",
     "verify_pack_envelope",
     "verify_proof_certificate",
+    "verify_signature_gate",
 ]

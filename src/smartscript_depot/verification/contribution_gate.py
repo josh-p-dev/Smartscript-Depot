@@ -34,8 +34,10 @@ from smartscript_depot.security.spdx_license_auditor import (
     SPDXLicensePolicy,
     audit_pack_spdx_licenses,
 )
+from smartscript_depot.security.verify_signature_gate import verify_signature_gate
 from smartscript_depot.verification import verify_manifest_static
 from smartscript_depot.verification.certificate import compute_manifest_sha256
+from smartscript_depot.verification.pqc_key_rotation import load_public_key
 from smartscript_depot.verification.sbom_provenance_verifier import (
     verify_sbom_and_provenance,
 )
@@ -109,6 +111,9 @@ class ContributionGateReport:
     findings: tuple[ContributionFinding, ...]
     pack_sha256: str
     checked_files: tuple[str, ...]
+    static_policy_ok: bool = True
+    signature_verified: bool = False
+    signature_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize report into a JSON-compatible dictionary."""
@@ -117,6 +122,9 @@ class ContributionGateReport:
             "findings": [f.to_dict() for f in self.findings],
             "pack_sha256": self.pack_sha256,
             "checked_files": list(self.checked_files),
+            "static_policy_ok": self.static_policy_ok,
+            "signature_verified": self.signature_verified,
+            "signature_reason": self.signature_reason,
         }
 
 
@@ -717,10 +725,37 @@ def verify_provenance_consent(
     return tuple(findings)
 
 
+def _load_envelope_mapping(
+    envelope_data: Mapping[str, Any] | Path | str | None,
+) -> tuple[Mapping[str, Any] | None, str | None]:
+    """Load an optional detached envelope mapping from dict or JSON path."""
+    if envelope_data is None:
+        return None, None
+    if isinstance(envelope_data, Mapping):
+        return envelope_data, None
+    if isinstance(envelope_data, (Path, str)):
+        path = Path(envelope_data)
+        if not path.is_file():
+            return None, f"Envelope file not found: {path}"
+        try:
+            parsed = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return None, f"Envelope file is not valid JSON: {exc}"
+        if not isinstance(parsed, Mapping):
+            return None, "Envelope JSON root must be an object."
+        return parsed, None
+    return None, f"Unsupported envelope_data type: {type(envelope_data).__name__}"
+
+
 def _check_pack_schema_and_static(
     pack_path: Path,
-) -> tuple[str, str, list[ContributionFinding]]:
-    """Load pack, compute canonical + raw SHA-256, validate schema and static checks."""
+    *,
+    require_signature: bool = False,
+    public_key: bytes | None = None,
+    trusted_keys: Mapping[str, bytes] | None = None,
+    envelope_data: Mapping[str, Any] | Path | str | None = None,
+) -> tuple[str, str, list[ContributionFinding], bool, bool, str | None]:
+    """Load pack, compute canonical + raw SHA-256, validate signature, schema, and static checks."""
     path_str = str(pack_path)
     if not pack_path.is_file():
         return (
@@ -735,6 +770,9 @@ def _check_pack_schema_and_static(
                     path=path_str,
                 )
             ],
+            False,
+            False,
+            None,
         )
 
     raw_bytes = pack_path.read_bytes()
@@ -754,6 +792,9 @@ def _check_pack_schema_and_static(
                     path=path_str,
                 )
             ],
+            False,
+            False,
+            None,
         )
 
     if not isinstance(parsed, Mapping):
@@ -769,10 +810,49 @@ def _check_pack_schema_and_static(
                     path=path_str,
                 )
             ],
+            False,
+            False,
+            None,
         )
 
     canonical_sha = compute_manifest_sha256(parsed)
     findings: list[ContributionFinding] = []
+
+    env_mapping, env_err = _load_envelope_mapping(envelope_data)
+    if env_err is not None:
+        findings.append(
+            ContributionFinding(
+                gate="signature",
+                severity="error",
+                code="MALFORMED_SIGNATURE_FIELD",
+                message=env_err,
+                path=path_str,
+            )
+        )
+        sig_verified = False
+        sig_reason: str | None = "MALFORMED_SIGNATURE_FIELD"
+    else:
+        sig_gate = verify_signature_gate(
+            parsed,
+            raw_bytes=raw_bytes,
+            envelope=env_mapping,
+            public_key=public_key,
+            trusted_keys=trusted_keys,
+            require_signature=require_signature,
+        )
+        sig_verified = sig_gate.signature_verified
+        sig_reason = sig_gate.reason
+        if not sig_gate.ok:
+            findings.append(
+                ContributionFinding(
+                    gate="signature",
+                    severity="error",
+                    code=sig_gate.reason or "SIGNATURE_VERIFICATION_FAILED",
+                    message=sig_gate.message,
+                    path=path_str,
+                )
+            )
+
     schema_ver = parsed.get("schema_version")
     if schema_ver != REQUIRED_SCHEMA_VERSION:
         findings.append(
@@ -800,10 +880,11 @@ def _check_pack_schema_and_static(
                 path=path_str,
             )
         )
-        return canonical_sha, raw_sha, findings
+        return canonical_sha, raw_sha, findings, False, sig_verified, sig_reason
 
     report = verify_manifest_static(manifest)
-    if not report.ok:
+    static_policy_ok = report.static_policy_ok
+    if not static_policy_ok:
         findings.append(
             ContributionFinding(
                 gate="schema_and_static",
@@ -818,7 +899,7 @@ def _check_pack_schema_and_static(
                 path=path_str,
             )
         )
-    return canonical_sha, raw_sha, findings
+    return canonical_sha, raw_sha, findings, static_policy_ok, sig_verified, sig_reason
 
 
 def _check_sbom_and_provenance_gate(
@@ -1000,6 +1081,10 @@ def verify_contribution(
     spdx_license_policy: SPDXLicensePolicy | None = None,
     require_spdx_license: bool = False,
     org_id: str | None = None,
+    require_signature: bool = False,
+    public_key: bytes | None = None,
+    trusted_keys: Mapping[str, bytes] | None = None,
+    envelope_data: Mapping[str, Any] | Path | str | None = None,
 ) -> ContributionGateReport:
     """Run all fail-closed contribution gates on a SmartScript pack."""
     pack = Path(pack_path)
@@ -1030,8 +1115,21 @@ def verify_contribution(
         for tp in test_paths:
             findings.extend(audit_test_file_for_anti_slop(tp))
 
-    # Gate 2: Schema, DagManifest, static verification, and Zero-INVENTED_CAP.
-    canonical_sha, raw_sha, schema_findings = _check_pack_schema_and_static(pack)
+    # Gate 2: Schema, DagManifest, static verification, signature gate, and Zero-INVENTED_CAP.
+    (
+        canonical_sha,
+        raw_sha,
+        schema_findings,
+        static_policy_ok,
+        signature_verified,
+        signature_reason,
+    ) = _check_pack_schema_and_static(
+        pack,
+        require_signature=require_signature,
+        public_key=public_key,
+        trusted_keys=trusted_keys,
+        envelope_data=envelope_data,
+    )
     findings.extend(schema_findings)
 
     scan_targets: list[Path | str] = [pack, *test_paths, *extra_files]
@@ -1102,6 +1200,9 @@ def verify_contribution(
         findings=tuple(findings),
         pack_sha256=canonical_sha,
         checked_files=tuple(checked_paths),
+        static_policy_ok=static_policy_ok,
+        signature_verified=signature_verified,
+        signature_reason=signature_reason,
     )
 
 
@@ -1240,6 +1341,21 @@ def _build_parser() -> argparse.ArgumentParser:
         "--repo-root", default=".", help="Repository root for --ci-diff."
     )
     parser.add_argument(
+        "--require-signature",
+        action="store_true",
+        help="Fail closed if the pack lacks a valid FIPS 205 SLH-DSA signature.",
+    )
+    parser.add_argument(
+        "--envelope",
+        default=None,
+        help="Path to detached PackEnvelopeV2 JSON file.",
+    )
+    parser.add_argument(
+        "--public-key",
+        default=None,
+        help="Path to SLH-DSA public key JSON file.",
+    )
+    parser.add_argument(
         "--json", action="store_true", help="Emit JSON output instead of text."
     )
     return parser
@@ -1255,6 +1371,10 @@ def main(argv: list[str] | None = None) -> int:
         print("Error: --pack is required unless --ci-diff is set.", file=sys.stderr)
         return 2
 
+    pub_key_bytes: bytes | None = None
+    if args.public_key:
+        pub_key_bytes, _, _ = load_public_key(args.public_key)
+
     report = verify_contribution(
         args.pack,
         test_paths=args.tests,
@@ -1267,6 +1387,9 @@ def main(argv: list[str] | None = None) -> int:
         pack_archive_path=args.pack_archive,
         pack_source_dir=args.pack_source_dir,
         expected_archive_sha384=args.expected_archive_sha384,
+        require_signature=args.require_signature,
+        public_key=pub_key_bytes,
+        envelope_data=args.envelope,
     )
     if args.json:
         print(json.dumps(report.to_dict(), indent=2))
