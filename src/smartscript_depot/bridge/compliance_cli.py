@@ -12,6 +12,8 @@ directory of packs and exports a byte-stable compliance bundle containing:
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -25,6 +27,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from smartscript_depot.bridge._cli_shared import load_trusted_keys
 from smartscript_depot.security.spdx_license_auditor import validate_spdx_expression
 from smartscript_depot.verification.pqc_envelope import (
     DEFAULT_DIGEST_ALG,
@@ -32,6 +35,7 @@ from smartscript_depot.verification.pqc_envelope import (
     SUPPORTED_DIGEST_ALGS,
     PackEnvelopeV2,
     compute_payload_digest,
+    verify_pack_envelope,
 )
 from smartscript_depot.verification.pqc_slh_dsa import SUPPORTED_SLH_DSA_PARAMS
 
@@ -230,8 +234,16 @@ def _inspect_pqc_status(
     pack_path: Path,
     pack_mapping: Mapping[str, Any],
     raw_bytes: bytes,
+    *,
+    trusted_keys: Mapping[str, bytes] | None = None,
+    has_trust_store: bool = False,
 ) -> tuple[str, str, str, str]:
-    """Return ``(pqc_status, alg, digest_alg, key_id)`` for a pack."""
+    """Return ``(pqc_status, alg, digest_alg, key_id)`` for a pack.
+
+    Fail-closed: only returns ``"pqc_verified"`` when real FIPS 205 SLH-DSA
+    cryptographic verification succeeds via ``verify_pack_envelope`` against
+    a trusted public key.
+    """
     env_mapping: Mapping[str, Any] | None = None
     embedded_key: str | None = None
 
@@ -265,25 +277,60 @@ def _inspect_pqc_status(
         return "malformed_envelope", norm_alg, norm_digest, key_id
     if norm_alg in DEPRECATED_ALGS:
         return "deprecated_alg", norm_alg, norm_digest, key_id
-    is_pqc_alg = norm_alg in SUPPORTED_SLH_DSA_PARAMS or norm_alg.startswith("slh-dsa-")
-    if not is_pqc_alg or norm_digest not in SUPPORTED_DIGEST_ALGS:
+    if norm_alg not in SUPPORTED_SLH_DSA_PARAMS or norm_digest not in SUPPORTED_DIGEST_ALGS:
+        return "malformed_envelope", norm_alg, norm_digest, key_id
+
+    sig_b64 = envelope.signature_b64.strip()
+    if not sig_b64:
+        return "malformed_envelope", norm_alg, norm_digest, key_id
+    try:
+        sig_bytes = base64.b64decode(sig_b64.encode("ascii"), validate=True)
+    except (UnicodeEncodeError, ValueError, binascii.Error):
+        return "malformed_envelope", norm_alg, norm_digest, key_id
+    if len(sig_bytes) != SUPPORTED_SLH_DSA_PARAMS[norm_alg].sig_bytes:
         return "malformed_envelope", norm_alg, norm_digest, key_id
 
     expected_digest = envelope.payload_digest.strip().lower()
-    candidates: list[str] = []
+    matched_payloads: list[bytes | dict[str, Any]] = []
     try:
-        candidates.append(compute_payload_digest(raw_bytes, digest_alg=norm_digest))
-        if embedded_key is not None:
-            stripped = {k: v for k, v in pack_mapping.items() if k != embedded_key}
-            candidates.append(compute_payload_digest(stripped, digest_alg=norm_digest))
-        else:
-            candidates.append(compute_payload_digest(pack_mapping, digest_alg=norm_digest))
+        if hmac.compare_digest(
+            compute_payload_digest(raw_bytes, digest_alg=norm_digest),
+            expected_digest,
+        ):
+            matched_payloads.append(raw_bytes)
+        alt_payload: dict[str, Any] = (
+            {k: v for k, v in pack_mapping.items() if k != embedded_key}
+            if embedded_key is not None
+            else dict(pack_mapping)
+        )
+        if hmac.compare_digest(
+            compute_payload_digest(alt_payload, digest_alg=norm_digest),
+            expected_digest,
+        ):
+            matched_payloads.append(alt_payload)
     except (TypeError, ValueError):
         return "malformed_envelope", norm_alg, norm_digest, key_id
 
-    if any(hmac.compare_digest(candidate, expected_digest) for candidate in candidates):
-        return "pqc_verified", norm_alg, norm_digest, key_id
-    return "malformed_envelope", norm_alg, norm_digest, key_id
+    if not matched_payloads or not key_id:
+        return "malformed_envelope", norm_alg, norm_digest, key_id
+
+    if not has_trust_store:
+        return "unverified_no_trust_store", norm_alg, norm_digest, key_id
+
+    public_key = (trusted_keys or {}).get(key_id)
+    if public_key is None:
+        return "untrusted_key", norm_alg, norm_digest, key_id
+
+    for candidate_payload in matched_payloads:
+        result = verify_pack_envelope(
+            candidate_payload,
+            envelope,
+            public_key=public_key,
+            pqc_strict=True,
+        )
+        if result.ok:
+            return "pqc_verified", norm_alg, norm_digest, key_id
+    return "signature_invalid", norm_alg, norm_digest, key_id
 
 
 def _collect_pack_files(target: Path) -> tuple[Path, list[Path]]:
@@ -336,11 +383,16 @@ def build_compliance_bundle(
     target: str | Path,
     *,
     generated_at: str | None = None,
+    trust_store_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Scan ``target`` and build a deterministic compliance bundle dictionary."""
     target_path = Path(target)
     root_dir, pack_files = _collect_pack_files(target_path)
     normalized_ts = _normalize_generated_at(generated_at)
+    trusted_keys, trust_err = load_trusted_keys(trust_store_dir)
+    if trust_err is not None:
+        raise ComplianceExportError(trust_err)
+    has_trust_store = trust_store_dir is not None
 
     records: list[PackComplianceRecord] = []
     for pack_file in pack_files:
@@ -360,7 +412,13 @@ def build_compliance_bundle(
         version = _extract_pack_version(parsed)
         sha384 = hashlib.sha384(raw_bytes).hexdigest()
 
-        pqc_status, alg, digest_alg, key_id = _inspect_pqc_status(pack_file, parsed, raw_bytes)
+        pqc_status, alg, digest_alg, key_id = _inspect_pqc_status(
+            pack_file,
+            parsed,
+            raw_bytes,
+            trusted_keys=trusted_keys,
+            has_trust_store=has_trust_store,
+        )
 
         found, raw_spdx, coerce_err = _extract_spdx_raw(parsed)
         if not found or coerce_err:
@@ -401,6 +459,10 @@ def build_compliance_bundle(
     deprecated_alg_count = sum(1 for r in records if r.pqc_status == "deprecated_alg")
     unsigned_count = sum(1 for r in records if r.pqc_status == "unsigned")
     malformed_envelope_count = sum(1 for r in records if r.pqc_status == "malformed_envelope")
+    signature_invalid_count = sum(1 for r in records if r.pqc_status == "signature_invalid")
+    unverified_pqc_count = sum(
+        1 for r in records if r.pqc_status in {"unverified_no_trust_store", "untrusted_key"}
+    )
     spdx_valid_count = sum(1 for r in records if r.spdx_valid)
     spdx_invalid_count = total_packs - spdx_valid_count
     hygiene_clean_count = sum(1 for r in records if r.hygiene_clean)
@@ -410,6 +472,7 @@ def build_compliance_bundle(
         total_packs > 0
         and deprecated_alg_count == 0
         and malformed_envelope_count == 0
+        and signature_invalid_count == 0
         and spdx_invalid_count == 0
         and hygiene_violations_count == 0
     )
@@ -424,10 +487,12 @@ def build_compliance_bundle(
             "malformed_envelope_count": malformed_envelope_count,
             "overall_compliant": overall_compliant,
             "pqc_compliant_count": pqc_compliant_count,
+            "signature_invalid_count": signature_invalid_count,
             "spdx_invalid_count": spdx_invalid_count,
             "spdx_valid_count": spdx_valid_count,
             "total_packs": total_packs,
             "unsigned_count": unsigned_count,
+            "unverified_pqc_count": unverified_pqc_count,
         },
         "target_name": target_path.name or "smartscript-packs",
     }
@@ -504,6 +569,8 @@ def format_compliance_markdown(bundle: Mapping[str, Any]) -> str:
             "",
             f"- Total Packs: {summary.get('total_packs', 0)}",
             f"- PQC Verified: {summary.get('pqc_compliant_count', 0)}",
+            f"- Signature Invalid: {summary.get('signature_invalid_count', 0)}",
+            f"- Unverified PQC: {summary.get('unverified_pqc_count', 0)}",
             f"- Deprecated Algorithms: {summary.get('deprecated_alg_count', 0)}",
             f"- Malformed Envelopes: {summary.get('malformed_envelope_count', 0)}",
             f"- Unsigned Packs: {summary.get('unsigned_count', 0)}",
@@ -632,6 +699,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional explicit UTC ISO-8601 timestamp (omitted by default for byte-stability).",
     )
+    parser.add_argument(
+        "--trust-store-dir",
+        default=None,
+        help="Directory containing FIPS 205 *.pk.json public key files for SLH-DSA signature verification.",
+    )
     return parser
 
 
@@ -687,6 +759,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         bundle = build_compliance_bundle(
             args.target,
             generated_at=args.generated_at,
+            trust_store_dir=args.trust_store_dir,
         )
     except ComplianceExportError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
