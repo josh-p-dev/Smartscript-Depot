@@ -27,6 +27,16 @@ DEFAULT_HMAC_KEY = "smartscript-depot-default-key"
 HMAC_KEY_ENV_VAR = "SMARTSCRIPT_DEPOT_HMAC_KEY"
 
 
+def _dumps_canonical(value: Any) -> str:
+    return json.dumps(
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    )
+
+
 def _normalize_container(val: Any, _seen: frozenset[int]) -> Any:
     """Normalize compound/container objects with cycle detection."""
     obj_id = id(val)
@@ -45,16 +55,7 @@ def _normalize_container(val: Any, _seen: frozenset[int]) -> Any:
         return {str(k): _normalize_for_json(v, next_seen) for k, v in val.items()}
     if isinstance(val, set | frozenset):
         normalized = [_normalize_for_json(item, next_seen) for item in val]
-        return sorted(
-            normalized,
-            key=lambda item: json.dumps(
-                item,
-                sort_keys=True,
-                separators=(",", ":"),
-                ensure_ascii=True,
-                allow_nan=False,
-            ),
-        )
+        return sorted(normalized, key=_dumps_canonical)
     return [_normalize_for_json(v, next_seen) for v in val]
 
 
@@ -78,13 +79,7 @@ def _normalize_for_json(val: Any, _seen: frozenset[int] = frozenset()) -> Any:
 
 def canonical_json_str(obj: Any) -> str:
     """Serialize *obj* to a deterministic canonical JSON string."""
-    return json.dumps(
-        _normalize_for_json(obj),
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-        allow_nan=False,
-    )
+    return _dumps_canonical(_normalize_for_json(obj))
 
 
 def canonical_json_bytes(obj: Any) -> bytes:

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -11,6 +10,7 @@ from smartscript_depot.core.canonical import (
     canonical_json_bytes,
     canonical_json_str,
     resolve_hmac_key,
+    sha384_canonical,
     sign_hmac,
     verify_hmac,
 )
@@ -204,7 +204,7 @@ def compute_verdict_sha384(verdict: ConstitutionalVerdictV1 | Mapping[str, Any])
     else:
         msg = f"Unsupported verdict type: {type(verdict).__name__}"
         raise TypeError(msg)
-    return hashlib.sha384(canonical_json_bytes(payload)).hexdigest()
+    return sha384_canonical(payload)
 
 
 def append_verdict_provenance_entry(

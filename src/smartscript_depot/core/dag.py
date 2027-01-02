@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import copy
 import graphlib
-import hashlib
 import heapq
 import json
 import os
@@ -10,6 +9,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from smartscript_depot.core.canonical import sha384_canonical
 
 
 class DagValidationError(ValueError):
@@ -250,17 +251,20 @@ def deep_merge_manifests(base: DagManifest, overlay: DagManifest) -> DagManifest
     )
 
 
+def _strip_manifest_suffix(name: str) -> str:
+    for suffix in (".smartscript.json", ".json"):
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
+
+
 def _canonicalize_ref(ref: str) -> str:
     raw = str(ref).strip()
     if not raw:
         return ""
     if raw.startswith("depot://"):
         base = raw.split("#", 1)[0][len("depot://") :].strip("/")
-        if base.endswith(".smartscript.json"):
-            base = base[: -len(".smartscript.json")]
-        elif base.endswith(".json"):
-            base = base[: -len(".json")]
-        return base.replace("\\", "/")
+        return _strip_manifest_suffix(base).replace("\\", "/")
     candidate = Path(raw)
     for probe in (
         candidate,
@@ -273,11 +277,7 @@ def _canonicalize_ref(ref: str) -> str:
         except OSError:
             pass
     base = raw.split("#", 1)[0].strip("/")
-    if base.endswith(".smartscript.json"):
-        base = base[: -len(".smartscript.json")]
-    elif base.endswith(".json"):
-        base = base[: -len(".json")]
-    return base.replace("\\", "/")
+    return _strip_manifest_suffix(base).replace("\\", "/")
 
 
 def _manifest_canonical_keys(manifest: DagManifest) -> tuple[str, ...]:
@@ -373,12 +373,7 @@ def resolve_nested_uses(
 
 def topological_sort_steps(steps: list[DagNode]) -> list[DagNode]:
     """Sort *steps* in topological execution order using graphlib.TopologicalSorter."""
-    by_id: dict[str, DagNode] = {}
-    for step in steps:
-        if step.id in by_id:
-            msg = f"Duplicate DAG step id: {step.id!r}"
-            raise DagValidationError(msg)
-        by_id[step.id] = step
+    by_id = _index_unique_steps(steps)
 
     sorter: graphlib.TopologicalSorter[str] = graphlib.TopologicalSorter()
     for step in steps:
@@ -399,12 +394,7 @@ def topological_sort_steps(steps: list[DagNode]) -> list[DagNode]:
 
 def canonical_topological_sort_steps(steps: list[DagNode]) -> list[DagNode]:
     """Sort *steps* deterministically using lexicographical Kahn's algorithm."""
-    by_id: dict[str, DagNode] = {}
-    for step in steps:
-        if step.id in by_id:
-            msg = f"Duplicate DAG step id: {step.id!r}"
-            raise DagValidationError(msg)
-        by_id[step.id] = step
+    by_id = _index_unique_steps(steps)
 
     in_degree: dict[str, int] = dict.fromkeys(by_id, 0)
     dependents: dict[str, list[str]] = {sid: [] for sid in by_id}
@@ -451,13 +441,7 @@ def canonical_dag_digest(steps: list[DagNode]) -> str:
         }
         for step in ordered
     ]
-    raw = json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-    ).encode("utf-8")
-    return hashlib.sha384(raw).hexdigest()
+    return sha384_canonical(payload)
 
 
 def _normalize_step_copy(step: DagNode) -> DagNode:
@@ -531,12 +515,7 @@ def load_manifest_from_file(path: Path | str) -> DagManifest:
     manifest = DagManifest.from_dict(data)
     manifest._source_path = str(file_path.resolve())
     if not manifest.id:
-        stem = file_path.name
-        if stem.endswith(".smartscript.json"):
-            stem = stem[: -len(".smartscript.json")]
-        elif stem.endswith(".json"):
-            stem = stem[: -len(".json")]
-        manifest.id = stem
+        manifest.id = _strip_manifest_suffix(file_path.name)
     if not manifest.name:
         manifest.name = manifest.id
     return manifest
