@@ -9,7 +9,7 @@ cleanup in ``finally:``.
 
 Supports both ``playground <pack> [options]`` and direct ``<pack> [options]``:
     python -m smartscript_depot.bridge.playground_cli playground <pack> [--json]
-    python -m smartscript_depot.bridge.playground_cli <pack> [--json]
+    python -m smartscript_depot.bridge.playground_cli <pack> [--dry-run] [--save-receipt FILE] [--compare-receipt FILE]
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ from smartscript_depot.bridge._cli_shared import (
     emit_json_or_text,
     extract_envelope_data,
     find_envelope_sidecar,
+    is_valid_sha384_hex,
     run_cli_main,
     sha384_canonical_json,
     utc_now_iso,
@@ -53,6 +54,8 @@ from smartscript_depot.verification.sandbox_isolation_verifier import (
 )
 
 SCHEMA_VERSION = "depot.bridge.playground.v1"
+_LOGICAL_SANDBOX_NAME = "workspace"
+_RECEIPT_CORE_KEYS = ("pack", "status", "outputs", "stdout", "stderr", "pqc_trust")
 
 __all__ = [
     "SCHEMA_VERSION",
@@ -203,6 +206,184 @@ def _build_isolation_profile(
     )
 
 
+def _build_comparison_result(
+    *,
+    prior_path: str,
+    parity: bool,
+    status_match: bool,
+    digest_match: bool,
+    prior_status: str,
+    current_status: str,
+    prior_digest: str,
+    current_digest: str,
+    error: str = "",
+) -> dict[str, Any]:
+    return {
+        "prior_path": prior_path,
+        "parity": parity,
+        "status_match": status_match,
+        "digest_match": digest_match,
+        "prior_status": prior_status,
+        "current_status": current_status,
+        "prior_digest_sha384": prior_digest,
+        "current_digest_sha384": current_digest,
+        "error": error,
+    }
+
+
+def _compare_against_prior_receipt(
+    prior_path: str | Path,
+    *,
+    current_status: str,
+    current_digest: str,
+) -> dict[str, Any]:
+    target = Path(prior_path)
+    label = str(prior_path)
+
+    if not target.is_file():
+        return _build_comparison_result(
+            prior_path=label,
+            parity=False,
+            status_match=False,
+            digest_match=False,
+            prior_status="",
+            current_status=current_status,
+            prior_digest="",
+            current_digest=current_digest,
+            error=f"Prior receipt not found: {target.name}",
+        )
+
+    try:
+        loaded = json.loads(target.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return _build_comparison_result(
+            prior_path=label,
+            parity=False,
+            status_match=False,
+            digest_match=False,
+            prior_status="",
+            current_status=current_status,
+            prior_digest="",
+            current_digest=current_digest,
+            error=f"Failed to read prior receipt: {exc}",
+        )
+
+    if not isinstance(loaded, dict):
+        return _build_comparison_result(
+            prior_path=label,
+            parity=False,
+            status_match=False,
+            digest_match=False,
+            prior_status="",
+            current_status=current_status,
+            prior_digest="",
+            current_digest=current_digest,
+            error="Prior receipt must be a JSON object.",
+        )
+
+    raw_status = loaded.get("status")
+    if not isinstance(raw_status, str) or not raw_status.strip():
+        return _build_comparison_result(
+            prior_path=label,
+            parity=False,
+            status_match=False,
+            digest_match=False,
+            prior_status="",
+            current_status=current_status,
+            prior_digest="",
+            current_digest=current_digest,
+            error="Prior receipt is missing a valid string 'status'.",
+        )
+    prior_status = raw_status
+
+    digest_new = loaded.get("receipt_digest_sha384")
+    digest_legacy = loaded.get("receipt_sha384")
+    if digest_new is not None and digest_legacy is not None and digest_new != digest_legacy:
+        return _build_comparison_result(
+            prior_path=label,
+            parity=False,
+            status_match=(prior_status == current_status),
+            digest_match=False,
+            prior_status=prior_status,
+            current_status=current_status,
+            prior_digest=str(digest_new),
+            current_digest=current_digest,
+            error="Prior receipt integrity mismatch: receipt_digest_sha384 and receipt_sha384 disagree.",
+        )
+
+    raw_digest = digest_new if digest_new is not None else digest_legacy
+    if not is_valid_sha384_hex(raw_digest):
+        return _build_comparison_result(
+            prior_path=label,
+            parity=False,
+            status_match=(prior_status == current_status),
+            digest_match=False,
+            prior_status=prior_status,
+            current_status=current_status,
+            prior_digest=str(raw_digest or ""),
+            current_digest=current_digest,
+            error="Prior receipt is missing a valid 96-hex-char SHA-384 digest.",
+        )
+    prior_digest = str(raw_digest)
+
+    # Re-verify prior receipt SHA-384 integrity whenever core fields are present.
+    has_iso_field = "isolation_digest" in loaded or isinstance(loaded.get("isolation"), Mapping)
+    if all(key in loaded for key in _RECEIPT_CORE_KEYS) and has_iso_field:
+        prior_iso = loaded.get("isolation")
+        prior_iso_digest = (
+            str(prior_iso.get("digest", ""))
+            if isinstance(prior_iso, Mapping)
+            else str(loaded.get("isolation_digest", ""))
+        )
+        prior_core = {
+            "pack": loaded["pack"],
+            "status": loaded["status"],
+            "outputs": loaded["outputs"],
+            "stdout": loaded["stdout"],
+            "stderr": loaded["stderr"],
+            "isolation_digest": prior_iso_digest,
+            "pqc_trust": loaded["pqc_trust"],
+        }
+        if sha384_canonical_json(prior_core) != prior_digest:
+            return _build_comparison_result(
+                prior_path=label,
+                parity=False,
+                status_match=(prior_status == current_status),
+                digest_match=False,
+                prior_status=prior_status,
+                current_status=current_status,
+                prior_digest=prior_digest,
+                current_digest=current_digest,
+                error="Prior receipt integrity check failed: computed SHA-384 does not match stored digest.",
+            )
+
+    status_match = prior_status == current_status
+    digest_match = prior_digest == current_digest
+    return _build_comparison_result(
+        prior_path=label,
+        parity=(status_match and digest_match),
+        status_match=status_match,
+        digest_match=digest_match,
+        prior_status=prior_status,
+        current_status=current_status,
+        prior_digest=prior_digest,
+        current_digest=current_digest,
+    )
+
+
+def _write_receipt_targets(receipt: Mapping[str, Any], *targets: str | Path | None) -> None:
+    seen: set[Path] = set()
+    for raw in targets:
+        if raw is None:
+            continue
+        target = Path(raw)
+        resolved = target.resolve(strict=False)
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        atomic_write_json(target, receipt)
+
+
 def run_playground(
     pack: str,
     *,
@@ -212,13 +393,19 @@ def run_playground(
     offline: bool = False,
     allow_write: bool = False,
     keep_sandbox: bool = False,
+    dry_run: bool = False,
     receipt_out: str | Path | None = None,
+    save_receipt: str | Path | None = None,
+    compare_receipt: str | Path | None = None,
     trust_store_dir: str | Path | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    """Run a SmartScript pack inside an isolated temporary sandbox and return ``(exit_code, receipt)``."""
+    """Run (or dry-run preflight) a SmartScript pack inside an isolated temporary sandbox."""
     t0 = time.perf_counter()
     sandbox_path: Path | None = None
     pack_identity = str(pack)
+    mode = "dry_run" if dry_run else "live"
+    executed = False
+    steps_executed = 0
     status, error_message, exit_code = "error", "", 1
     outputs: dict[str, Any] = {}
     captured_stdout = captured_stderr = ""
@@ -244,7 +431,7 @@ def run_playground(
         effects_dict = effect_result.to_dict()
 
         isolation_receipt: IsolationVerificationReceipt = verify_sandbox_isolation(
-            _build_isolation_profile(effect_result, sandbox_path.name, allow_write=allow_write)
+            _build_isolation_profile(effect_result, _LOGICAL_SANDBOX_NAME, allow_write=allow_write)
         )
         isolation_dict = isolation_receipt.to_dict()
 
@@ -256,11 +443,16 @@ def run_playground(
                 if disallowed
                 else "Sandbox isolation or effect check failed closed; execution skipped."
             )
+        elif dry_run:
+            status = "dry_run_ok"
+            exit_code = 0
         else:
             stdout_buf, stderr_buf = io.StringIO(), io.StringIO()
             executor = DagExecutor(registry=registry, offline=offline)
             with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
                 run_receipt = executor.execute(str(staged_manifest), context=context, offline=offline)
+            executed = True
+            steps_executed = len(run_receipt.step_receipts)
             captured_stdout, captured_stderr = stdout_buf.getvalue(), stderr_buf.getvalue()
             outputs, status = dict(run_receipt.outputs), run_receipt.status
             exit_code = 0 if status in {"ok", "degraded"} else 1
@@ -284,11 +476,15 @@ def run_playground(
         "isolation_digest": str(isolation_dict.get("digest", "")),
         "pqc_trust": pqc_trust,
     }
+    receipt_digest = sha384_canonical_json(receipt_core)
     receipt: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "timestamp_utc": utc_now_iso(),
         "pack": pack_identity,
         "pack_input": str(pack),
+        "mode": mode,
+        "executed": executed,
+        "steps_executed": steps_executed,
         "status": status,
         "exit_code": exit_code,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
@@ -302,22 +498,47 @@ def run_playground(
         "effects": effects_dict,
         "pqc_trust": pqc_trust,
         "error": error_message,
-        "receipt_sha384": sha384_canonical_json(receipt_core),
+        "receipt_sha384": receipt_digest,
+        "receipt_digest_sha384": receipt_digest,
     }
-    if receipt_out is not None:
-        atomic_write_json(Path(receipt_out), receipt)
+    if compare_receipt is not None:
+        comparison = _compare_against_prior_receipt(
+            compare_receipt,
+            current_status=status,
+            current_digest=receipt_digest,
+        )
+        receipt["comparison"] = comparison
+        if not comparison["parity"]:
+            exit_code = 1
+            receipt["exit_code"] = exit_code
+
+    if save_receipt is not None:
+        receipt["saved_receipt"] = str(save_receipt)
+    _write_receipt_targets(receipt, receipt_out, save_receipt)
     return exit_code, receipt
 
 
 def _format_plain_summary(receipt: Mapping[str, Any]) -> str:
     lines = [
         f"Playground: {receipt['pack']} ({receipt['status']})",
+        f"Mode: {receipt.get('mode', 'live')}",
         f"Elapsed: {receipt['elapsed_ms']} ms",
         f"Sandbox cleaned: {receipt['sandbox_cleaned']}",
         f"Isolation: {'isolated' if receipt['isolation'].get('isolated') else 'blocked'}",
         f"PQC trust: {receipt['pqc_trust'].get('status', 'unsigned')}",
         f"Receipt SHA-384: {receipt['receipt_sha384']}",
     ]
+    if receipt.get("saved_receipt"):
+        lines.append(f"Saved receipt: {receipt['saved_receipt']}")
+    comparison = receipt.get("comparison")
+    if isinstance(comparison, Mapping):
+        verdict = "parity" if comparison.get("parity") else "drift"
+        lines.append(
+            f"Comparison: {verdict} "
+            f"(status_match={comparison.get('status_match')}, digest_match={comparison.get('digest_match')})"
+        )
+        if comparison.get("error"):
+            lines.append(f"Comparison error: {comparison['error']}")
     for key, label in (("error", "Error: "), ("stdout", "Stdout:\n"), ("stderr", "Stderr:\n")):
         if receipt.get(key):
             lines.append(f"{label}{receipt[key].rstrip()}")
@@ -333,7 +554,10 @@ def _handle_cli(args: argparse.Namespace) -> int:
         offline=args.offline,
         allow_write=args.allow_write,
         keep_sandbox=args.keep_sandbox,
+        dry_run=args.dry_run,
         receipt_out=args.receipt_out,
+        save_receipt=args.save_receipt,
+        compare_receipt=args.compare_receipt,
         trust_store_dir=args.trust_store,
     )
     emit_json_or_text(receipt, as_json=bool(args.json), plain_formatter=_format_plain_summary)
@@ -355,7 +579,10 @@ _CLI_SPEC = CliSpec(
         (("--offline",), {"action": "store_true", "help": "Execute without network/intelligence router calls."}),
         (("--allow-write",), {"action": "store_true", "help": "Allow sandbox-confined filesystem writes."}),
         (("--keep-sandbox",), {"action": "store_true", "help": "Keep the temporary sandbox directory after execution."}),
+        (("--dry-run",), {"action": "store_true", "help": "Run all static preflight gates without invoking DagExecutor."}),
         (("--receipt-out",), {"default": None, "metavar": "FILE", "help": "Write the JSON execution receipt to FILE outside the sandbox."}),
+        (("--save-receipt",), {"default": None, "metavar": "FILE", "help": "Atomically write the JSON execution receipt (with SHA-384 digest) to FILE."}),
+        (("--compare-receipt",), {"default": None, "metavar": "FILE", "help": "Compare current status and SHA-384 receipt digest against a prior receipt FILE."}),
         (("--trust-store",), {"default": None, "metavar": "DIR", "help": "Optional directory of *.pk.json PQC public keys."}),
     ),
 )
