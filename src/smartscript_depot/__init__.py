@@ -16,7 +16,7 @@ from smartscript_depot.core.verdicts import (
     SmartScriptRunReceipt as SmartScriptRunReceipt,
 )
 
-__version__ = "0.36.0"
+__version__ = "0.37.0"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # Core
