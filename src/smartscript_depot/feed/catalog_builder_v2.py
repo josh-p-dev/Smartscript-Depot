@@ -14,6 +14,7 @@ identical ETags across all namespaces.
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import tempfile
@@ -46,6 +47,7 @@ __all__ = [
     "DEFAULT_DETERMINISTIC_GENERATED_UTC",
     "CatalogBuildReceiptV2",
     "build_sharded_catalog_v2",
+    "query_sharded_catalog_v2",
 ]
 
 DEFAULT_DETERMINISTIC_GENERATED_UTC = "1970-01-01T00:00:00Z"
@@ -370,3 +372,157 @@ def build_sharded_catalog_v2(
         consent_bindings_verified=consent_bindings_verified,
         audit_report_path=audit_report_path,
     )
+
+
+def _load_verified_root_manifest(
+    catalog_root: Path,
+    *,
+    hmac_key: str | bytes | None,
+    require_signature: bool,
+) -> dict[str, Any]:
+    root_path = catalog_root / "index.v2.json"
+    if not root_path.is_file():
+        msg = f"Catalog root index not found: {root_path.name}"
+        raise ValueError(msg)
+    try:
+        root_manifest = json.loads(root_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        msg = f"Corrupt root index.v2.json: {exc}"
+        raise ValueError(msg) from exc
+    if not isinstance(root_manifest, dict):
+        msg = "Root index.v2.json must be a JSON object"
+        raise ValueError(msg)  # noqa: TRY004
+    root_report = verify_sharded_depot_index_v2(
+        root_manifest,
+        hmac_key=hmac_key,
+        require_signature=require_signature,
+    )
+    if not root_report.ok:
+        msg = f"Root index.v2.json failed SHA-384 verification: {'; '.join(root_report.errors)}"
+        raise ValueError(msg)
+    return root_manifest
+
+
+def _load_verified_shard_manifest(
+    catalog_root: Path,
+    namespace: str,
+    shard_desc: dict[str, Any],
+    *,
+    hmac_key: str | bytes | None,
+    require_signature: bool,
+) -> dict[str, Any]:
+    shard_rel_path = shard_desc.get("path")
+    path_err = _validate_relative_posix_path(shard_rel_path)
+    if path_err is not None or not isinstance(shard_rel_path, str):
+        msg = f"Invalid shard path for namespace {namespace!r}: {path_err}"
+        raise ValueError(msg)
+    shard_path = (catalog_root / shard_rel_path).resolve()
+    if not shard_path.is_relative_to(catalog_root):
+        msg = f"Shard path for namespace {namespace!r} escapes catalog directory"
+        raise ValueError(msg)
+    if not shard_path.is_file():
+        msg = f"Shard file missing for namespace {namespace!r}: {shard_rel_path}"
+        raise ValueError(msg)
+    try:
+        shard_manifest = json.loads(shard_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        msg = f"Corrupt shard JSON for namespace {namespace!r}: {exc}"
+        raise ValueError(msg) from exc
+    if not isinstance(shard_manifest, dict):
+        msg = f"Shard manifest for namespace {namespace!r} must be a JSON object"
+        raise ValueError(msg)  # noqa: TRY004
+
+    expected_sha384 = shard_desc.get("sha384_canonical")
+    actual_sha384 = shard_manifest.get("sha384_canonical")
+    if (
+        not isinstance(expected_sha384, str)
+        or not isinstance(actual_sha384, str)
+        or not hmac.compare_digest(expected_sha384, actual_sha384)
+    ):
+        msg = f"Shard {namespace!r} SHA-384 digest does not match root manifest"
+        raise ValueError(msg)
+
+    shard_report = verify_shard_manifest(
+        shard_manifest,
+        hmac_key=hmac_key,
+        require_signature=require_signature,
+    )
+    if not shard_report.ok:
+        msg = f"Shard {namespace!r} failed verification: {'; '.join(shard_report.errors)}"
+        raise ValueError(msg)
+    if shard_manifest.get("namespace") != namespace:
+        msg = f"Shard namespace mismatch: expected {namespace!r}"
+        raise ValueError(msg)
+    expected_etag = shard_desc.get("etag")
+    if not isinstance(expected_etag, str) or not hmac.compare_digest(
+        expected_etag,
+        str(shard_manifest.get("etag", "")),
+    ):
+        msg = f"Shard {namespace!r} ETag does not match root manifest"
+        raise ValueError(msg)
+    return shard_manifest
+
+
+def query_sharded_catalog_v2(
+    catalog_dir: Path | str,
+    *,
+    namespace: str,
+    pack_id: str | None = None,
+    capability: str | None = None,
+    hmac_key: str | bytes | None = None,
+    require_signature: bool = False,
+) -> tuple[dict[str, Any], ...]:
+    """Query a built on-disk sharded ``depot_index.v2`` catalog fail-closed.
+
+    Reads ``index.v2.json`` and the target namespace shard from disk, verifies
+    root and shard ``SHA-384`` integrity fail-closed, and returns matching pack
+    entries as a tuple of dictionaries.
+    """
+    catalog_root = Path(catalog_dir).resolve()
+    if not catalog_root.is_dir():
+        msg = "catalog_dir must be an existing directory"
+        raise ValueError(msg)
+    if not isinstance(namespace, str) or not namespace.strip():
+        msg = "namespace must be a non-empty string"
+        raise ValueError(msg)
+
+    root_manifest = _load_verified_root_manifest(
+        catalog_root,
+        hmac_key=hmac_key,
+        require_signature=require_signature,
+    )
+    shards = root_manifest.get("shards")
+    if not isinstance(shards, dict):
+        msg = "Root index.v2.json shards field must be a mapping"
+        raise ValueError(msg)  # noqa: TRY004
+    shard_desc = shards.get(namespace)
+    if shard_desc is None:
+        return ()
+    if not isinstance(shard_desc, dict):
+        msg = f"Invalid shard descriptor for namespace {namespace!r}"
+        raise ValueError(msg)  # noqa: TRY004
+
+    shard_manifest = _load_verified_shard_manifest(
+        catalog_root,
+        namespace,
+        shard_desc,
+        hmac_key=hmac_key,
+        require_signature=require_signature,
+    )
+    raw_packs = shard_manifest.get("packs")
+    if not isinstance(raw_packs, list):
+        msg = f"Shard {namespace!r} packs field must be a list"
+        raise ValueError(msg)  # noqa: TRY004
+
+    matches: list[dict[str, Any]] = []
+    for entry in raw_packs:
+        if not isinstance(entry, dict):
+            continue
+        if pack_id is not None and entry.get("pack_id") != pack_id:
+            continue
+        if capability is not None:
+            caps = entry.get("capabilities")
+            if not isinstance(caps, list) or capability not in caps:
+                continue
+        matches.append(dict(entry))
+    return tuple(matches)
