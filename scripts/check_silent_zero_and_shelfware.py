@@ -32,16 +32,10 @@ _EMPTY_CONSTRUCTORS: frozenset[str] = frozenset(
 )
 _ENTRYPOINT_FILENAMES: frozenset[str] = frozenset({"__init__.py", "__main__.py"})
 
-# Pre-existing out-of-scope silent-zero handlers discovered during #546 audit.
-# Strictly 1:1 ratcheted and ALWAYS reported in `legacy_silent_zero_findings`
-# until their owning follow-up issue narrows/logs them.
-# Reason: strictly disjoint file ownership for #546. Expiry: remove each entry
-# immediately when its owning file is cured.
-LEGACY_OUT_OF_SCOPE_SILENT_HANDLERS: dict[tuple[str, str], str] = {
-    ("core/executor.py", "_try_create_default_router"): (
-        "Pre-existing out-of-scope for #546; follow-up: narrow+log CapabilityRouter fallback."
-    ),
-}
+# Legacy out-of-scope silent-zero handlers discovered during #546 audit.
+# All entries were cured in #558 (core/executor.py:_try_create_default_router).
+# Strictly 1:1 ratcheted — keep empty so legacy_out_of_scope=0.
+LEGACY_OUT_OF_SCOPE_SILENT_HANDLERS: dict[tuple[str, str], str] = {}
 
 
 def _is_broad_handler(handler: ast.ExceptHandler) -> str | None:
