@@ -1,0 +1,202 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "schema_version": "smartscript.v2.1",
+  "id": "library/security-hygiene",
+  "extends": "depot://bases/3gear-core",
+  "uri": "depot://library/security-hygiene",
+  "name": "Security Hygiene",
+  "version": "1.0.0",
+  "description": "Deterministic offline supply-chain, dangerous-code-pattern, secret, and public-hygiene verification with fail-closed redaction.",
+  "maturity": {
+    "stage": 0,
+    "provenance": "s0_deterministic",
+    "fallback_ref": "depot://library/security-hygiene",
+    "effect_row": [
+      "read_only"
+    ],
+    "usage_count": 0,
+    "reason": "Deterministic S0 supply-chain, AST/regex hazard, and public-hygiene leak checks with optional S1 severity review and S2 remediation."
+  },
+  "effect_row": [
+    "read_only"
+  ],
+  "expr": {
+    "op": "pipe",
+    "label": "security_hygiene_pipeline",
+    "steps": [
+      {
+        "op": "fence",
+        "mode": "airlock",
+        "label": "airlock_security_input",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ],
+        "body": {
+          "op": "ref",
+          "ref": "security_hygiene:scan_supply_chain",
+          "label": "scan_supply_chain",
+          "stage": "S0",
+          "effect_row": [
+            "read_only"
+          ]
+        }
+      },
+      {
+        "op": "fanout",
+        "label": "scan_patterns_and_public_hygiene",
+        "branches": [
+          {
+            "op": "ref",
+            "ref": "security_hygiene:scan_dangerous_patterns",
+            "label": "scan_dangerous_patterns",
+            "stage": "S0",
+            "effect_row": [
+              "read_only"
+            ]
+          },
+          {
+            "op": "ref",
+            "ref": "security_hygiene:check_public_hygiene",
+            "label": "check_public_hygiene",
+            "stage": "S0",
+            "effect_row": [
+              "read_only"
+            ]
+          }
+        ]
+      },
+      {
+        "op": "store",
+        "label": "receipt_store",
+        "key": "security_hygiene:last_report",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ]
+      }
+    ]
+  },
+  "abilities": [
+    "s0_local",
+    "s1_gate",
+    "s2_fast"
+  ],
+  "gears": {
+    "s0": {
+      "ability": "s0_local",
+      "purpose": "Scan workflow and dependency snippets for supply-chain risks, inspect code for dangerous execution or silent-except patterns, and detect/redact secret or host-path leaks.",
+      "max_latency_ms": 35,
+      "steps": [
+        "scan_supply_chain_and_workflow_refs",
+        "scan_dangerous_code_and_exception_patterns",
+        "scan_secrets_tokens_and_host_paths",
+        "emit_redacted_preview_and_rule_ids"
+      ],
+      "fallback_behavior": "fail_closed"
+    },
+    "s1": {
+      "ability": "s1_gate",
+      "purpose": "Distinguish synthetic test fixtures from real security hazards or live credential exposures.",
+      "max_latency_ms": 180,
+      "confidence_threshold": 0.9,
+      "escalation_triggers": [
+        "mutable_ci_action_ref",
+        "dangerous_exec_pattern_detected",
+        "potential_secret_exposure"
+      ]
+    },
+    "s2": {
+      "ability": "s2_fast",
+      "purpose": "Generate a concise remediation checklist with pinned SHA/safe-API replacements without echoing suspected secret values.",
+      "max_latency_ms": 1200,
+      "rules": [
+        "never_echo_raw_secret_values",
+        "preserve_fail_closed_verdict"
+      ]
+    }
+  },
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "content": {
+        "type": "string"
+      },
+      "workflow_text": {
+        "type": "string"
+      },
+      "dependencies": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "redact": {
+        "type": "boolean",
+        "default": true
+      }
+    }
+  },
+  "output_schema": {
+    "type": "object",
+    "required": [
+      "clean",
+      "finding_count",
+      "findings",
+      "gear_used"
+    ],
+    "properties": {
+      "clean": {
+        "type": "boolean"
+      },
+      "finding_count": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "findings": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": [
+            "kind",
+            "line",
+            "rule_id"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string"
+            },
+            "line": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "rule_id": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "redacted_content": {
+        "type": "string"
+      },
+      "gear_used": {
+        "type": "string",
+        "enum": [
+          "s0_local",
+          "s1_gate",
+          "s2_fast"
+        ]
+      }
+    }
+  },
+  "tags": [
+    "library",
+    "security",
+    "supply-chain",
+    "hygiene",
+    "redaction",
+    "airlock",
+    "offline",
+    "3gear"
+  ]
+}

@@ -1,0 +1,216 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "schema_version": "smartscript.v2.1",
+  "id": "library/exorcise-audit",
+  "extends": "depot://bases/3gear-core",
+  "uri": "depot://library/exorcise-audit",
+  "name": "Exorcise Audit",
+  "version": "1.0.0",
+  "description": "Deterministic offline audit for dead private symbols, monolith LOC drift, duplicate content, and stale temporary repository artifacts.",
+  "maturity": {
+    "stage": 0,
+    "provenance": "s0_deterministic",
+    "fallback_ref": "depot://library/exorcise-audit",
+    "effect_row": [
+      "read_only"
+    ],
+    "usage_count": 0,
+    "reason": "Deterministic S0 AST, checksum, and file inventory auditing with optional S1 triage and S2 decomposition guidance."
+  },
+  "effect_row": [
+    "read_only"
+  ],
+  "expr": {
+    "op": "pipe",
+    "label": "exorcise_audit_pipeline",
+    "steps": [
+      {
+        "op": "fence",
+        "mode": "airlock",
+        "label": "airlock_audit_input",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ],
+        "body": {
+          "op": "ref",
+          "ref": "exorcise_audit:scan_file_inventory",
+          "label": "scan_file_inventory",
+          "stage": "S0",
+          "effect_row": [
+            "read_only"
+          ]
+        }
+      },
+      {
+        "op": "fanout",
+        "label": "audit_monoliths_stale_and_dead_symbols",
+        "branches": [
+          {
+            "op": "ref",
+            "ref": "exorcise_audit:detect_monoliths_and_stale",
+            "label": "detect_monoliths_and_stale",
+            "stage": "S0",
+            "effect_row": [
+              "read_only"
+            ]
+          },
+          {
+            "op": "ref",
+            "ref": "exorcise_audit:detect_dead_symbols",
+            "label": "detect_dead_symbols",
+            "stage": "S0",
+            "effect_row": [
+              "read_only"
+            ]
+          }
+        ]
+      },
+      {
+        "op": "store",
+        "label": "receipt_store",
+        "key": "exorcise_audit:last_report",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ]
+      }
+    ]
+  },
+  "abilities": [
+    "s0_local",
+    "s1_gate",
+    "s2_fast"
+  ],
+  "gears": {
+    "s0": {
+      "ability": "s0_local",
+      "purpose": "Normalize file inventory entries, flag monoliths and stale or duplicate artifacts, and detect unreferenced private Python definitions via AST.",
+      "max_latency_ms": 40,
+      "steps": [
+        "normalize_file_inventory",
+        "flag_monoliths_and_stale_artifacts",
+        "detect_duplicate_file_contents",
+        "scan_python_ast_for_unreferenced_private_symbols"
+      ],
+      "fallback_behavior": "fail_closed"
+    },
+    "s1": {
+      "ability": "s1_gate",
+      "purpose": "Score candidate deletions and monolith splits to distinguish safe cleanup from protected public contracts or safety invariants.",
+      "max_latency_ms": 180,
+      "confidence_threshold": 0.85,
+      "escalation_triggers": [
+        "public_api_candidate_flagged",
+        "monolith_with_cross_module_imports"
+      ]
+    },
+    "s2": {
+      "ability": "s2_fast",
+      "purpose": "Draft a strangler-fig decomposition plan and minimal removal checklist without discarding safety invariants.",
+      "max_latency_ms": 1500,
+      "rules": [
+        "preserve_public_entrypoints",
+        "cite_exact_file_paths_and_symbols"
+      ]
+    }
+  },
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "files": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "content": {
+              "type": "string"
+            },
+            "loc": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "mtime_days": {
+              "type": "number",
+              "minimum": 0
+            }
+          }
+        }
+      },
+      "monolith_threshold": {
+        "type": "integer",
+        "minimum": 1,
+        "default": 500
+      },
+      "stale_days": {
+        "type": "number",
+        "minimum": 0,
+        "default": 90
+      }
+    }
+  },
+  "output_schema": {
+    "type": "object",
+    "required": [
+      "clean",
+      "finding_count",
+      "gear_used"
+    ],
+    "properties": {
+      "clean": {
+        "type": "boolean"
+      },
+      "finding_count": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "monoliths": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        }
+      },
+      "stale_artifacts": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        }
+      },
+      "duplicate_groups": {
+        "type": "array",
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "dead_symbols": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        }
+      },
+      "gear_used": {
+        "type": "string",
+        "enum": [
+          "s0_local",
+          "s1_gate",
+          "s2_fast"
+        ]
+      }
+    }
+  },
+  "tags": [
+    "library",
+    "audit",
+    "cleanup",
+    "dead-code",
+    "monolith",
+    "offline",
+    "3gear"
+  ]
+}

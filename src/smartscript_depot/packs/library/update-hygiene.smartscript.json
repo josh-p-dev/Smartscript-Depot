@@ -1,0 +1,197 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "schema_version": "smartscript.v2.1",
+  "id": "library/update-hygiene",
+  "extends": "depot://bases/3gear-core",
+  "uri": "depot://library/update-hygiene",
+  "name": "Update Hygiene",
+  "version": "1.0.0",
+  "description": "Deterministic offline verification of dependency pinning, duplicate packages, SemVer validity, version drift across manifests, and changelog alignment.",
+  "maturity": {
+    "stage": 0,
+    "provenance": "s0_deterministic",
+    "fallback_ref": "depot://library/update-hygiene",
+    "effect_row": [
+      "read_only"
+    ],
+    "usage_count": 0,
+    "reason": "Deterministic S0 TOML, SemVer, and dependency specifier hygiene checks with optional S1 drift triage and S2 upgrade planning."
+  },
+  "effect_row": [
+    "read_only"
+  ],
+  "expr": {
+    "op": "pipe",
+    "label": "update_hygiene_pipeline",
+    "steps": [
+      {
+        "op": "fence",
+        "mode": "airlock",
+        "label": "airlock_update_input",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ],
+        "body": {
+          "op": "ref",
+          "ref": "update_hygiene:parse_version_and_deps",
+          "label": "parse_version_and_deps",
+          "stage": "S0",
+          "effect_row": [
+            "read_only"
+          ]
+        }
+      },
+      {
+        "op": "fanout",
+        "label": "check_versions_and_dependency_pins",
+        "branches": [
+          {
+            "op": "ref",
+            "ref": "update_hygiene:check_version_drift",
+            "label": "check_version_drift",
+            "stage": "S0",
+            "effect_row": [
+              "read_only"
+            ]
+          },
+          {
+            "op": "ref",
+            "ref": "update_hygiene:check_dependency_pins",
+            "label": "check_dependency_pins",
+            "stage": "S0",
+            "effect_row": [
+              "read_only"
+            ]
+          }
+        ]
+      },
+      {
+        "op": "store",
+        "label": "receipt_store",
+        "key": "update_hygiene:last_report",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ]
+      }
+    ]
+  },
+  "abilities": [
+    "s0_local",
+    "s1_gate",
+    "s2_fast"
+  ],
+  "gears": {
+    "s0": {
+      "ability": "s0_local",
+      "purpose": "Parse pyproject metadata and declared versions, detect SemVer violations or cross-file version drift, and verify dependency pins and duplicate specs.",
+      "max_latency_ms": 30,
+      "steps": [
+        "parse_pyproject_and_declared_versions",
+        "validate_semver_and_cross_file_drift",
+        "verify_changelog_mentions_current_version",
+        "audit_dependency_pinning_and_duplicates"
+      ],
+      "fallback_behavior": "fail_closed"
+    },
+    "s1": {
+      "ability": "s1_gate",
+      "purpose": "Classify update risk across patch, minor, and major version bumps or unpinned dependency additions.",
+      "max_latency_ms": 180,
+      "confidence_threshold": 0.85,
+      "escalation_triggers": [
+        "version_drift_detected",
+        "unpinned_runtime_dependency",
+        "changelog_entry_missing"
+      ]
+    },
+    "s2": {
+      "ability": "s2_fast",
+      "purpose": "Draft a minimal release-alignment checklist covering exact manifest bumps and changelog updates.",
+      "max_latency_ms": 1200,
+      "rules": [
+        "keep_single_canonical_version",
+        "preserve_zero_runtime_dependencies_when_required"
+      ]
+    }
+  },
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "current_version": {
+        "type": "string"
+      },
+      "versions": {
+        "type": "object"
+      },
+      "dependencies": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "pyproject_text": {
+        "type": "string"
+      },
+      "changelog_text": {
+        "type": "string"
+      },
+      "require_zero_runtime_deps": {
+        "type": "boolean",
+        "default": false
+      }
+    }
+  },
+  "output_schema": {
+    "type": "object",
+    "required": [
+      "ok",
+      "gear_used"
+    ],
+    "properties": {
+      "ok": {
+        "type": "boolean"
+      },
+      "canonical_version": {
+        "type": "string"
+      },
+      "semver_valid": {
+        "type": "boolean"
+      },
+      "drift": {
+        "type": "object"
+      },
+      "unpinned": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "duplicates": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "gear_used": {
+        "type": "string",
+        "enum": [
+          "s0_local",
+          "s1_gate",
+          "s2_fast"
+        ]
+      }
+    }
+  },
+  "tags": [
+    "library",
+    "update",
+    "release",
+    "dependencies",
+    "semver",
+    "hygiene",
+    "offline",
+    "3gear"
+  ]
+}
