@@ -15,7 +15,6 @@ Uses strictly Python 3.11+ standard library modules.
 
 from __future__ import annotations
 
-import argparse
 import hashlib
 import hmac
 import http.server
@@ -36,6 +35,13 @@ from smartscript_depot.mirror.mirror_integrity_healer import (
     heal_offline_mirror_from_http_replicas,
 )
 from smartscript_depot.mirror.offline_delta_patcher import compute_mirror_root_sha384
+
+from ._crucible_shared import build_crucible_parser as _build_crucible_parser
+from ._crucible_shared import canonical_json_bytes as _canonical_json_bytes
+from ._crucible_shared import count_do_router_loc as _measure_do_router_loc
+from ._crucible_shared import count_stray_tmp_files as _count_stray_tmp_files
+from ._crucible_shared import flip_single_byte as _flip_single_byte
+from ._crucible_shared import sha384_hex as _sha384_hex
 
 DO_ROUTER_MAX_LOC = 250
 VERIFICATION_TIER = "live_verified_disk_and_http"
@@ -72,41 +78,6 @@ class DiskMirrorHealCrucibleReceipt:
     def to_json(self, *, indent: int | None = None) -> str:
         """Serialize receipt as canonical JSON."""
         return json.dumps(self.to_dict(), sort_keys=True, indent=indent)
-
-
-def _measure_do_router_loc() -> int:
-    router_path = Path(__file__).resolve().parents[1] / "meta" / "do_router.py"
-    if not router_path.is_file():
-        return 0
-    return len(router_path.read_text(encoding="utf-8").splitlines())
-
-
-def _canonical_json_bytes(payload: Mapping[str, Any]) -> bytes:
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
-        "utf-8"
-    )
-
-
-def _sha384_hex(data: bytes) -> str:
-    return hashlib.sha384(data).hexdigest()
-
-
-def _flip_single_byte(data: bytes) -> bytes:
-    if not data:
-        return b"\x01"
-    mutated = bytearray(data)
-    mutated[len(mutated) // 2] ^= 0x01
-    return bytes(mutated)
-
-
-def _count_stray_tmp_files(*roots: Path) -> int:
-    total = 0
-    for root in roots:
-        if root.is_dir():
-            total += sum(
-                1 for entry in root.rglob("*") if entry.is_file() and entry.name.endswith(".tmp")
-            )
-    return total
 
 
 def _make_pack_bytes(pack_id: str, seq: int) -> bytes:
@@ -345,12 +316,11 @@ def run_disk_mirror_heal_crucible(
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint emitting the disk mirror heal crucible JSON receipt."""
-    parser = argparse.ArgumentParser(
-        description="Run the real on-disk bit-rot and loopback HTTP mirror auto-heal crucible.",
+    parser = _build_crucible_parser(
+        "Run the real on-disk bit-rot and loopback HTTP mirror auto-heal crucible.",
     )
     parser.add_argument("--blob-count", type=int, default=5)
     parser.add_argument("--timeout-s", type=float, default=10.0)
-    parser.add_argument("--indent", type=int, default=2)
     args = parser.parse_args(argv)
 
     receipt = run_disk_mirror_heal_crucible(

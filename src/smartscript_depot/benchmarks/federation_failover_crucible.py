@@ -42,7 +42,9 @@ from smartscript_depot.feed.sharded_index_v2 import (
     _build_shard_manifest,
 )
 
-_DO_ROUTER_MAX_LOC = 250
+from ._crucible_shared import DO_ROUTER_MAX_LOC as _DO_ROUTER_MAX_LOC
+from ._crucible_shared import count_do_router_loc as _count_do_router_loc
+
 _SYNTHETIC_GENERATED_UTC = "2026-01-01T00:00:00Z"
 _SYNTHETIC_DEPOT_VERSION = "0.5.0"
 
@@ -121,20 +123,6 @@ class FailoverCrucibleReceipt:
             "timestamp_utc": self.timestamp_utc,
             "failure_reason": self.failure_reason,
         }
-
-
-def _count_do_router_loc(repo_root: Path | str | None) -> int:
-    """Count lines in ``src/smartscript_depot/meta/do_router.py`` fail-closed."""
-    if repo_root is not None:
-        router_path = Path(repo_root) / "src" / "smartscript_depot" / "meta" / "do_router.py"
-    else:
-        router_path = Path(__file__).resolve().parents[1] / "meta" / "do_router.py"
-    try:
-        if not router_path.is_file():
-            return 0
-        return len(router_path.read_text(encoding="utf-8").splitlines())
-    except OSError:
-        return 0
 
 
 def build_synthetic_federated_manifest(

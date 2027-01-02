@@ -12,8 +12,6 @@ lifecycle inside a temporary directory:
 
 from __future__ import annotations
 
-import argparse
-import hashlib
 import hmac
 import json
 import sys
@@ -31,6 +29,11 @@ from smartscript_depot.registry.pack_rollback_manager import (
     persist_rollback_snapshot,
     recover_interrupted_upgrade,
 )
+
+from ._crucible_shared import build_crucible_parser as _build_crucible_parser
+from ._crucible_shared import canonical_json_bytes as _canonical_json_bytes
+from ._crucible_shared import count_do_router_loc as _measure_do_router_loc
+from ._crucible_shared import sha384_hex as _sha384_hex
 
 DO_ROUTER_MAX_LOC = 250
 VERIFICATION_TIER = "live_verified_disk_crucible"
@@ -69,14 +72,6 @@ class RollbackRecoveryCrucibleReceipt:
         return json.dumps(self.to_dict(), sort_keys=True, indent=indent)
 
 
-def _sha384_hex(data: bytes) -> str:
-    return hashlib.sha384(data).hexdigest()
-
-
-def _canonical_json_bytes(payload: dict[str, Any]) -> bytes:
-    return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-
-
 def _count_tmp_files(*directories: Path) -> int:
     count = 0
     for directory in directories:
@@ -85,13 +80,6 @@ def _count_tmp_files(*directories: Path) -> int:
                 1 for entry in directory.iterdir() if entry.is_file() and entry.name.endswith(".tmp")
             )
     return count
-
-
-def _measure_do_router_loc() -> int:
-    router_path = Path(__file__).resolve().parents[1] / "meta" / "do_router.py"
-    if not router_path.is_file():
-        return 0
-    return len(router_path.read_text(encoding="utf-8").splitlines())
 
 
 def _build_canonical_lockfile(pack_blobs: dict[str, bytes]) -> dict[str, Any]:
@@ -335,15 +323,14 @@ def run_rollback_recovery_crucible(
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint emitting the rollback recovery crucible JSON receipt."""
-    parser = argparse.ArgumentParser(
-        description="Run the real on-disk atomic lockfile rollback & crash-recovery crucible.",
+    parser = _build_crucible_parser(
+        "Run the real on-disk atomic lockfile rollback & crash-recovery crucible.",
     )
     parser.add_argument(
         "--corruption-mode",
         choices=("truncated_json", "wrong_schema_version"),
         default="truncated_json",
     )
-    parser.add_argument("--indent", type=int, default=2)
     args = parser.parse_args(argv)
 
     receipt = run_rollback_recovery_crucible(corruption_mode=args.corruption_mode)

@@ -18,7 +18,6 @@ import gzip
 import hashlib
 import http.server
 import io
-import json
 import shutil
 import tarfile
 import tempfile
@@ -35,6 +34,11 @@ from smartscript_depot.mirror.offline_delta_patcher import (
     compute_mirror_root_sha384,
     fetch_and_apply_http_delta_patch,
 )
+
+from ._crucible_shared import canonical_json_bytes as _canonical_json_bytes
+from ._crucible_shared import count_do_router_loc as _count_do_router_loc
+from ._crucible_shared import count_stray_tmp_files as _count_stray_tmp_files
+from ._crucible_shared import flip_single_byte as _flip_single_byte
 
 VERIFICATION_TIER = "live_verified_loopback_http"
 _FIXED_CREATED_UTC = "2027-01-01T00:00:00Z"
@@ -78,17 +82,6 @@ class LoopbackDeltaSyncCrucibleReceipt:
             "stray_temp_files_found": self.stray_temp_files_found,
             "failure_reason": self.failure_reason,
         }
-
-
-def _count_do_router_loc() -> int:
-    router_path = Path(__file__).resolve().parents[1] / "meta" / "do_router.py"
-    return len(router_path.read_text(encoding="utf-8").splitlines())
-
-
-def _canonical_json_bytes(payload: dict[str, Any]) -> bytes:
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
-        "utf-8"
-    )
 
 
 def _make_pack(pack_id: str, revision: int) -> dict[str, Any]:
@@ -142,18 +135,6 @@ def _snapshot_dir(root: Path) -> dict[str, bytes]:
         for p in sorted(root.rglob("*"))
         if p.is_file()
     }
-
-
-def _count_stray_tmp_files(root: Path) -> int:
-    return sum(1 for p in root.rglob("*") if p.is_file() and p.name.endswith(".tmp"))
-
-
-def _flip_single_byte(data: bytes) -> bytes:
-    if not data:
-        return b"\x01"
-    mutated = bytearray(data)
-    mutated[len(mutated) // 2] ^= 0x01
-    return bytes(mutated)
 
 
 def _build_tampered_blob_archive_bytes(src_patch: Path) -> bytes:

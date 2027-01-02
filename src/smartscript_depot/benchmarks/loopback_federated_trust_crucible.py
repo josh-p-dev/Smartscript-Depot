@@ -15,11 +15,9 @@ from __future__ import annotations
 
 import hashlib
 import http.server
-import json
 import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
 from smartscript_depot.security.federated_trust_bridge import (
@@ -28,6 +26,9 @@ from smartscript_depot.security.federated_trust_bridge import (
     fetch_and_verify_federated_trust_bridge,
     sign_cross_signature_receipt,
 )
+
+from ._crucible_shared import canonical_json_bytes as _canonical_json_bytes
+from ._crucible_shared import count_do_router_loc as _count_do_router_loc
 
 VERIFICATION_TIER = "live_verified_loopback_http"
 _FIXED_NOW_UTC = datetime(2027, 1, 1, 12, 0, 0, tzinfo=UTC)
@@ -68,17 +69,6 @@ class LoopbackFederatedTrustCrucibleReceipt:
             "expired_denial_codes": list(self.expired_denial_codes),
             "failure_reason": self.failure_reason,
         }
-
-
-def _count_do_router_loc() -> int:
-    router_path = Path(__file__).resolve().parents[1] / "meta" / "do_router.py"
-    return len(router_path.read_text(encoding="utf-8").splitlines())
-
-
-def _canonical_json_bytes(payload: dict[str, Any]) -> bytes:
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
-        "utf-8"
-    )
 
 
 def _make_signed_bundle(

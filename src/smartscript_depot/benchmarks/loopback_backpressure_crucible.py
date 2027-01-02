@@ -43,6 +43,9 @@ from smartscript_depot.mirror.mirror_backpressure_controller import (
     MirrorBackpressureController,
 )
 
+from ._crucible_shared import DO_ROUTER_MAX_LOC as _DO_ROUTER_MAX_LOC
+from ._crucible_shared import count_do_router_loc as _count_do_router_loc
+
 TENANT_HEADER = "X-Depot-Tenant"
 RETRY_AFTER_HEADER = "Retry-After"
 VERIFICATION_TIER = "live_verified_loopback_http"
@@ -54,7 +57,6 @@ DEFAULT_RETRY_AFTER_SECONDS = 0.08
 DEFAULT_REQUEST_TIMEOUT_S = 5.0
 DEFAULT_WAIT_TOLERANCE_S = 0.025
 _HTTP_OK_STATUS = 200
-_DO_ROUTER_MAX_LOC = 250
 _LOOPBACK_PREFIX = "http://127.0.0.1:"
 _TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 _VALID_RETRY_AFTER_FORMATS = ("numeric", "http_date")
@@ -151,20 +153,6 @@ class _HttpResponseObservation:
     status_code: int
     headers: Mapping[str, str]
     latency_ms: float
-
-
-def _count_do_router_loc(repo_root: Path | str | None) -> int:
-    """Count lines in ``src/smartscript_depot/meta/do_router.py`` fail-closed."""
-    if repo_root is not None:
-        router_path = Path(repo_root) / "src" / "smartscript_depot" / "meta" / "do_router.py"
-    else:
-        router_path = Path(__file__).resolve().parents[1] / "meta" / "do_router.py"
-    try:
-        if not router_path.is_file():
-            return 0
-        return len(router_path.read_text(encoding="utf-8").splitlines())
-    except OSError:
-        return 0
 
 
 def _format_retry_after_value(

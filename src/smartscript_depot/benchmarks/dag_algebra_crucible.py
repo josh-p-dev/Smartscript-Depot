@@ -16,10 +16,10 @@ from smartscript_depot.core.dag import (
     compose_dags,
 )
 
+from ._crucible_shared import is_sha384_hex as _is_sha384_hex
+
 __all__ = ["DAGAlgebraCrucibleReceipt", "run_dag_algebra_crucible"]
 
-_SHA384_HEX_LEN = 96
-_HEX_CHARS = frozenset("0123456789abcdef")
 
 
 @dataclass(frozen=True)
@@ -51,10 +51,6 @@ class DAGAlgebraCrucibleReceipt:
             "timestamp_utc": self.timestamp_utc,
             "violations": list(self.violations),
         }
-
-
-def _is_sha384_hex(digest: str) -> bool:
-    return len(digest) == _SHA384_HEX_LEN and all(ch in _HEX_CHARS for ch in digest)
 
 
 def _permute_value(value: Any, rng: random.Random) -> Any:

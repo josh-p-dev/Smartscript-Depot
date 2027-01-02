@@ -30,7 +30,6 @@ import threading
 import urllib.parse
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any, Self
 
 from smartscript_depot.security.org_admission_controller import (
@@ -40,6 +39,8 @@ from smartscript_depot.security.org_admission_controller import (
     PqcSignatureRecord,
     SbomMetadata,
 )
+
+from ._crucible_shared import count_do_router_loc as _count_do_router_loc
 
 VERIFICATION_TIER = "live_verified_loopback_http"
 ADMISSION_ENDPOINT = "/v1/admissions/evaluate"
@@ -86,11 +87,6 @@ class LoopbackOrgAdmissionCrucibleReceipt:
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), indent=2, sort_keys=True)
-
-
-def _count_do_router_loc() -> int:
-    router_path = Path(__file__).resolve().parents[1] / "meta" / "do_router.py"
-    return len(router_path.read_text(encoding="utf-8").splitlines())
 
 
 def compute_sbom_digest_sha384(sbom: SbomMetadata) -> str:
