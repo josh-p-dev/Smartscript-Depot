@@ -123,7 +123,7 @@ def main() -> None:
             sys.stdout.flush()
             continue
         if action == "hang":
-            time.sleep(5.0)
+            time.sleep(1.0)
             sys.stdout.write(json.dumps({{"id": req_id, "ok": True, "result": {{"ok": True}}}}) + "\\n")
             sys.stdout.flush()
             continue
@@ -549,7 +549,7 @@ class TestPersistentNdjsonWorkerAndPool:
         script = _write_ndjson_worker_script(tmp_path)
         cmd = [sys.executable, "-u", str(script)]
 
-        with pw.PersistentS0Worker(command=cmd, timeout_seconds=0.3) as worker:
+        with pw.PersistentS0Worker(command=cmd, timeout_seconds=0.15) as worker:
             malformed = worker.call("query_norm", {"query": "Malformed Output", "_test_action": "malformed"})
             assert malformed.used_native is False
             assert malformed.backend == "python_fallback"
@@ -587,7 +587,7 @@ class TestPersistentNdjsonWorkerAndPool:
         script = _write_ndjson_worker_script(tmp_path)
         cmd = [sys.executable, "-u", str(script)]
 
-        with pw.PersistentS0WorkerPool(command=cmd, timeout_seconds=10.0) as pool:
+        with pw.PersistentS0WorkerPool(command=cmd, pool_size=3, timeout_seconds=10.0) as pool:
             pool_hb = pool.heartbeat()
             assert pool_hb is not None
             pool_health = pool.health()
