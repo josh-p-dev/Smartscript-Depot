@@ -7,14 +7,13 @@ deterministic canonical JSON transparency audit export.
 
 from __future__ import annotations
 
-import hashlib
 import hmac
-import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from smartscript_depot.core.canonical import canonical_json_str, sha384_canonical
 from smartscript_depot.verification.pqc_slh_dsa import SUPPORTED_SLH_DSA_PARAMS
 
 ATTESTATION_CHAIN_SCHEMA_VERSION = "depot.pqc.attestation_chain.v1"
@@ -49,32 +48,32 @@ _REQUIRED_LINK_FIELDS: tuple[str, ...] = (
 )
 
 
-def _canonical_json(payload: Any) -> str:
-    """Serialize ``payload`` to deterministic compact ASCII JSON."""
-    return json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-        allow_nan=False,
-    )
+def _extract_canonical_link_fields(
+    data: Mapping[str, Any],
+    *,
+    normalize_algs: bool = False,
+) -> dict[str, str]:
+    sig_alg = str(data.get("signature_alg", ""))
+    digest_alg = str(data.get("digest_alg", ""))
+    if normalize_algs:
+        sig_alg = sig_alg.strip().lower()
+        digest_alg = digest_alg.strip().lower()
+    return {
+        "link_id": str(data.get("link_id", "")),
+        "org_id": str(data.get("org_id", "")),
+        "parent_digest_sha384": str(data.get("parent_digest_sha384", "")),
+        "payload_digest_sha384": str(data.get("payload_digest_sha384", "")),
+        "signature_alg": sig_alg,
+        "digest_alg": digest_alg,
+        "signature_b64": str(data.get("signature_b64", "")),
+        "issued_at_utc": str(data.get("issued_at_utc", "")),
+    }
 
 
 def compute_link_digest_sha384(link: AttestationLink | Mapping[str, Any]) -> str:
     """Compute the deterministic canonical SHA-384 hex digest for an attestation link."""
     data = link.to_dict() if isinstance(link, AttestationLink) else link
-    canonical_fields = {
-        "link_id": str(data.get("link_id", "")),
-        "org_id": str(data.get("org_id", "")),
-        "parent_digest_sha384": str(data.get("parent_digest_sha384", "")),
-        "payload_digest_sha384": str(data.get("payload_digest_sha384", "")),
-        "signature_alg": str(data.get("signature_alg", "")),
-        "digest_alg": str(data.get("digest_alg", "")),
-        "signature_b64": str(data.get("signature_b64", "")),
-        "issued_at_utc": str(data.get("issued_at_utc", "")),
-    }
-    encoded = _canonical_json(canonical_fields).encode("utf-8")
-    return hashlib.sha384(encoded).hexdigest()
+    return sha384_canonical(_extract_canonical_link_fields(data))
 
 
 @dataclass(frozen=True)
@@ -108,33 +107,16 @@ class AttestationLink:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> AttestationLink:
         """Construct an ``AttestationLink`` from a mapping."""
-        return cls(
-            link_id=str(data.get("link_id", "")),
-            org_id=str(data.get("org_id", "")),
-            parent_digest_sha384=str(data.get("parent_digest_sha384", "")),
-            payload_digest_sha384=str(data.get("payload_digest_sha384", "")),
-            link_digest_sha384=str(data.get("link_digest_sha384", "")),
-            signature_alg=str(data.get("signature_alg", "")),
-            digest_alg=str(data.get("digest_alg", "")),
-            signature_b64=str(data.get("signature_b64", "")),
-            issued_at_utc=str(data.get("issued_at_utc", "")),
-        )
+        fields = _extract_canonical_link_fields(data)
+        fields["link_digest_sha384"] = str(data.get("link_digest_sha384", ""))
+        return cls(**fields)
 
     @classmethod
     def create(cls, data: Mapping[str, Any]) -> AttestationLink:
         """Construct an ``AttestationLink`` and compute its canonical ``link_digest_sha384``."""
-        normalized = {
-            "link_id": str(data.get("link_id", "")),
-            "org_id": str(data.get("org_id", "")),
-            "parent_digest_sha384": str(data.get("parent_digest_sha384", "")),
-            "payload_digest_sha384": str(data.get("payload_digest_sha384", "")),
-            "signature_alg": str(data.get("signature_alg", "")).strip().lower(),
-            "digest_alg": str(data.get("digest_alg", "")).strip().lower(),
-            "signature_b64": str(data.get("signature_b64", "")),
-            "issued_at_utc": str(data.get("issued_at_utc", "")),
-        }
-        normalized["link_digest_sha384"] = compute_link_digest_sha384(normalized)
-        return cls.from_dict(normalized)
+        normalized = _extract_canonical_link_fields(data, normalize_algs=True)
+        normalized["link_digest_sha384"] = sha384_canonical(normalized)
+        return cls(**normalized)
 
 
 @dataclass(frozen=True)
@@ -186,7 +168,7 @@ class AttestationAuditExport:
 
     def to_canonical_json(self) -> str:
         """Encode the audit export as deterministic compact ASCII JSON."""
-        return _canonical_json(self.to_dict())
+        return canonical_json_str(self.to_dict())
 
 
 def _coerce_link(raw_link: AttestationLink | Mapping[str, Any]) -> AttestationLink | None:
@@ -272,7 +254,7 @@ def _compute_chain_root_digest(links: Sequence[AttestationLink]) -> str:
         "schema_version": ATTESTATION_CHAIN_SCHEMA_VERSION,
         "links": [link.to_dict() for link in links],
     }
-    return hashlib.sha384(_canonical_json(payload).encode("utf-8")).hexdigest()
+    return sha384_canonical(payload)
 
 
 def verify_attestation_chain(

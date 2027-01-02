@@ -11,12 +11,12 @@ import base64
 import binascii
 import hashlib
 import hmac
-import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from smartscript_depot.core.canonical import canonical_json_bytes
 from smartscript_depot.verification.attestation_chain_exporter import (
     APPROVED_DIGEST_ALGS,
     APPROVED_SIGNATURE_ALGS,
@@ -114,7 +114,7 @@ def canonicalize_pack_payload(pack_payload: Mapping[str, Any] | bytes | str) -> 
     if isinstance(pack_payload, str):
         return pack_payload.encode("utf-8")
     if isinstance(pack_payload, Mapping):
-        return json.dumps(pack_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+        return canonical_json_bytes(pack_payload)
     raise TypeError(f"Unsupported pack_payload type: {type(pack_payload).__name__}")
 
 
@@ -149,7 +149,7 @@ def _signing_bytes(
         "key_id": key_id,
         "created_utc": created_utc,
     }
-    return json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return canonical_json_bytes(body)
 
 
 def sign_pack_envelope(
@@ -216,80 +216,46 @@ def verify_pack_envelope(
     norm_alg = env.alg.strip().lower()
     norm_digest = env.digest_alg.strip().lower()
 
-    if norm_alg in DEPRECATED_ALGS:
-        if pqc_strict:
-            return PackEnvelopeVerificationResult(
-                ok=False,
-                error="DEPRECATED_ALG_BLOCKED",
-                alg=norm_alg,
-                digest_alg=norm_digest,
-                key_id=env.key_id,
-                payload_digest=env.payload_digest,
-                deprecated_alg=True,
-            )
+    def _fail(
+        error: str,
+        *,
+        payload_digest: str = env.payload_digest,
+        deprecated_alg: bool = False,
+    ) -> PackEnvelopeVerificationResult:
         return PackEnvelopeVerificationResult(
             ok=False,
-            error="LEGACY_VERIFIER_UNAVAILABLE",
+            error=error,
             alg=norm_alg,
             digest_alg=norm_digest,
             key_id=env.key_id,
-            payload_digest=env.payload_digest,
+            payload_digest=payload_digest,
+            deprecated_alg=deprecated_alg,
+        )
+
+    if norm_alg in DEPRECATED_ALGS:
+        return _fail(
+            "DEPRECATED_ALG_BLOCKED" if pqc_strict else "LEGACY_VERIFIER_UNAVAILABLE",
             deprecated_alg=True,
         )
 
     if norm_alg not in SUPPORTED_SLH_DSA_PARAMS:
-        return PackEnvelopeVerificationResult(
-            ok=False,
-            error="UNSUPPORTED_ALG",
-            alg=norm_alg,
-            digest_alg=norm_digest,
-            key_id=env.key_id,
-            payload_digest=env.payload_digest,
-        )
+        return _fail("UNSUPPORTED_ALG")
 
     if norm_digest not in SUPPORTED_DIGEST_ALGS:
-        return PackEnvelopeVerificationResult(
-            ok=False,
-            error="UNSUPPORTED_DIGEST_ALG",
-            alg=norm_alg,
-            digest_alg=norm_digest,
-            key_id=env.key_id,
-            payload_digest=env.payload_digest,
-        )
+        return _fail("UNSUPPORTED_DIGEST_ALG")
 
     try:
         computed_digest = compute_payload_digest(pack_payload, digest_alg=norm_digest)
     except (TypeError, ValueError):
-        return PackEnvelopeVerificationResult(
-            ok=False,
-            error="SIGNATURE_INVALID",
-            alg=norm_alg,
-            digest_alg=norm_digest,
-            key_id=env.key_id,
-            payload_digest=env.payload_digest,
-        )
+        return _fail("SIGNATURE_INVALID")
 
     if not hmac.compare_digest(computed_digest, env.payload_digest):
-        return PackEnvelopeVerificationResult(
-            ok=False,
-            error="SIGNATURE_INVALID",
-            alg=norm_alg,
-            digest_alg=norm_digest,
-            key_id=env.key_id,
-            payload_digest=computed_digest,
-        )
+        return _fail("SIGNATURE_INVALID", payload_digest=computed_digest)
 
     try:
         sig_bytes = base64.b64decode(env.signature_b64.encode("ascii"), validate=True)
     except (ValueError, binascii.Error):
-        return PackEnvelopeVerificationResult(
-            ok=False,
-            error="SIGNATURE_INVALID",
-            alg=norm_alg,
-            digest_alg=norm_digest,
-            key_id=env.key_id,
-            payload_digest=computed_digest,
-        )
+        return _fail("SIGNATURE_INVALID", payload_digest=computed_digest)
 
     msg = _signing_bytes(
         schema_version=env.schema_version,
@@ -300,14 +266,7 @@ def verify_pack_envelope(
         created_utc=env.created_utc,
     )
     if not slh_dsa_verify(public_key, msg, sig_bytes, alg=norm_alg, context=context):
-        return PackEnvelopeVerificationResult(
-            ok=False,
-            error="SIGNATURE_INVALID",
-            alg=norm_alg,
-            digest_alg=norm_digest,
-            key_id=env.key_id,
-            payload_digest=computed_digest,
-        )
+        return _fail("SIGNATURE_INVALID", payload_digest=computed_digest)
 
     return PackEnvelopeVerificationResult(
         ok=True,
