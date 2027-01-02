@@ -13,6 +13,10 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from smartscript_depot._explain_receipt_diff import (
+    diff_execution_receipts,
+    format_receipt_diff,
+)
 from smartscript_depot._explain_trace import (
     _EFFECT_RISK_DESCRIPTIONS,
     _TEMPLATE_REF_RE,
@@ -95,6 +99,7 @@ except ImportError:  # pragma: no cover - fallback during parallel bootstrap
 
 __all__ = [
     "build_dry_run_plan",
+    "diff_execution_receipts",
     "explain_dict",
     "explain_pack",
     "explain_pack_dict",
@@ -102,6 +107,7 @@ __all__ = [
     "extract_input_requirements",
     "format_dry_run_plan",
     "format_execution_trace",
+    "format_receipt_diff",
     "format_rich_dry_run_plan",
     "infer_effects",
     "trace_to_dict",
