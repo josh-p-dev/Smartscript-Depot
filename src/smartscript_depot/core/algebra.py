@@ -303,7 +303,7 @@ class Comb(Generic[TIn, TOut]):
         return {"op": self.op}
 
     def or_else(self, fallback: Comb[TIn, Any]) -> Comb[TIn, Any]:
-        return __getattr__("Fallback")(self, fallback)
+        return sys.modules[__name__].Fallback(self, fallback)
 
     def __call__(self, inp: TIn, ctx: ExecContext | None = None) -> AlgebraicResult[TOut]:
         active_ctx = ctx if ctx is not None else ExecContext()
@@ -313,10 +313,10 @@ class Comb(Generic[TIn, TOut]):
         return result
 
     def __rshift__(self, other: Comb[TOut, P]) -> Comb[TIn, P]:
-        return __getattr__("Pipe")(self, other)
+        return sys.modules[__name__].Pipe(self, other)
 
     def __or__(self, other: Comb[TIn, P]) -> Comb[TIn, tuple[TOut, P]]:
-        return __getattr__("FanOut")(self, other)
+        return sys.modules[__name__].FanOut(self, other)
 
     def __repr__(self) -> str:
         return f"Comb(op={self.op!r}, stage={self.meta.stage})"

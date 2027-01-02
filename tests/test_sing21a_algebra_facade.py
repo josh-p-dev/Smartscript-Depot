@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import patch
 
 from smartscript_depot.core import (
     _algebra_combinators,
@@ -167,3 +168,20 @@ def test_compile_expr_v1_guard_and_helpers() -> None:
         pass
     else:
         raise AssertionError("Expected AlgebraCompileError for unsupported op")
+
+
+def test_comb_operators_respect_patched_facade_attrs() -> None:
+    left = Comb(lambda x, _c: AlgebraicResult(value=x), op="left")
+    right = Comb(lambda x, _c: AlgebraicResult(value=x), op="right")
+
+    with patch.object(algebra, "Pipe", return_value="patched_pipe") as pipe_mock:
+        assert (left >> right) == "patched_pipe"
+        pipe_mock.assert_called_once_with(left, right)
+
+    with patch.object(algebra, "FanOut", return_value="patched_fanout") as fanout_mock:
+        assert (left | right) == "patched_fanout"
+        fanout_mock.assert_called_once_with(left, right)
+
+    with patch.object(algebra, "Fallback", return_value="patched_fallback") as fallback_mock:
+        assert left.or_else(right) == "patched_fallback"
+        fallback_mock.assert_called_once_with(left, right)
