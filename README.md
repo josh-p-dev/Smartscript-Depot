@@ -14,14 +14,21 @@
 Paste this prompt into **Claude Code, Codex CLI, Antigravity, Cursor, Gemini CLI, Windsurf**, or any MCP-capable coding agent to install, verify, and run SmartScript Depot immediately — no repo clone required:
 
 ```text
-Install SmartScript Depot from the latest GitHub Release wheel (do NOT clone the repo):
-1. Run: gh release download --repo josh-p-dev/Smartscript-Depot --pattern "*.whl" --pattern "SHA256SUMS.txt"
-2. Verify the wheel checksum against SHA256SUMS.txt (sha256sum -c SHA256SUMS.txt on POSIX, or compare Get-FileHash -Algorithm SHA256 on PowerShell).
-3. Install with: pip install smartscript_depot-*.whl
-4. Verify the install offline ($0 local S0 mode): smartscript-depot doctor --json && smartscript-depot list --json
-5. Register the stdio MCP server in your MCP config: {"mcpServers":{"smartscript-depot":{"command":"smartscript-depot","args":["mcp"]}}}
-6. Run a smoke check offline: smartscript-depot do "triage CI failure logs" --offline --json
-Read llms.txt from the repository if you need the full pack catalog, CLI surface, or PQC verification rules.
+Do NOT install anything or modify any files yet until I give explicit
+consent.
+
+1. Read-only: Fetch and read llms.txt and README.md from
+   https://github.com/josh-p-dev/Smartscript-Depot, then inspect my repo
+   read-only.
+2. Explain: In plain English, explain how SmartScript Depot works both
+   standalone (pure Python 3.11+ stdlib, zero runtime deps, FIPS 205
+   SLH-DSA signed packs, S0/S1/S2 3-gear cognition, --offline --json $0
+   local mode, stdio MCP) and with Fractalpus / Antigravity.
+3. Interview: Briefly ask about my workflow, tools, and goals, then
+   recommend the best setup (standalone wheel, MCP, CI, or Fractalpus).
+4. Consent gate: Wait for my explicit consent before downloading the
+   GitHub Release wheel (don't clone), verifying SHA256SUMS.txt,
+   installing with pip, or changing any config files.
 ```
 
 > **Install from GitHub Release wheel (don't clone):**

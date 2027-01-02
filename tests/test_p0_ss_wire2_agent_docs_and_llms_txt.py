@@ -55,10 +55,33 @@ def test_readme_and_llms_txt_exist_and_are_non_empty() -> None:
 
 def test_readme_above_the_fold_onboarding_and_wheel_install() -> None:
     text = README_PATH.read_text(encoding="utf-8")
-    top_lines = "\n".join(text.splitlines()[:45])
+    top_lines = "\n".join(text.splitlines()[:55])
 
     assert "1-Click Agent Onboarding" in top_lines
     assert "```text" in top_lines
+
+    prompt_match = re.search(r"```text\r?\n(.*?)\r?\n```", top_lines, re.DOTALL)
+    assert prompt_match is not None, "Missing fenced text onboarding prompt in top lines"
+    prompt_body = prompt_match.group(1)
+    prompt_lines = prompt_body.splitlines()
+
+    # Every line inside the copy-paste onboarding prompt must stay <= 78 chars.
+    long_lines = [(i + 1, len(line), line) for i, line in enumerate(prompt_lines) if len(line) > 78]
+    assert not long_lines, f"Onboarding prompt lines exceed 78 chars: {long_lines}"
+
+    # Consent-first, read-first, interview-first guardrail.
+    normalized = " ".join(prompt_body.lower().split())
+    assert "do not install anything or modify any files" in normalized
+    assert "explicit consent" in normalized
+    assert "read-only" in normalized
+    assert "llms.txt" in normalized
+    assert "readme.md" in normalized
+    assert "explain" in normalized
+    assert "interview" in normalized or "ask about" in normalized
+    assert "standalone" in normalized
+    assert "fractalpus" in normalized
+    assert "sha256sums.txt" in normalized
+
     assert "gh release download --repo josh-p-dev/Smartscript-Depot" in top_lines
     assert "SHA256SUMS.txt" in top_lines
     assert "don't clone" in text.lower()
@@ -95,6 +118,8 @@ def test_llms_txt_structure_commands_and_guarantees() -> None:
     assert lines[0] == "# SmartScript Depot"
     assert any(line.startswith("> ") for line in lines[1:6]), "llms.txt missing blockquote summary"
     assert "## Core Architecture" in text
+    assert "## Agent Onboarding Guardrail (Consent-First)" in text
+    assert "explicit consent" in text.lower()
     assert "## Key CLI Commands" in text
     assert "SHA256SUMS.txt" in text
     assert "Don't Clone" in text
