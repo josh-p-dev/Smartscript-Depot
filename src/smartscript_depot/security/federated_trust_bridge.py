@@ -11,6 +11,9 @@ import fnmatch
 import hashlib
 import hmac
 import json
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -23,6 +26,7 @@ __all__ = [
     "TrustBridgePolicy",
     "TrustBridgeVerificationResult",
     "compute_cross_signature_digest",
+    "fetch_and_verify_federated_trust_bridge",
     "sign_cross_signature_receipt",
     "verify_federated_trust_bridge",
 ]
@@ -319,3 +323,149 @@ def verify_federated_trust_bridge(
         evaluated_at_utc=now.isoformat(),
         policy_digest_sha384=policy.policy_digest_sha384,
     )
+
+
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_HTTP_OK = 200
+
+
+def _validate_bridge_url(bundle_url: str, *, allow_loopback_only: bool) -> urllib.parse.ParseResult:
+    parsed = urllib.parse.urlparse(bundle_url.strip())
+    allowed_schemes = ("http",) if allow_loopback_only else ("http", "https")
+    if parsed.scheme not in allowed_schemes or not parsed.hostname:
+        msg = f"Unsupported trust bridge URL: {bundle_url!r}"
+        raise ValueError(msg)
+    if allow_loopback_only and parsed.hostname.lower() not in _LOOPBACK_HOSTS:
+        msg = f"Non-loopback trust bridge URL rejected: {bundle_url!r}"
+        raise ValueError(msg)
+    return parsed
+
+
+def _deny_result(
+    code: str,
+    *,
+    bridge_id: str,
+    now: datetime,
+    policy_digest_sha384: str = "",
+) -> TrustBridgeVerificationResult:
+    return TrustBridgeVerificationResult(
+        trusted=False,
+        decision="DENY",
+        denial_codes=(code,),
+        bridge_id=bridge_id,
+        evaluated_at_utc=now.isoformat(),
+        policy_digest_sha384=policy_digest_sha384,
+    )
+
+
+def _normalize_utc(now_utc: datetime | None) -> datetime:
+    now = datetime.now(UTC) if now_utc is None else now_utc
+    if now.tzinfo is None or now.utcoffset() is None:
+        return now.replace(tzinfo=UTC)
+    return now.astimezone(UTC)
+
+
+def fetch_and_verify_federated_trust_bridge(
+    bundle_url: str,
+    *,
+    local_policy: TrustBridgePolicy | None = None,
+    timeout_s: float = 10.0,
+    allow_loopback_only: bool = True,
+    now_utc: datetime | None = None,
+) -> TrustBridgeVerificationResult:
+    """Fetch a partner org trust-bridge bundle over HTTP(S) and verify fail-closed."""
+    now = _normalize_utc(now_utc)
+    bridge_id = local_policy.bridge_id if local_policy is not None else ""
+    policy_digest = local_policy.policy_digest_sha384 if local_policy is not None else ""
+
+    try:
+        parsed = _validate_bridge_url(bundle_url, allow_loopback_only=allow_loopback_only)
+    except ValueError:
+        return _deny_result(
+            "BRIDGE_URL_REJECTED",
+            bridge_id=bridge_id,
+            now=now,
+            policy_digest_sha384=policy_digest,
+        )
+
+    handlers: list[urllib.request.BaseHandler] = [urllib.request.HTTPHandler()]
+    if parsed.scheme == "https":
+        handlers.append(urllib.request.HTTPSHandler())
+    opener = urllib.request.build_opener(*handlers)
+    request_url = urllib.parse.urlunparse(parsed)
+
+    try:
+        with opener.open(request_url, timeout=timeout_s) as response:
+            status = getattr(response, "status", _HTTP_OK)
+            if status != _HTTP_OK:
+                return _deny_result(
+                    "BRIDGE_HTTP_ERROR",
+                    bridge_id=bridge_id,
+                    now=now,
+                    policy_digest_sha384=policy_digest,
+                )
+            raw_body = response.read()
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
+        return _deny_result(
+            "BRIDGE_TRANSPORT_ERROR",
+            bridge_id=bridge_id,
+            now=now,
+            policy_digest_sha384=policy_digest,
+        )
+
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return _deny_result(
+            "BRIDGE_PAYLOAD_INVALID",
+            bridge_id=bridge_id,
+            now=now,
+            policy_digest_sha384=policy_digest,
+        )
+
+    if not isinstance(payload, Mapping):
+        return _deny_result(
+            "BRIDGE_PAYLOAD_INVALID",
+            bridge_id=bridge_id,
+            now=now,
+            policy_digest_sha384=policy_digest,
+        )
+
+    raw_receipt = payload.get("receipt")
+    raw_policy = payload.get("policy")
+    if not isinstance(raw_receipt, Mapping):
+        return _deny_result(
+            "BRIDGE_PAYLOAD_INVALID",
+            bridge_id=bridge_id,
+            now=now,
+            policy_digest_sha384=policy_digest,
+        )
+
+    try:
+        receipt = CrossSignatureReceipt.from_dict(raw_receipt)
+        effective_policy = (
+            local_policy
+            if local_policy is not None
+            else (
+                TrustBridgePolicy.from_dict(raw_policy)
+                if isinstance(raw_policy, Mapping)
+                else None
+            )
+        )
+    except (TypeError, ValueError):
+        return _deny_result(
+            "BRIDGE_PAYLOAD_INVALID",
+            bridge_id=bridge_id,
+            now=now,
+            policy_digest_sha384=policy_digest,
+        )
+
+    if effective_policy is None:
+        return _deny_result(
+            "BRIDGE_POLICY_MISSING",
+            bridge_id=receipt.bridge_id,
+            now=now,
+        )
+
+    return verify_federated_trust_bridge(receipt, effective_policy, now_utc=now)
+
