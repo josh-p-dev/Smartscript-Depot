@@ -12,7 +12,7 @@ import sys
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from smartscript_depot import __version__
 from smartscript_depot.bridge._cli_registry import (
@@ -20,12 +20,22 @@ from smartscript_depot.bridge._cli_registry import (
     discover_cli_entries,
     dispatch_lazy_command,
 )
-from smartscript_depot.bridge.jsonrpc import JsonRpcServer, _local_doctor, _serialize_manifest
-from smartscript_depot.core.dag import topological_sort_steps
-from smartscript_depot.core.executor import DagExecutor
-from smartscript_depot.core.registry import PackNotFoundError, PackRegistry, PackTrustError
+
+if TYPE_CHECKING:
+    from smartscript_depot.core.registry import PackRegistry
 
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def __getattr__(name: str) -> Any:
+    """Lazy-load ``DagExecutor`` on attribute access for monkeypatch compatibility."""
+    if name == "DagExecutor":
+        from smartscript_depot.core.executor import DagExecutor
+
+        globals()[name] = DagExecutor
+        return DagExecutor
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)
 
 
 def _format_human(data: Any, *, indent: int = 0) -> str:
@@ -825,6 +835,7 @@ class _CassetteRouterAdapter:
 
 
 def _run_dry_run(args: argparse.Namespace, registry: PackRegistry) -> int:
+    from smartscript_depot.core.dag import topological_sort_steps
     from smartscript_depot.core.effects import join_effects, order_effects
     from smartscript_depot.explain import format_dry_run_plan, infer_effects
 
@@ -894,6 +905,8 @@ def _report_cassette_errors(
 
 
 def _validate_envelope_signature_b64(signature_b64: str) -> None:
+    from smartscript_depot.core.registry import PackTrustError
+
     sig_str = signature_b64.strip()
     if not sig_str:
         msg = "PQC_ENVELOPE_INVALID: PackEnvelopeV2 is missing required 'signature_b64'"
@@ -913,6 +926,7 @@ def _bind_explicit_envelope(
     target_path: Path,
     envelope_path: str,
 ) -> None:
+    from smartscript_depot.core.registry import PackTrustError
     from smartscript_depot.verification.pqc_envelope import PackEnvelopeV2
 
     env_file = Path(envelope_path)
@@ -950,6 +964,8 @@ def _prepare_run_registry(
     if not pqc_strict:
         return registry, False
 
+    from smartscript_depot.core.registry import PackRegistry
+
     strict_registry = PackRegistry(
         include_defaults=True,
         discover_plugins=False,
@@ -976,11 +992,21 @@ def _prepare_run_registry(
     return strict_registry, True
 
 
+def _get_dag_executor() -> Any:
+    executor_cls = globals().get("DagExecutor")
+    if executor_cls is None:
+        from smartscript_depot.core.executor import DagExecutor as executor_cls
+
+        globals()["DagExecutor"] = executor_cls
+    return executor_cls
+
+
 def _execute_with_optional_cassette(
     args: argparse.Namespace,
     registry: PackRegistry,
     ctx: dict[str, Any],
 ) -> tuple[dict[str, Any] | None, int | None]:
+    from smartscript_depot.core.registry import PackTrustError
     from smartscript_depot.testing.cassette import (
         CassetteAirlockError,
         CassetteHarness,
@@ -993,6 +1019,7 @@ def _execute_with_optional_cassette(
         print(f"Error: PQC trust verification failed ({exc})", file=sys.stderr)
         return None, 1
 
+    executor_cls = _get_dag_executor()
     adapter: _CassetteRouterAdapter | None = None
     if args.cassette:
         is_offline = bool(getattr(args, "offline", False))
@@ -1008,7 +1035,7 @@ def _execute_with_optional_cassette(
                 base_router=base_router,
                 cassette_path=str(args.cassette),
             )
-            executor = DagExecutor(
+            executor = executor_cls(
                 registry=run_registry,
                 router=adapter,
                 offline=True,
@@ -1021,17 +1048,17 @@ def _execute_with_optional_cassette(
                 base_router=base_router,
                 cassette_path=str(args.cassette),
             )
-            executor = DagExecutor(
+            executor = executor_cls(
                 registry=run_registry,
                 router=adapter,
                 offline=is_offline,
                 pqc_strict=pqc_strict,
             )
     elif getattr(args, "offline", False):
-        executor = DagExecutor(registry=run_registry, offline=True, pqc_strict=pqc_strict)
+        executor = executor_cls(registry=run_registry, offline=True, pqc_strict=pqc_strict)
     else:
         default_router = _try_default_router()
-        executor = DagExecutor(
+        executor = executor_cls(
             registry=run_registry,
             router=default_router,
             offline=False,
@@ -1122,6 +1149,8 @@ def _cmd_list(args: argparse.Namespace, registry: PackRegistry) -> int:
 
 
 def _cmd_inspect(args: argparse.Namespace, registry: PackRegistry) -> int:
+    from smartscript_depot.bridge.jsonrpc import _serialize_manifest
+
     manifest = registry.load_manifest(args.uri)
     payload = _serialize_manifest(manifest)
     _emit(payload, as_json=bool(args.json))
@@ -1171,6 +1200,8 @@ def _cmd_audit(args: argparse.Namespace, registry: PackRegistry) -> int:
 
 
 def _cmd_serve_rpc(_args: argparse.Namespace, registry: PackRegistry) -> int:
+    from smartscript_depot.bridge.jsonrpc import JsonRpcServer
+
     server = JsonRpcServer(registry=registry)
     return server.serve_stdio()
 
@@ -1315,6 +1346,8 @@ def _cmd_doctor(args: argparse.Namespace, registry: PackRegistry) -> int:
         except TypeError:
             report = run_doctor()
     except ImportError:
+        from smartscript_depot.bridge.jsonrpc import _local_doctor
+
         report = _local_doctor(registry)
 
     report = dict(report)
@@ -1504,6 +1537,9 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = _build_parser()
     args = parser.parse_args(raw_argv)
+
+    from smartscript_depot.core.registry import PackNotFoundError, PackRegistry
+
     registry = PackRegistry()
 
     handler = _COMMAND_HANDLERS.get(args.command)
