@@ -3,19 +3,35 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from typing import Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from smartscript_depot.core.effect_lattice_verifier import (
+        EffectLatticePolicy,
+        EffectLatticeReceipt,
+        EffectStepEscalation,
+        compose_effect_join,
+        verify_effect_lattice_bounds,
+        verify_lattice_laws,
+    )
 
 __all__ = [
     "CANONICAL_EFFECTS",
     "EFFECT_ORDER",
     "SIDE_EFFECT_ROWS",
     "VALID_EFFECT_ROWS",
+    "EffectLatticePolicy",
+    "EffectLatticeReceipt",
     "EffectRow",
+    "EffectStepEscalation",
+    "compose_effect_join",
     "is_effect_subtype",
     "is_pure_read_only",
     "join_effects",
     "normalize_effect_row",
     "order_effects",
+    "verify_effect_lattice_bounds",
+    "verify_lattice_laws",
 ]
 
 CANONICAL_EFFECTS: frozenset[str] = frozenset(
@@ -122,3 +138,27 @@ def join_effects(*effect_sets: str | Iterable[str] | None) -> frozenset[str]:
         combined.discard("read_only")
 
     return frozenset(combined)
+
+
+_LATTICE_VERIFIER_EXPORTS = frozenset(
+    {
+        "EffectLatticePolicy",
+        "EffectLatticeReceipt",
+        "EffectStepEscalation",
+        "compose_effect_join",
+        "verify_effect_lattice_bounds",
+        "verify_lattice_laws",
+    }
+)
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily re-export effect-lattice verifier symbols to avoid import cycles."""
+    if name in _LATTICE_VERIFIER_EXPORTS:
+        from smartscript_depot.core import (
+            effect_lattice_verifier as _elv,
+        )
+
+        return getattr(_elv, name)
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)
