@@ -13,10 +13,15 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import hmac
 import io
 import json
 import re
 import tarfile
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
 import zlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -42,6 +47,7 @@ __all__ = [
     "compact_offline_mirror",
     "export_airgap_mirror_bundle",
     "extract_airgap_mirror_bundle",
+    "fetch_and_extract_http_airgap_bundle",
     "plan_mirror_gc",
     "verify_airgap_mirror_bundle",
 ]
@@ -49,6 +55,7 @@ __all__ = [
 AIRGAP_BUNDLE_SCHEMA_VERSION = "airgap_mirror_bundle.v1"
 BUNDLE_MANIFEST_NAME = "bundle_manifest.json"
 _DEFAULT_GENERATED_UTC = "1970-01-01T00:00:00Z"
+_HASH_CHUNK_SIZE = 65536
 _SHA384_HEX_RE = re.compile(r"^[0-9a-f]{96}$")
 
 
@@ -497,3 +504,151 @@ def extract_airgap_mirror_bundle(
         target.write_bytes(data)
 
     return report
+
+
+def _validate_bundle_url(
+    bundle_url: str,
+    *,
+    allow_loopback_only: bool,
+) -> tuple[str | None, str | None]:
+    if not isinstance(bundle_url, str) or not bundle_url.strip():
+        return None, "url: must be a non-empty http or https URL"
+    parsed = urllib.parse.urlsplit(bundle_url)
+    if parsed.scheme not in {"http", "https"}:
+        return None, f"url: unsupported scheme {parsed.scheme!r} (only http/https allowed)"
+    if not parsed.hostname:
+        return None, "url: missing hostname"
+    if allow_loopback_only and parsed.hostname != "127.0.0.1":
+        return (
+            None,
+            f"url: non-loopback host rejected (expected 127.0.0.1): {parsed.hostname!r}",
+        )
+    return parsed.scheme, None
+
+
+def _download_http_airgap_bundle(
+    bundle_url: str,
+    scheme: str,
+    dest_path: Path,
+    *,
+    timeout_s: float,
+) -> tuple[str | None, str | None]:
+    handlers: list[urllib.request.BaseHandler] = [urllib.request.HTTPHandler()]
+    if scheme == "https":
+        handlers.append(urllib.request.HTTPSHandler())
+    opener = urllib.request.build_opener(*handlers)
+    hasher = hashlib.sha384()
+    try:
+        with opener.open(bundle_url, timeout=timeout_s) as response, dest_path.open("wb") as out_fh:
+            while chunk := response.read(_HASH_CHUNK_SIZE):
+                hasher.update(chunk)
+                out_fh.write(chunk)
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+        return None, f"http: failed to fetch bundle ({exc})"
+    return hasher.hexdigest(), None
+
+
+def fetch_and_extract_http_airgap_bundle(
+    bundle_url: str,
+    dest_dir: Path | str,
+    *,
+    expected_bundle_sha384: str | None = None,
+    expected_manifest_sha384: str | None = None,
+    timeout_s: float = 10.0,
+    allow_loopback_only: bool = True,
+) -> AirgapBundleVerificationReport:
+    """Fetch an air-gap bundle over HTTP(S), verify SHA-384, and extract fail-closed.
+
+    Downloads into an isolated temporary directory and verifies archive integrity,
+    manifest validity, member paths, and optional SHA-384 expectations before
+    writing a single byte to *dest_dir*. On any error, *dest_dir* remains untouched.
+    """
+    scheme, url_err = _validate_bundle_url(
+        bundle_url,
+        allow_loopback_only=allow_loopback_only,
+    )
+    if url_err is not None or scheme is None:
+        return AirgapBundleVerificationReport(
+            valid=False,
+            errors=(url_err or "url: invalid bundle URL",),
+            member_count=0,
+            manifest_sha384="",
+            bundle_sha384="",
+        )
+    if timeout_s <= 0:
+        return AirgapBundleVerificationReport(
+            valid=False,
+            errors=(f"timeout_s: must be positive, got {timeout_s!r}",),
+            member_count=0,
+            manifest_sha384="",
+            bundle_sha384="",
+        )
+    if expected_bundle_sha384 is not None and not _SHA384_HEX_RE.match(expected_bundle_sha384):
+        return AirgapBundleVerificationReport(
+            valid=False,
+            errors=("expected_bundle_sha384: must be a 96-character lowercase hex digest",),
+            member_count=0,
+            manifest_sha384="",
+            bundle_sha384="",
+        )
+    if expected_manifest_sha384 is not None and not _SHA384_HEX_RE.match(expected_manifest_sha384):
+        return AirgapBundleVerificationReport(
+            valid=False,
+            errors=("expected_manifest_sha384: must be a 96-character lowercase hex digest",),
+            member_count=0,
+            manifest_sha384="",
+            bundle_sha384="",
+        )
+
+    with tempfile.TemporaryDirectory(prefix="airgap_bundle_http_dl_") as dl_dir_str:
+        downloaded_bundle = Path(dl_dir_str) / "downloaded_bundle.tar.gz"
+        actual_bundle_sha384, dl_err = _download_http_airgap_bundle(
+            bundle_url,
+            scheme,
+            downloaded_bundle,
+            timeout_s=timeout_s,
+        )
+        if dl_err is not None or actual_bundle_sha384 is None:
+            return AirgapBundleVerificationReport(
+                valid=False,
+                errors=(dl_err or "http: download failed",),
+                member_count=0,
+                manifest_sha384="",
+                bundle_sha384="",
+            )
+        if expected_bundle_sha384 is not None and not hmac.compare_digest(
+            actual_bundle_sha384,
+            expected_bundle_sha384,
+        ):
+            return AirgapBundleVerificationReport(
+                valid=False,
+                errors=(
+                    (
+                        "bundle: sha384 mismatch "
+                        f"(expected {expected_bundle_sha384}, got {actual_bundle_sha384})"
+                    ),
+                ),
+                member_count=0,
+                manifest_sha384="",
+                bundle_sha384=actual_bundle_sha384,
+            )
+        report, _ = _inspect_and_verify_bundle(downloaded_bundle)
+        if not report.valid:
+            return report
+        if expected_manifest_sha384 is not None and not hmac.compare_digest(
+            report.manifest_sha384,
+            expected_manifest_sha384,
+        ):
+            return AirgapBundleVerificationReport(
+                valid=False,
+                errors=(
+                    (
+                        "manifest: sha384 mismatch "
+                        f"(expected {expected_manifest_sha384}, got {report.manifest_sha384})"
+                    ),
+                ),
+                member_count=report.member_count,
+                manifest_sha384=report.manifest_sha384,
+                bundle_sha384=report.bundle_sha384,
+            )
+        return extract_airgap_mirror_bundle(downloaded_bundle, dest_dir)
