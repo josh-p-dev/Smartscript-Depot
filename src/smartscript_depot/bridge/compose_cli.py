@@ -11,6 +11,8 @@ pipeline:
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import json
 import time
 from collections.abc import Mapping, Sequence
@@ -148,6 +150,10 @@ def _parse_inputs(
 def _build_registry(
     packs_dirs: Sequence[str] | None = None,
     registry_roots: Sequence[str] | None = None,
+    *,
+    pqc_strict: bool = False,
+    trust_store_dir: str | None = None,
+    public_key: str | None = None,
 ) -> tuple[PackRegistry, list[tuple[str, Path]]]:
     reg_roots: list[tuple[str, Path]] = []
     for spec in registry_roots or ():
@@ -168,11 +174,66 @@ def _build_registry(
     registry = PackRegistry(
         include_defaults=True,
         discover_plugins=False,
-        pqc_strict=False,
+        pqc_strict=pqc_strict,
+        trust_store_dir=trust_store_dir,
     )
+    if public_key is not None:
+        from smartscript_depot.verification.pqc_key_rotation import load_public_key
+
+        pk_bytes, key_id, _alg = load_public_key(public_key)
+        registry.register_trusted_key(key_id, pk_bytes)
     for ns, root_dir in reg_roots:
         registry.register_root(ns, root_dir)
     return registry, reg_roots
+
+
+def _verify_selected_packs_pqc_strict(
+    selected: Sequence[_SelectedPack],
+    registry: PackRegistry,
+    *,
+    envelope_path: str | None = None,
+) -> None:
+    if envelope_path is not None:
+        from smartscript_depot.verification.pqc_envelope import PackEnvelopeV2
+
+        env_file = Path(envelope_path)
+        try:
+            env_data = json.loads(env_file.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError) as exc:
+            msg = f"PQC_ENVELOPE_INVALID: failed to read envelope {env_file.name!r}: {exc}"
+            raise PackTrustError(msg) from exc
+        if not isinstance(env_data, dict):
+            msg = f"PQC_ENVELOPE_INVALID: envelope {env_file.name!r} must be a JSON object"
+            raise PackTrustError(msg)
+        envelope = PackEnvelopeV2.from_dict(env_data)
+        sig_str = envelope.signature_b64.strip()
+        if not sig_str:
+            msg = "PQC_ENVELOPE_INVALID: PackEnvelopeV2 is missing required 'signature_b64'"
+            raise PackTrustError(msg)
+        try:
+            decoded = base64.b64decode(sig_str, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            msg = "PQC_ENVELOPE_INVALID: PackEnvelopeV2 contains malformed base64 in 'signature_b64'"
+            raise PackTrustError(msg) from exc
+        if not decoded:
+            msg = "PQC_ENVELOPE_INVALID: PackEnvelopeV2 'signature_b64' decoded to empty bytes"
+            raise PackTrustError(msg)
+        if len(selected) == 1:
+            resolved_target = selected[0].source_path.resolve()
+            orig_loader = registry._load_envelope_for_pack
+
+            def _explicit_loader(
+                path: Path,
+                raw_bytes: bytes,
+            ) -> tuple[dict[str, Any], bytes | dict[str, Any]]:
+                if path.resolve() == resolved_target:
+                    return env_data, raw_bytes
+                return orig_loader(path, raw_bytes)
+
+            registry._load_envelope_for_pack = _explicit_loader  # type: ignore[method-assign]
+
+    for pack in selected:
+        registry.verify_pack_path(str(pack.source_path))
 
 
 def _airlock_and_resolve(target: str, registry: PackRegistry) -> Path:
@@ -430,8 +491,9 @@ def _execute_pack_chain(
     registry: PackRegistry,
     initial_inputs: Mapping[str, Any],
     offline: bool,
+    pqc_strict: bool = False,
 ) -> ChainExecutionReceipt:
-    executor = DagExecutor(registry=registry, offline=offline, pqc_strict=False)
+    executor = DagExecutor(registry=registry, offline=offline, pqc_strict=pqc_strict)
     chain_steps: list[ChainStepSpec] = []
     prev_step_id: str | None = None
 
@@ -441,6 +503,7 @@ def _execute_pack_chain(
         def _make_runner(
             target_manifest: DagManifest,
             target_uri: str,
+            target_source_path: Path,
             prior_id: str | None,
         ) -> Any:
             def _run(step_inputs: dict[str, Any]) -> dict[str, Any]:
@@ -452,7 +515,10 @@ def _execute_pack_chain(
                     if isinstance(prior_outputs, Mapping):
                         for k, v in prior_outputs.items():
                             ctx.setdefault(str(k), v)
-                receipt = executor.execute(target_manifest, context=ctx, offline=offline)
+                exec_target: str | DagManifest = (
+                    str(target_source_path) if pqc_strict else target_manifest
+                )
+                receipt = executor.execute(exec_target, context=ctx, offline=offline)
                 is_failed = receipt.status in {"error", "failed", "halted"}
                 return {
                     "ok": not is_failed,
@@ -479,7 +545,7 @@ def _execute_pack_chain(
         chain_steps.append(
             ChainStepSpec(
                 step_id=step_id,
-                runner=_make_runner(pack.manifest, pack.uri, prev_step_id),
+                runner=_make_runner(pack.manifest, pack.uri, pack.source_path, prev_step_id),
                 depends_on=depends_on,
                 input_map=input_map,
                 on_rollback=_make_rollback(pack.uri),
@@ -507,10 +573,20 @@ def compose_packs(
     dry_run: bool = False,
     initial_inputs: Mapping[str, Any] | None = None,
     offline: bool = False,
+    pqc_strict: bool = False,
+    envelope: str | None = None,
+    public_key: str | None = None,
+    trust_store_dir: str | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Run the 4-stage multi-pack composition pipeline and return (report, exit_code)."""
     t0 = time.perf_counter()
-    registry, reg_roots = _build_registry(packs_dirs=packs_dirs, registry_roots=registry_roots)
+    registry, reg_roots = _build_registry(
+        packs_dirs=packs_dirs,
+        registry_roots=registry_roots,
+        pqc_strict=pqc_strict,
+        trust_store_dir=trust_store_dir,
+        public_key=public_key,
+    )
 
     if packs:
         selected = [
@@ -532,6 +608,9 @@ def compose_packs(
             index_path=index_path,
             limit=limit,
         )
+
+    if pqc_strict:
+        _verify_selected_packs_pqc_strict(selected, registry, envelope_path=envelope)
 
     policy = (
         load_capability_policy(policy_path)
@@ -616,6 +695,7 @@ def compose_packs(
         registry=registry,
         initial_inputs=initial_inputs or {},
         offline=offline,
+        pqc_strict=pqc_strict,
     )
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
     exec_ok = chain_receipt.status == "succeeded"
@@ -722,6 +802,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--input", dest="inputs", action="append", default=None, help="Initial input as key=value (repeatable).")
     parser.add_argument("--inputs-json", default=None, help="JSON object string of initial inputs.")
     parser.add_argument("--offline", action="store_true", help="Execute packs in offline mode without external model routers.")
+    parser.add_argument("--pqc-strict", action="store_true", help="Enforce fail-closed FIPS 205 SLH-DSA PQC verification for all composed packs.")
+    parser.add_argument("--envelope", default=None, help="Path to detached PackEnvelopeV2 JSON file for PQC verification.")
+    parser.add_argument("--public-key", default=None, help="Path to FIPS 205 SLH-DSA *.pk.json public key file for PQC verification.")
+    parser.add_argument("--trust-store-dir", default=None, help="Directory containing pinned *.pk.json public keys for PQC verification.")
     return parser
 
 
@@ -746,6 +830,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             dry_run=bool(args.dry_run),
             initial_inputs=initial_inputs,
             offline=bool(args.offline),
+            pqc_strict=bool(args.pqc_strict),
+            envelope=args.envelope,
+            public_key=args.public_key,
+            trust_store_dir=args.trust_store_dir,
         )
     except (
         ValueError,

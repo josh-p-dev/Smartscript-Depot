@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import json
 import os
 import re
@@ -21,7 +23,7 @@ from smartscript_depot.bridge._cli_registry import (
 from smartscript_depot.bridge.jsonrpc import JsonRpcServer, _local_doctor, _serialize_manifest
 from smartscript_depot.core.dag import topological_sort_steps
 from smartscript_depot.core.executor import DagExecutor
-from smartscript_depot.core.registry import PackNotFoundError, PackRegistry
+from smartscript_depot.core.registry import PackNotFoundError, PackRegistry, PackTrustError
 
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -131,6 +133,26 @@ def _build_parser() -> argparse.ArgumentParser:
         "--offline",
         action="store_true",
         help="Run offline without attaching a live CapabilityRouter.",
+    )
+    run_p.add_argument(
+        "--pqc-strict",
+        action="store_true",
+        help="Enforce fail-closed FIPS 205 SLH-DSA PQC verification before execution.",
+    )
+    run_p.add_argument(
+        "--envelope",
+        default=None,
+        help="Path to detached PackEnvelopeV2 JSON file for PQC verification.",
+    )
+    run_p.add_argument(
+        "--public-key",
+        default=None,
+        help="Path to FIPS 205 SLH-DSA *.pk.json public key file for PQC verification.",
+    )
+    run_p.add_argument(
+        "--trust-store-dir",
+        default=None,
+        help="Directory containing pinned *.pk.json public keys for PQC verification.",
     )
     run_p.add_argument("--json", action="store_true", help="Emit JSON output.")
 
@@ -829,6 +851,89 @@ def _report_cassette_errors(
     return False
 
 
+def _validate_envelope_signature_b64(signature_b64: str) -> None:
+    sig_str = signature_b64.strip()
+    if not sig_str:
+        msg = "PQC_ENVELOPE_INVALID: PackEnvelopeV2 is missing required 'signature_b64'"
+        raise PackTrustError(msg)
+    try:
+        decoded = base64.b64decode(sig_str, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        msg = "PQC_ENVELOPE_INVALID: PackEnvelopeV2 contains malformed base64 in 'signature_b64'"
+        raise PackTrustError(msg) from exc
+    if not decoded:
+        msg = "PQC_ENVELOPE_INVALID: PackEnvelopeV2 'signature_b64' decoded to empty bytes"
+        raise PackTrustError(msg)
+
+
+def _bind_explicit_envelope(
+    registry: PackRegistry,
+    target_path: Path,
+    envelope_path: str,
+) -> None:
+    from smartscript_depot.verification.pqc_envelope import PackEnvelopeV2
+
+    env_file = Path(envelope_path)
+    try:
+        env_data = json.loads(env_file.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError) as exc:
+        msg = f"PQC_ENVELOPE_INVALID: failed to read envelope {env_file.name!r}: {exc}"
+        raise PackTrustError(msg) from exc
+    if not isinstance(env_data, dict):
+        msg = f"PQC_ENVELOPE_INVALID: envelope {env_file.name!r} must be a JSON object"
+        raise PackTrustError(msg)
+
+    envelope = PackEnvelopeV2.from_dict(env_data)
+    _validate_envelope_signature_b64(envelope.signature_b64)
+
+    resolved_target = target_path.resolve()
+    orig_loader = registry._load_envelope_for_pack
+
+    def _explicit_loader(path: Path, raw_bytes: bytes) -> tuple[dict[str, Any], bytes | dict[str, Any]]:
+        if path.resolve() == resolved_target:
+            return env_data, raw_bytes
+        return orig_loader(path, raw_bytes)
+
+    registry._load_envelope_for_pack = _explicit_loader  # type: ignore[method-assign]
+
+
+def _prepare_run_registry(
+    args: argparse.Namespace,
+    registry: PackRegistry,
+) -> tuple[PackRegistry, bool]:
+    pqc_strict = bool(getattr(args, "pqc_strict", False))
+    envelope_path = getattr(args, "envelope", None)
+    public_key_path = getattr(args, "public_key", None)
+    trust_store_dir = getattr(args, "trust_store_dir", None)
+    if not pqc_strict:
+        return registry, False
+
+    strict_registry = PackRegistry(
+        include_defaults=True,
+        discover_plugins=False,
+        pqc_strict=True,
+        trust_store_dir=trust_store_dir,
+    )
+    for ns, roots in getattr(registry, "_roots", {}).items():
+        for root_dir in roots:
+            strict_registry.register_root(ns, root_dir)
+
+    if public_key_path is not None:
+        from smartscript_depot.verification.pqc_key_rotation import load_public_key
+
+        pk_bytes, key_id, _alg = load_public_key(public_key_path)
+        strict_registry.register_trusted_key(key_id, pk_bytes)
+
+    if envelope_path is not None:
+        strict_registry._airlock_uri_input(args.target)
+        resolved = strict_registry.resolve_uri(args.target)
+        strict_registry._airlock_resolved_path(args.target, resolved)
+        _bind_explicit_envelope(strict_registry, resolved, envelope_path)
+
+    strict_registry.verify_pack_path(args.target)
+    return strict_registry, True
+
+
 def _execute_with_optional_cassette(
     args: argparse.Namespace,
     registry: PackRegistry,
@@ -839,6 +944,12 @@ def _execute_with_optional_cassette(
         CassetteHarness,
         CassetteMissError,
     )
+
+    try:
+        run_registry, pqc_strict = _prepare_run_registry(args, registry)
+    except PackTrustError as exc:
+        print(f"Error: PQC trust verification failed ({exc})", file=sys.stderr)
+        return None, 1
 
     adapter: _CassetteRouterAdapter | None = None
     if args.cassette:
@@ -855,7 +966,12 @@ def _execute_with_optional_cassette(
                 base_router=base_router,
                 cassette_path=str(args.cassette),
             )
-            executor = DagExecutor(registry=registry, router=adapter, offline=True)
+            executor = DagExecutor(
+                registry=run_registry,
+                router=adapter,
+                offline=True,
+                pqc_strict=pqc_strict,
+            )
         else:
             base_router = None if is_offline else _try_default_router()
             adapter = _CassetteRouterAdapter(
@@ -863,15 +979,28 @@ def _execute_with_optional_cassette(
                 base_router=base_router,
                 cassette_path=str(args.cassette),
             )
-            executor = DagExecutor(registry=registry, router=adapter, offline=is_offline)
+            executor = DagExecutor(
+                registry=run_registry,
+                router=adapter,
+                offline=is_offline,
+                pqc_strict=pqc_strict,
+            )
     elif getattr(args, "offline", False):
-        executor = DagExecutor(registry=registry, offline=True)
+        executor = DagExecutor(registry=run_registry, offline=True, pqc_strict=pqc_strict)
     else:
         default_router = _try_default_router()
-        executor = DagExecutor(registry=registry, router=default_router, offline=False)
+        executor = DagExecutor(
+            registry=run_registry,
+            router=default_router,
+            offline=False,
+            pqc_strict=pqc_strict,
+        )
 
     try:
         receipt = executor.execute(args.target, context=ctx)
+    except PackTrustError as exc:
+        print(f"Error: PQC trust verification failed ({exc})", file=sys.stderr)
+        return None, 1
     except CassetteMissError as exc:
         print(
             f"Error: Cassette replay miss ({args.cassette}): {exc}",

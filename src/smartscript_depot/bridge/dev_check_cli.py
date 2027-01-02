@@ -14,6 +14,8 @@ Supports both ``dev-check <pack_dir>`` and direct ``<pack_dir>`` invocation:
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import hashlib
 import json
 import re
@@ -474,6 +476,31 @@ def _check_pqc_trust(
             {"envelope_present": True, "alg": envelope.alg},
         )
 
+    sig_b64 = envelope.signature_b64.strip()
+    if not sig_b64:
+        return _res(
+            "fail",
+            "PackEnvelopeV2 is missing required 'signature_b64'.",
+            "Re-sign the pack with a valid FIPS 205 SLH-DSA signature.",
+            {"envelope_present": True, "alg": envelope.alg, "key_id": key_id},
+        )
+    try:
+        decoded_sig = base64.b64decode(sig_b64, validate=True)
+    except (binascii.Error, ValueError):
+        return _res(
+            "fail",
+            "PackEnvelopeV2 contains malformed base64 in 'signature_b64'.",
+            "Re-sign the pack with a valid FIPS 205 SLH-DSA signature.",
+            {"envelope_present": True, "alg": envelope.alg, "key_id": key_id},
+        )
+    if not decoded_sig:
+        return _res(
+            "fail",
+            "PackEnvelopeV2 'signature_b64' decoded to empty bytes.",
+            "Re-sign the pack with a valid FIPS 205 SLH-DSA signature.",
+            {"envelope_present": True, "alg": envelope.alg, "key_id": key_id},
+        )
+
     base_ev: dict[str, Any] = {
         "envelope_present": True,
         "alg": envelope.alg,
@@ -490,6 +517,16 @@ def _check_pqc_trust(
                 f"Signer key_id '{key_id}' is not present in --trust-store-dir.",
                 f"Pin the '{key_id}' *.pk.json public key in your trust store directory.",
                 base_ev,
+            )
+        if strict_pqc:
+            return _res(
+                "fail",
+                (
+                    f"PackEnvelopeV2 ({envelope.alg}/{envelope.digest_alg}) signature for '{key_id}' "
+                    "cannot be verified without --trust-store-dir under --strict-pqc."
+                ),
+                "Re-run with --trust-store-dir <dir> containing the pinned *.pk.json public key.",
+                {**base_ev, "strict_pqc": True},
             )
         return _res(
             "warn",
