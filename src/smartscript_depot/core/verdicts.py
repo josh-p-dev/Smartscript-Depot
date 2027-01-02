@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
@@ -18,12 +20,16 @@ __all__ = [
     "AlignmentVerdict",
     "ConstitutionalVerdictV1",
     "SmartScriptRunReceipt",
+    "append_verdict_provenance_entry",
     "canonical_json_bytes",
     "canonical_json_dumps",
     "compute_hmac_signature",
+    "compute_verdict_sha384",
+    "replay_verdict_provenance_ledger",
     "sign_hmac",
     "verify_hmac",
     "verify_hmac_signature",
+    "verify_verdict_provenance_chain",
 ]
 
 ALIGNMENT_VERDICTS: tuple[str, ...] = (
@@ -180,3 +186,68 @@ class SmartScriptRunReceipt:
             outputs=dict(data.get("outputs") or {}),
             hmac_signature=str(data.get("hmac_signature", "")),
         )
+
+
+def compute_verdict_sha384(verdict: ConstitutionalVerdictV1 | Mapping[str, Any]) -> str:
+    """Compute canonical lowercase hex SHA-384 digest for a constitutional verdict."""
+    if isinstance(verdict, ConstitutionalVerdictV1):
+        payload = verdict.to_dict()
+    elif isinstance(verdict, Mapping):
+        raw_label = verdict.get("verdict")
+        label = raw_label.value if isinstance(raw_label, AlignmentVerdict) else raw_label
+        if label not in ALIGNMENT_VERDICTS:
+            msg = f"Invalid alignment verdict {label!r}; expected one of {ALIGNMENT_VERDICTS}"
+            raise ValueError(msg)
+        normalized = dict(verdict)
+        normalized["verdict"] = str(label)
+        payload = ConstitutionalVerdictV1.from_dict(normalized).to_dict()
+    else:
+        msg = f"Unsupported verdict type: {type(verdict).__name__}"
+        raise TypeError(msg)
+    return hashlib.sha384(canonical_json_bytes(payload)).hexdigest()
+
+
+def append_verdict_provenance_entry(
+    ledger: Sequence[Any],
+    *,
+    admission_id: str,
+    pack_id: str,
+    admission_input: Mapping[str, Any] | bytes | str,
+    verdict: ConstitutionalVerdictV1 | Mapping[str, Any],
+    recorded_utc: str | None = None,
+) -> Any:
+    """Append a SHA-384 chained provenance entry via the verdict provenance crucible."""
+    from smartscript_depot.benchmarks.verdict_provenance_crucible import (
+        append_verdict_ledger_entry,
+    )
+
+    return append_verdict_ledger_entry(
+        ledger,
+        admission_id=admission_id,
+        pack_id=pack_id,
+        admission_input=admission_input,
+        verdict=verdict,
+        recorded_utc=recorded_utc,
+    )
+
+
+def verify_verdict_provenance_chain(entries: Sequence[Any]) -> Any:
+    """Verify SHA-384 chain integrity via the verdict provenance crucible."""
+    from smartscript_depot.benchmarks.verdict_provenance_crucible import (
+        verify_verdict_ledger_chain,
+    )
+
+    return verify_verdict_ledger_chain(entries)
+
+
+def replay_verdict_provenance_ledger(
+    entries: Sequence[Any],
+    admission_inputs: Sequence[Mapping[str, Any] | bytes | str],
+    evaluator: Callable[[Mapping[str, Any] | bytes | str], ConstitutionalVerdictV1 | Mapping[str, Any]],
+) -> Any:
+    """Verify chain integrity and deterministically replay a verdict provenance ledger."""
+    from smartscript_depot.benchmarks.verdict_provenance_crucible import (
+        replay_verdict_ledger,
+    )
+
+    return replay_verdict_ledger(entries, admission_inputs, evaluator)
