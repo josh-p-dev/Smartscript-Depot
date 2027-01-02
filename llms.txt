@@ -1,6 +1,6 @@
 # SmartScript Depot
 
-> Pure Python 3.11+ standard-library composable 3-gear cognition engine (S0/S1/S2) with zero runtime dependencies, fail-closed capability policy & egress airlock, FIPS 205 SLH-DSA post-quantum signed packs, 16 bundled `depot://library/*` SmartScripts, and a universal stdio MCP server.
+> Pure Python 3.11+ standard-library composable 3-gear cognition engine (S0/S1/S2) with zero runtime dependencies, fail-closed capability policy & egress airlock, FIPS 205 SLH-DSA post-quantum signed packs, 20 bundled `depot://library/*` SmartScripts, and a universal stdio MCP server.
 
 Current release: `v0.37.0` | License: `MITNC-1.0` | Runtime deps: `dependencies = []` (Python >=3.11 stdlib only). Pass `--offline --json` to execute deterministic `$0` local S0 workflows with zero API keys.
 
@@ -14,7 +14,7 @@ Current release: `v0.37.0` | License: `MITNC-1.0` | Runtime deps: `dependencies 
 ## Install (GitHub Release Wheel — Don't Clone)
 
 - [Releases](https://github.com/josh-p-dev/Smartscript-Depot/releases): Download `smartscript_depot-*.whl` and `SHA256SUMS.txt` without cloning: `gh release download --repo josh-p-dev/Smartscript-Depot --pattern "*.whl" --pattern "SHA256SUMS.txt"`, verify SHA-256 (`sha256sum -c SHA256SUMS.txt` or `Get-FileHash`), then run `pip install smartscript_depot-*.whl`.
-- [Direct wheel (v0.37.0)](https://github.com/josh-p-dev/Smartscript-Depot/releases/download/v0.37.0/smartscript_depot-0.37.0-py3-none-any.whl): Pure-Python wheel with all 16 bundled packs included.
+- [Direct wheel (v0.37.0)](https://github.com/josh-p-dev/Smartscript-Depot/releases/download/v0.37.0/smartscript_depot-0.37.0-py3-none-any.whl): Pure-Python wheel with all 20 bundled packs included.
 
 ## Core Architecture
 
@@ -47,18 +47,22 @@ Current release: `v0.37.0` | License: `MITNC-1.0` | Runtime deps: `dependencies 
 - `depot://library/barge-in-turn` — Concise spoken response formatter paired with an async non-cancelling background-job handoff state machine supporting `<50ms` TTS interrupt.
 - `depot://library/ci-failure-triage` — Structured CI log classification, failure signature deduplication, and minimal reproducer command extraction across S0/S1/S2.
 - `depot://library/discussion-triage-and-reply` — Idempotent 3-gear GitHub Discussion triage and fail-closed airlocked reply engine with deterministic `content_sha256` markers.
+- `depot://library/exorcise-audit` — Deterministic offline audit for dead private symbols, monolith LOC drift, duplicate content, and stale temporary repository artifacts.
 - `depot://library/idea-distiller` — Transforms raw notes into a verbatim archive plus atomic concept nodes, tags, entities, and `[[wikilinks]]`.
 - `depot://library/intent-router` — S0 input normalization plus calibrated S1 (`<180ms`) intent classification across pluggable app skills with S2 escalation.
 - `depot://library/living-issue-auditor` — 3-gear anti-hollowing and anti-slop rubric auditor for living GitHub issues across S0 checks, S1 cyclic rubric gating, and S2 remediation.
 - `depot://library/living-issue-author` — 3-gear living-doc spec author for Epics, Issues, and Sub-Issues with fail-closed airlock scrubbing and grounded repo citations.
 - `depot://library/living-issue-context-packer` — Hierarchical 3-gear context packer performing role × level × relevance-filtered progressive disclosure with digest deduplication.
 - `depot://library/living-issue-memory-sync` — Idempotent 3-gear decision-log and memory patch engine for living GitHub issues with PR/SHA/file receipt extraction.
+- `depot://library/plan-roadmap` — Deterministic offline roadmap and epic decomposition checker validating file-ownership disjointness, dependency acyclicity, and parallel waves.
 - `depot://library/public-hygiene-scrubber` — Fail-closed detection and redaction check for secrets, API tokens, private keys, and machine-local host paths before public egress.
 - `depot://library/release-asset-verifier` — Deterministic integrity verification for release wheel, sdist, and `SHA256SUMS` manifests before publishing or installing artifacts.
 - `depot://library/rich-feedback-synthesis` — 3-gear feedback synthesizer enforcing anti-sparsity gating, capability outcome breakdowns, and Bucket-A airlock redaction.
 - `depot://library/role-evolver` — 3-gear specialist role minting, evolution, and autophagy SmartScript with fail-closed Immutable Kernel guard and ceiling validation.
+- `depot://library/security-hygiene` — Deterministic offline supply-chain, dangerous-code-pattern, secret, and public-hygiene verification with fail-closed redaction.
 - `depot://library/selective-context-router` — Deterministic 3-gear router filtering living-issue memory and role cards scoped to `(role_id, task_family, touched_globs)` within a character budget.
 - `depot://library/taste-profiler` — Ingests canonical `StreamingEventV1` records (with Spotify export adapter) into an evolving temporal taste and context profile.
+- `depot://library/update-hygiene` — Deterministic offline verification of dependency pinning, duplicate packages, SemVer validity, version drift across manifests, and changelog alignment.
 - `depot://library/voice-io` — Pluggable local-first S0 audio interface contracts (`WakeWordDetector`, `VadSegmenter`, `SttBackend`, `TtsBackend`, `VoiceSessionPipeline`).
 
 ## Security & Post-Quantum Guarantees
@@ -70,7 +74,7 @@ Current release: `v0.37.0` | License: `MITNC-1.0` | Runtime deps: `dependencies 
 
 ## Documentation
 
-- [README.md](README.md): Human and agent overview, 1-click Copy onboarding prompt, wheel install, quickstarts, and all 16 library packs.
+- [README.md](README.md): Human and agent overview, 1-click Copy onboarding prompt, wheel install, quickstarts, and all 20 library packs.
 - [docs/PHILOSOPHY.md](docs/PHILOSOPHY.md): System 0/1/2 separation, ARMOR anti-flattening, and Self-Applying Constitutions.
 - [docs/ARCHITECTURE_V030.md](docs/ARCHITECTURE_V030.md): Core runtime, static verifier, async stream engine, and bridge architecture.
 - [docs/EXTENDING.md](docs/EXTENDING.md): Authoring custom SmartScripts, `entry_points` registration, and Fractal Algebra `v2.1`.

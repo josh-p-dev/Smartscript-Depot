@@ -134,7 +134,7 @@ def test_llms_txt_structure_commands_and_guarantees() -> None:
 
 def test_readme_and_llms_txt_index_all_bundled_library_packs() -> None:
     pack_uris = _discover_library_pack_uris()
-    assert len(pack_uris) == 16, f"Expected 16 bundled library packs, found {len(pack_uris)}"
+    assert len(pack_uris) >= 20, f"Expected at least 20 bundled library packs, found {len(pack_uris)}"
 
     readme_text = README_PATH.read_text(encoding="utf-8")
     llms_text = LLMS_TXT_PATH.read_text(encoding="utf-8")
