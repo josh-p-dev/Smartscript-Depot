@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
 
 from smartscript_depot.core.dag import DagValidationError
 from smartscript_depot.core.dependency_resolver import (
@@ -465,6 +469,93 @@ def verify_compatibility_matrix(
     return report
 
 
+def _canonical_json_sha384(payload: Mapping[str, Any]) -> str:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha384(canonical).hexdigest()
+
+
+def _load_manifest_specs(
+    manifest_path: Path,
+    *,
+    verify_digest: bool = True,
+) -> tuple[list[PackCompatSpec], str]:
+    raw_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(raw_data, dict):
+        msg = f"Compatibility manifest must be a JSON object: {manifest_path.name}"
+        raise TypeError(msg)
+
+    recorded_digest = raw_data.get("sha384")
+    payload_without_digest = {k: v for k, v in raw_data.items() if k != "sha384"}
+    computed_digest = _canonical_json_sha384(payload_without_digest)
+    if verify_digest:
+        if not isinstance(recorded_digest, str) or not recorded_digest:
+            msg = f"Missing SHA-384 digest in compatibility manifest: {manifest_path.name}"
+            raise ValueError(msg)
+        if recorded_digest != computed_digest:
+            msg = f"SHA-384 verification failed for compatibility manifest: {manifest_path.name}"
+            raise ValueError(msg)
+
+    raw_packs = raw_data.get("packs")
+    if not isinstance(raw_packs, list):
+        msg = f"Manifest 'packs' must be a list: {manifest_path.name}"
+        raise TypeError(msg)
+
+    default_org = str(raw_data.get("org", "")).strip()
+    specs: list[PackCompatSpec] = []
+    for entry in raw_packs:
+        if not isinstance(entry, dict):
+            msg = f"Manifest pack entry must be an object: {manifest_path.name}"
+            raise TypeError(msg)
+        raw_deps = entry.get("dependencies", {})
+        if not isinstance(raw_deps, dict):
+            msg = f"Manifest pack dependencies must be an object: {manifest_path.name}"
+            raise TypeError(msg)
+        specs.append(
+            PackCompatSpec(
+                org=str(entry.get("org", default_org)),
+                name=str(entry.get("name", "")),
+                version=str(entry.get("version", "")),
+                requires_python=str(entry.get("requires_python", ">=3.11")),
+                dependencies={str(k): str(v) for k, v in raw_deps.items()},
+            )
+        )
+    return specs, computed_digest
+
+
+def verify_compatibility_matrix_from_disk(
+    manifest_target: Path | str,
+    target_runtimes: Sequence[tuple[int, int]] = ((3, 11), (3, 12), (3, 13)),
+    *,
+    min_python_floor: tuple[int, int] = (3, 11),
+    strict: bool = False,
+    verify_digest: bool = True,
+) -> CompatMatrixReport:
+    """Load compatibility manifest JSON file(s) from disk and verify the matrix."""
+    target_path = Path(manifest_target)
+    if target_path.is_dir():
+        manifest_files = sorted(path for path in target_path.glob("*.json") if path.is_file())
+        if not manifest_files:
+            msg = f"No compatibility manifest JSON files found in directory: {target_path.name}"
+            raise ValueError(msg)
+    elif target_path.is_file():
+        manifest_files = [target_path]
+    else:
+        msg = f"Compatibility manifest path does not exist: {target_path.name}"
+        raise FileNotFoundError(msg)
+
+    specs: list[PackCompatSpec] = []
+    for manifest_file in manifest_files:
+        file_specs, _ = _load_manifest_specs(manifest_file, verify_digest=verify_digest)
+        specs.extend(file_specs)
+
+    return verify_compatibility_matrix(
+        specs,
+        target_runtimes=target_runtimes,
+        min_python_floor=min_python_floor,
+        strict=strict,
+    )
+
+
 __all__ = [
     "CompatMatrixError",
     "CompatMatrixReport",
@@ -472,4 +563,5 @@ __all__ = [
     "PackCompatSpec",
     "pack_compat_spec_from_pack_spec",
     "verify_compatibility_matrix",
+    "verify_compatibility_matrix_from_disk",
 ]
