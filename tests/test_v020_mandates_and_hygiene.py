@@ -97,9 +97,9 @@ def test_no_fractalpus_runtime_imports_in_src() -> None:
 
 
 def test_version_is_0_7_0() -> None:
-    assert smartscript_depot.__version__ == "0.28.0"
+    assert smartscript_depot.__version__ == "0.29.0"
     pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.28.0"' in pyproject_text
+    assert 'version = "0.29.0"' in pyproject_text
 
 
 def test_philosophy_and_extending_document_abilities_and_providers() -> None:
