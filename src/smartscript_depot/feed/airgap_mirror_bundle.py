@@ -85,6 +85,9 @@ def _sha384_hex(data: bytes) -> str:
     return hashlib.sha384(data).hexdigest()
 
 
+sha384_hex = _sha384_hex
+
+
 def _resolve_depot_version(depot_version: str | None) -> str:
     if depot_version is not None:
         return depot_version
@@ -110,6 +113,9 @@ def _validate_member_path(raw_path: Any) -> str | None:
     if ":" in parts[0]:
         return "must not contain a drive prefix"
     return None
+
+
+validate_member_path = _validate_member_path
 
 
 def _add_member(
@@ -219,6 +225,9 @@ def _write_deterministic_tar_gz(entries: Sequence[tuple[str, bytes]]) -> bytes:
             info.type = tarfile.REGTYPE
             tf.addfile(info, io.BytesIO(data))
     return raw_buf.getvalue()
+
+
+write_deterministic_tar_gz = _write_deterministic_tar_gz
 
 
 def export_airgap_mirror_bundle(
