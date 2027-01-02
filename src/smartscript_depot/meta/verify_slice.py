@@ -318,6 +318,48 @@ def verify_slice(
     status = "ok" if (all_files_passed and all_commands_passed) else "error"
     total_ms = (time.perf_counter() - t_total_start) * 1000.0
 
+    remediation_diagnostics: list[dict[str, Any]] = []
+    remediation_text = ""
+    if status == "error":
+        from smartscript_depot.verification.remediation_diagnostics import (
+            diagnose_verification_failure,
+            format_diagnostic_text,
+        )
+
+        for item in file_results:
+            if not item["passed"]:
+                target = str(item.get("path") or "")
+                errors = item.get("errors") or []
+                if errors:
+                    for err in errors:
+                        remediation_diagnostics.append(
+                            diagnose_verification_failure(err, target_path=target)
+                        )
+                else:
+                    remediation_diagnostics.append(
+                        diagnose_verification_failure(
+                            "verification failed",
+                            target_path=target,
+                        )
+                    )
+        for cmd in command_receipts:
+            if not cmd["passed"]:
+                targets = cmd.get("targets") or []
+                target = str(targets[0]) if targets else None
+                cmd_detail = (
+                    str(cmd.get("stderr_tail") or "").strip()
+                    or str(cmd.get("stdout_tail") or "").strip()
+                    or f"{cmd.get('command', 'command')} exited with code {cmd.get('exit_code')}"
+                )
+                remediation_diagnostics.append(
+                    diagnose_verification_failure(
+                        cmd_detail,
+                        target_path=target,
+                        field="command_receipts",
+                    )
+                )
+        remediation_text = format_diagnostic_text(remediation_diagnostics)
+
     outputs: dict[str, Any] = {
         "checks_requested": list(checks),
         "target_count": len(file_results),
@@ -325,6 +367,8 @@ def verify_slice(
         "failed_count": sum(1 for item in file_results if not item["passed"]),
         "file_results": file_results,
         "command_receipts": command_receipts,
+        "remediation_diagnostics": remediation_diagnostics,
+        "remediation_text": remediation_text,
     }
 
     return build_signed_do_receipt(
