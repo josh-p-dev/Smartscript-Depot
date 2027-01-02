@@ -13,6 +13,7 @@ import hmac
 import io
 import re
 import tarfile
+import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -29,6 +30,9 @@ __all__ = [
 _GZIP_MAGIC = b"\x1f\x8b"
 _UTF8_BOM = b"\xef\xbb\xbf"
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_WINDOWS_RESERVED_NAME_RE = re.compile(
+    r"^(?:CON|PRN|AUX|NUL|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3])$"
+)
 _DEFAULT_FILE_MODE = 0o644
 _GZIP_COMPRESSLEVEL = 9
 
@@ -115,6 +119,26 @@ def _decompress_if_gzip(raw_bytes: bytes) -> tuple[bytes | None, str | None]:
     return raw_bytes, None
 
 
+def _check_windows_reserved_names(name: str, trimmed: str) -> list[DeterminismViolation]:
+    violations: list[DeterminismViolation] = []
+    for segment in re.split(r"[/\\]", trimmed):
+        if not segment or segment in {".", ".."}:
+            continue
+        stem = segment.split(":", 1)[0].split(".", 1)[0].rstrip(" .").upper()
+        if _WINDOWS_RESERVED_NAME_RE.match(stem):
+            violations.append(
+                DeterminismViolation(
+                    code="WINDOWS_RESERVED_NAME",
+                    member_path=name,
+                    message=(
+                        f"Member path segment {segment!r} uses a Windows reserved "
+                        "device name."
+                    ),
+                )
+            )
+    return violations
+
+
 def _check_member_path(name: str, *, is_dir: bool) -> list[DeterminismViolation]:
     violations: list[DeterminismViolation] = []
     if "\\" in name:
@@ -152,7 +176,106 @@ def _check_member_path(name: str, *, is_dir: bool) -> list[DeterminismViolation]
                 message="Member path contains traversal or empty segment.",
             )
         )
+    violations.extend(_check_windows_reserved_names(name, trimmed))
     return violations
+
+
+def _check_case_collision(
+    name: str,
+    *,
+    is_dir: bool,
+    seen_case_names: dict[str, str],
+    seen_case_dirs: dict[str, str],
+) -> DeterminismViolation | None:
+    trimmed = name[:-1] if is_dir and name.endswith("/") else name
+    norm_path = unicodedata.normalize("NFC", trimmed.replace("\\", "/"))
+    case_key = norm_path.casefold()
+    existing = seen_case_names.get(case_key)
+    collision: DeterminismViolation | None = None
+    if existing is not None and existing != name:
+        collision = DeterminismViolation(
+            code="CASE_COLLISION",
+            member_path=name,
+            message=f"Member path collides under case-folding with {existing!r}.",
+        )
+    elif existing is None:
+        seen_case_names[case_key] = name
+
+    parts = [part for part in norm_path.split("/") if part and part not in {".", ".."}]
+    dir_parts = parts if is_dir else parts[:-1]
+    for idx in range(1, len(dir_parts) + 1):
+        prefix = "/".join(dir_parts[:idx])
+        prefix_key = prefix.casefold()
+        existing_dir = seen_case_dirs.get(prefix_key)
+        if existing_dir is None:
+            seen_case_dirs[prefix_key] = prefix
+        elif existing_dir != prefix and collision is None:
+            collision = DeterminismViolation(
+                code="CASE_COLLISION",
+                member_path=name,
+                message=(
+                    f"Directory prefix {prefix!r} collides under case-folding with "
+                    f"{existing_dir!r}."
+                ),
+            )
+    return collision
+
+
+def _resolve_relative_segments(
+    start: list[str],
+    rel_path: str,
+) -> list[str] | None:
+    resolved = list(start)
+    for seg in rel_path.split("/"):
+        if seg in {"", "."}:
+            continue
+        if seg == "..":
+            if not resolved:
+                return None
+            resolved.pop()
+        else:
+            resolved.append(seg)
+    return resolved
+
+
+def _check_link_escape(member: tarfile.TarInfo) -> DeterminismViolation | None:
+    if not (member.issym() or member.islnk()):
+        return None
+    target = member.linkname
+    if "\x00" in target:
+        return DeterminismViolation(
+            code="LINK_ESCAPE",
+            member_path=member.name,
+            message="Link target contains null byte.",
+        )
+    norm_target = target.replace("\\", "/")
+    if norm_target.startswith("/") or _WINDOWS_DRIVE_RE.match(target):
+        return DeterminismViolation(
+            code="LINK_ESCAPE",
+            member_path=member.name,
+            message=f"Link target {target!r} escapes archive root via absolute path.",
+        )
+
+    base: list[str] = []
+    if member.issym():
+        norm_name = member.name.replace("\\", "/").rstrip("/")
+        parent = "/".join(norm_name.split("/")[:-1])
+        resolved_base = _resolve_relative_segments([], parent)
+        if resolved_base is None:
+            return DeterminismViolation(
+                code="LINK_ESCAPE",
+                member_path=member.name,
+                message="Symlink path itself escapes archive root.",
+            )
+        base = resolved_base
+
+    if _resolve_relative_segments(base, norm_target) is None:
+        return DeterminismViolation(
+            code="LINK_ESCAPE",
+            member_path=member.name,
+            message=f"Link target {target!r} resolves outside archive root.",
+        )
+    return None
 
 
 def _check_member_metadata(member: tarfile.TarInfo) -> list[DeterminismViolation]:
@@ -235,6 +358,8 @@ def _inspect_tar_bytes(
     violations: list[DeterminismViolation] = []
     bom_violations: list[str] = []
     seen_names: set[str] = set()
+    seen_case_names: dict[str, str] = {}
+    seen_case_dirs: dict[str, str] = {}
     prev_name: str | None = None
     member_count = 0
 
@@ -244,6 +369,14 @@ def _inspect_tar_bytes(
                 member_count += 1
                 name = member.name
                 violations.extend(_check_member_path(name, is_dir=member.isdir()))
+                case_violation = _check_case_collision(
+                    name,
+                    is_dir=member.isdir(),
+                    seen_case_names=seen_case_names,
+                    seen_case_dirs=seen_case_dirs,
+                )
+                if case_violation is not None:
+                    violations.append(case_violation)
                 if name in seen_names:
                     violations.append(
                         DeterminismViolation(
@@ -265,6 +398,9 @@ def _inspect_tar_bytes(
                     prev_name = name
 
                 violations.extend(_check_member_metadata(member))
+                link_violation = _check_link_escape(member)
+                if link_violation is not None:
+                    violations.append(link_violation)
                 if not (member.isfile() or member.isdir()):
                     violations.append(
                         DeterminismViolation(
