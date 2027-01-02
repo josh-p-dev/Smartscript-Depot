@@ -12,13 +12,19 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from smartscript_depot.bridge._cli_shared import (
+    add_common_cli_args,
+    emit_error,
+    emit_json_or_text,
+    extract_compat_spec,
+    normalize_argv,
+    utc_now_iso,
+)
 from smartscript_depot.bridge.plan_cli import (
     TRUST_STATUS_INVALID_SIGNATURE,
     TRUST_STATUS_REVOKED,
@@ -106,10 +112,6 @@ class _PackSnapshot:
     compat: PackCompatSpec
     effects: tuple[str, ...]
     abilities: tuple[str, ...]
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
 def _load_explicit_revocations(revocation_log_path: str | Path | None) -> tuple[set[str], set[str]]:
@@ -234,44 +236,6 @@ def _collect_abilities(manifest: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(sorted(items))
 
 
-def _extract_compat_spec(manifest: Mapping[str, Any], fallback_name: str) -> PackCompatSpec:
-    raw_id = str(manifest.get("id") or manifest.get("name") or fallback_name).strip()
-    if "/" in raw_id:
-        org, name = raw_id.split("/", 1)
-    else:
-        org, name = "default", raw_id
-    version = str(manifest.get("version") or "0.0.0").strip()
-    requires_python = str(manifest.get("requires_python") or ">=3.11").strip()
-
-    deps: dict[str, str] = {}
-    raw_deps = manifest.get("dependencies")
-    if isinstance(raw_deps, Mapping):
-        for k, v in raw_deps.items():
-            if str(k).strip():
-                deps[str(k).strip()] = str(v).strip()
-    for field in ("extends", "uses"):
-        raw_refs = manifest.get(field)
-        refs: list[str] = []
-        if isinstance(raw_refs, str) and raw_refs.strip():
-            refs = [raw_refs.strip()]
-        elif isinstance(raw_refs, list):
-            refs = [str(item).strip() for item in raw_refs if str(item).strip()]
-        for ref in refs:
-            if "@" in ref:
-                ref_name, ref_ver = ref.split("@", 1)
-                deps.setdefault(ref_name.strip(), ref_ver.strip())
-            else:
-                deps.setdefault(ref, "*")
-
-    return PackCompatSpec(
-        org=org.strip() or "default",
-        name=name.strip() or fallback_name,
-        version=version,
-        requires_python=requires_python,
-        dependencies=deps,
-    )
-
-
 def _snapshot_pack(
     target: str,
     *,
@@ -313,23 +277,15 @@ def _snapshot_pack(
     merged_raw = _resolve_raw_metadata(pack_path, registry)
     plan_manifest = manifest.to_dict()
     for field in (
-        "uri",
-        "description",
-        "input_schema",
-        "output_schema",
-        "abilities",
-        "capabilities",
-        "effect_row",
-        "effects",
-        "requires_python",
-        "dependencies",
+        "uri", "description", "input_schema", "output_schema", "abilities",
+        "capabilities", "effect_row", "effects", "requires_python", "dependencies",
     ):
         if field in merged_raw and merged_raw[field] is not None:
             plan_manifest[field] = merged_raw[field]
 
     effects = _collect_effects(plan_manifest, ordered_steps)
     abilities = _collect_abilities(plan_manifest)
-    compat = _extract_compat_spec(plan_manifest, pack_path.stem)
+    compat = extract_compat_spec(plan_manifest, pack_path.stem)
 
     return _PackSnapshot(
         target=target,
@@ -432,24 +388,12 @@ def _diff_inputs(
         if in_new and not in_old:
             if new_inputs[name].get("required"):
                 added_required.append(name)
-                breaking_changes.append(
-                    {
-                        "kind": "input_required_added",
-                        "field": f"input_schema.{name}",
-                        "reason": f"Added new required input '{name}'.",
-                    }
-                )
+                breaking_changes.append({"kind": "input_required_added", "field": f"input_schema.{name}", "reason": f"Added new required input '{name}'."})
             else:
                 added_optional.append(name)
         elif in_old and not in_new:
             removed_inputs.append(name)
-            breaking_changes.append(
-                {
-                    "kind": "input_removed",
-                    "field": f"input_schema.{name}",
-                    "reason": f"Removed input '{name}'.",
-                }
-            )
+            breaking_changes.append({"kind": "input_removed", "field": f"input_schema.{name}", "reason": f"Removed input '{name}'."})
         else:
             old_req = bool(old_inputs[name].get("required"))
             new_req = bool(new_inputs[name].get("required"))
@@ -671,7 +615,7 @@ def diff_packs(
 
     return {
         "schema_version": DIFF_SCHEMA_VERSION,
-        "generated_at_utc": _utc_now_iso(),
+        "generated_at_utc": utc_now_iso(),
         "verdict": verdict,
         "pack_a": {
             "target": snap_a.target,
@@ -743,18 +687,6 @@ def format_diff_report(report: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _normalize_argv(argv: Sequence[str] | None) -> list[str]:
-    """Allow both ``diff <pack_a> <pack_b>`` and direct ``<pack_a> <pack_b>`` invocations."""
-    raw = list(sys.argv[1:] if argv is None else argv)
-    for idx, token in enumerate(raw):
-        if token.startswith("-"):
-            continue
-        if token == "diff":
-            return [*raw[:idx], *raw[idx + 1 :]]
-        break
-    return raw
-
-
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="smartscript-depot-diff",
@@ -762,54 +694,19 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("pack_a", help="Baseline pack URI or manifest path.")
     parser.add_argument("pack_b", help="Target pack URI or manifest path.")
-    parser.add_argument("--json", action="store_true", help="Emit deterministic JSON report.")
-    parser.add_argument(
-        "--trust-store",
-        default=None,
-        help="Optional trust_cli JSON trust store file.",
-    )
-    parser.add_argument(
-        "--trust-store-dir",
-        default=None,
-        help="Optional directory containing pinned *.pk.json FIPS 205 public keys.",
-    )
-    parser.add_argument(
-        "--revocation-log",
-        default=None,
-        help="Optional SHA-384 revocation log JSON file.",
-    )
-    parser.add_argument(
-        "--registry-root",
-        action="append",
-        default=None,
-        help="Register an additional filesystem root as namespace=dir (repeatable).",
-    )
-    parser.add_argument(
-        "--fail-on-escalation",
-        action="store_true",
-        help="Exit non-zero when target pack introduces a privilege escalation.",
-    )
-    parser.add_argument(
-        "--fail-on-breaking",
-        action="store_true",
-        help="Exit non-zero when target pack introduces a breaking schema or compatibility change.",
-    )
+    add_common_cli_args(parser, registry_root=True, json_help="Emit deterministic JSON report.")
+    parser.add_argument("--trust-store", default=None, help="Optional trust_cli JSON trust store file.")
+    parser.add_argument("--trust-store-dir", default=None, help="Optional directory containing pinned *.pk.json FIPS 205 public keys.")
+    parser.add_argument("--revocation-log", default=None, help="Optional SHA-384 revocation log JSON file.")
+    parser.add_argument("--fail-on-escalation", action="store_true", help="Exit non-zero when target pack introduces a privilege escalation.")
+    parser.add_argument("--fail-on-breaking", action="store_true", help="Exit non-zero when target pack introduces a breaking schema or compatibility change.")
     return parser
-
-
-def _emit_error(error_code: str, message: str, *, as_json: bool) -> int:
-    if as_json:
-        payload = {"ok": False, "error_code": error_code, "error": message}
-        print(json.dumps(payload, sort_keys=True, ensure_ascii=True), file=sys.stderr)
-    else:
-        print(f"ERROR [{error_code}]: {message}", file=sys.stderr)
-    return 1
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point for the standalone SmartScript pack diff CLI."""
     parser = _build_parser()
-    args = parser.parse_args(_normalize_argv(argv))
+    args = parser.parse_args(normalize_argv(argv, "diff"))
     as_json = bool(args.json)
 
     try:
@@ -822,18 +719,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             registry_roots=args.registry_root,
         )
     except EntryPointAirlockError as exc:
-        return _emit_error("entry_point_airlock", str(exc), as_json=as_json)
+        return emit_error("entry_point_airlock", str(exc), as_json=as_json)
     except PackNotFoundError as exc:
-        return _emit_error("pack_not_found", str(exc), as_json=as_json)
+        return emit_error("pack_not_found", str(exc), as_json=as_json)
     except (PackTrustError, TrustStoreError) as exc:
-        return _emit_error("trust_error", str(exc), as_json=as_json)
+        return emit_error("trust_error", str(exc), as_json=as_json)
     except (DagValidationError, ValueError, FileNotFoundError, OSError) as exc:
-        return _emit_error("diff_error", str(exc), as_json=as_json)
+        return emit_error("diff_error", str(exc), as_json=as_json)
 
-    if as_json:
-        print(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=True))
-    else:
-        print(format_diff_report(report))
+    emit_json_or_text(report, as_json=as_json, plain_formatter=format_diff_report)
 
     if report["trust_delta"]["blocked"]:
         return 1

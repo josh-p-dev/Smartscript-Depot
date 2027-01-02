@@ -18,14 +18,22 @@ import argparse
 import hashlib
 import json
 import re
-import sys
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from smartscript_depot.bridge._cli_shared import (
+    add_common_cli_args,
+    build_registry,
+    emit_error,
+    emit_json_or_text,
+    has_traversal_segments,
+    is_skipped_json,
+    normalize_argv,
+    utc_now_iso,
+)
 from smartscript_depot.core.dag import (
     DagManifest,
     DagValidationError,
@@ -93,53 +101,12 @@ class _GraphState:
     missing_keys: set[tuple[str, str, str]] = field(default_factory=set)
 
 
-def _utc_now_iso() -> str:
-    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
-
-
-def _parse_registry_root(spec: str) -> tuple[str, Path]:
-    if "=" not in spec:
-        msg = f"Invalid --registry-root value {spec!r}; expected namespace=dir"
-        raise ValueError(msg)
-    namespace, raw_dir = spec.split("=", 1)
-    ns = namespace.strip().strip("/")
-    root_dir = raw_dir.strip()
-    if not ns or not root_dir:
-        msg = f"Invalid --registry-root value {spec!r}; expected namespace=dir"
-        raise ValueError(msg)
-    return ns, Path(root_dir)
-
-
-def _build_registry(registry_roots: Sequence[str] | None = None) -> PackRegistry:
-    registry = PackRegistry(
-        include_defaults=True,
-        discover_plugins=False,
-        pqc_strict=False,
-    )
-    for spec in registry_roots or ():
-        namespace, root_dir = _parse_registry_root(spec)
-        registry.register_root(namespace, root_dir)
-    return registry
-
-
-def _has_traversal(raw: str) -> bool:
-    return ".." in raw.replace("\\", "/").split("/")
-
-
-def _is_sidecar_json(path: Path) -> bool:
-    name = path.name.lower()
-    if name == "envelope.json":
-        return True
-    return any(name.endswith(suf) for suf in _SIDECAR_SUFFIXES)
-
-
 def _discover_directory_manifests(directory: Path) -> list[Path]:
-    manifests: list[Path] = []
-    for candidate in sorted(directory.rglob("*.json")):
-        if not candidate.is_file() or _is_sidecar_json(candidate):
-            continue
-        manifests.append(candidate.resolve())
-    return manifests
+    return [
+        candidate.resolve()
+        for candidate in sorted(directory.rglob("*.json"))
+        if candidate.is_file() and not is_skipped_json(candidate)
+    ]
 
 
 def _resolve_root_targets(target: str, registry: PackRegistry) -> list[tuple[str, Path]]:
@@ -219,7 +186,7 @@ def _try_resolve_dependency(
     registry: PackRegistry,
 ) -> tuple[Path | None, str]:
     clean = raw_ref.strip()
-    if _has_traversal(clean):
+    if has_traversal_segments(clean):
         msg = f"ENTRY_POINT_AIRLOCK: path traversal rejected in {kind} reference {raw_ref!r}"
         raise EntryPointAirlockError(msg)
 
@@ -544,7 +511,7 @@ def build_pack_graph(
         msg = "At least one pack URI, manifest path, or directory is required."
         raise ValueError(msg)
 
-    registry = _build_registry(registry_roots=registry_roots)
+    registry = build_registry(registry_roots=registry_roots)
     state = _GraphState(registry=registry, include_steps=include_steps)
     root_ids: list[str] = []
     root_seen: set[str] = set()
@@ -579,7 +546,7 @@ def build_pack_graph(
 
     return {
         "schema_version": GRAPH_SCHEMA_VERSION,
-        "generated_at_utc": _utc_now_iso(),
+        "generated_at_utc": utc_now_iso(),
         "roots": root_ids,
         "nodes": sorted_nodes,
         "edges": sorted_edges,
@@ -730,78 +697,35 @@ def format_mermaid(report: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _normalize_argv(argv: Sequence[str] | None) -> list[str]:
-    """Allow both ``graph <pack>`` and direct ``<pack>`` invocations."""
-    raw = list(sys.argv[1:] if argv is None else argv)
-    for idx, token in enumerate(raw):
-        if token.startswith("-"):
-            continue
-        if token == "graph":
-            return [*raw[:idx], *raw[idx + 1 :]]
-        break
-    return raw
-
-
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="smartscript-depot-graph",
         description="Visualize SmartScript pack dependency DAGs without executing any pack.",
     )
-    parser.add_argument(
-        "targets",
-        nargs="+",
-        help="One or more pack URIs, manifest JSON paths, or pack directories.",
-    )
+    parser.add_argument("targets", nargs="+", help="One or more pack URIs, manifest JSON paths, or pack directories.")
     output_group = parser.add_mutually_exclusive_group()
-    output_group.add_argument(
-        "--json",
-        action="store_true",
-        help="Emit deterministic machine-readable JSON report.",
-    )
-    output_group.add_argument(
-        "--mermaid",
-        action="store_true",
-        help="Emit deterministic Mermaid flowchart TD diagram.",
-    )
-    parser.add_argument(
-        "--include-steps",
-        action="store_true",
-        help="Expand intra-pack step nodes and depends_on edges.",
-    )
-    parser.add_argument(
-        "--fail-on-cycle",
-        action="store_true",
-        help="Exit non-zero when any dependency cycle is detected.",
-    )
-    parser.add_argument(
-        "--registry-root",
-        action="append",
-        default=None,
-        help="Register an additional filesystem root as namespace=dir (repeatable).",
-    )
+    output_group.add_argument("--json", action="store_true", help="Emit deterministic machine-readable JSON report.")
+    output_group.add_argument("--mermaid", action="store_true", help="Emit deterministic Mermaid flowchart TD diagram.")
+    parser.add_argument("--include-steps", action="store_true", help="Expand intra-pack step nodes and depends_on edges.")
+    parser.add_argument("--fail-on-cycle", action="store_true", help="Exit non-zero when any dependency cycle is detected.")
+    add_common_cli_args(parser, registry_root=True, json_flag=False)
     return parser
-
-
-def _emit_error(error_code: str, message: str, *, as_json: bool) -> int:
-    if as_json:
-        payload = {
-            "schema_version": GRAPH_SCHEMA_VERSION,
-            "generated_at_utc": _utc_now_iso(),
-            "ok": False,
-            "error_code": error_code,
-            "error": message,
-        }
-        print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=True), file=sys.stderr)
-    else:
-        print(f"ERROR [{error_code}]: {message}", file=sys.stderr)
-    return 1
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point for the standalone SmartScript pack dependency graph CLI."""
     parser = _build_parser()
-    args = parser.parse_args(_normalize_argv(argv))
+    args = parser.parse_args(normalize_argv(argv, "graph"))
     as_json = bool(args.json)
+
+    def _err(code: str, msg: str) -> int:
+        return emit_error(
+            code,
+            msg,
+            as_json=as_json,
+            extra_fields={"schema_version": GRAPH_SCHEMA_VERSION, "generated_at_utc": utc_now_iso()},
+            indent=2,
+        )
 
     try:
         report = build_pack_graph(
@@ -810,22 +734,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             include_steps=bool(args.include_steps),
         )
     except EntryPointAirlockError as exc:
-        return _emit_error("entry_point_airlock", str(exc), as_json=as_json)
+        return _err("entry_point_airlock", str(exc))
     except PackNotFoundError as exc:
-        return _emit_error("pack_not_found", str(exc), as_json=as_json)
+        return _err("pack_not_found", str(exc))
     except (DagValidationError, ValueError, FileNotFoundError, OSError, json.JSONDecodeError) as exc:
-        return _emit_error("graph_error", str(exc), as_json=as_json)
+        return _err("graph_error", str(exc))
 
-    if as_json:
-        print(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=True))
-    elif args.mermaid:
-        print(format_mermaid(report))
-    else:
-        print(format_ascii_tree(report))
-
-    if args.fail_on_cycle and report["has_cycles"]:
-        return 1
-    return 0
+    formatter = format_mermaid if args.mermaid else format_ascii_tree
+    emit_json_or_text(report, as_json=as_json, plain_formatter=formatter)
+    return 1 if (args.fail_on_cycle and report["has_cycles"]) else 0
 
 
 if __name__ == "__main__":

@@ -17,16 +17,26 @@ from __future__ import annotations
 import argparse
 import base64
 import copy
-import hashlib
 import json
 import random
-import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from smartscript_depot.bridge._cli_shared import (
+    add_common_cli_args,
+    emit_error,
+    emit_json_or_text,
+    find_envelope_sidecar,
+    locate_manifest_in_dir,
+    normalize_argv,
+    parse_manifest_json,
+    parse_registry_root,
+    positive_int,
+    sha384_canonical_json,
+    utc_now_iso,
+)
 from smartscript_depot.constitution.kernel import detect_prompt_injection
 from smartscript_depot.core.dag import (
     DagManifest,
@@ -77,65 +87,6 @@ __all__ = [
 ]
 
 
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")  # noqa: UP017
-
-
-def _canonical_json_bytes(payload: Mapping[str, Any]) -> bytes:
-    return json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-    ).encode("ascii")
-
-
-def _sha384_hex(data: bytes) -> str:
-    return hashlib.sha384(data).hexdigest()
-
-
-def _parse_registry_root(raw: str) -> tuple[str, Path]:
-    if "=" not in raw:
-        msg = f"Invalid --registry-root value {raw!r}; expected namespace=dir"
-        raise ValueError(msg)
-    namespace, raw_dir = raw.split("=", 1)
-    ns = namespace.strip()
-    dir_str = raw_dir.strip()
-    if not ns or not dir_str:
-        msg = f"Invalid --registry-root value {raw!r}; expected non-empty namespace=dir"
-        raise ValueError(msg)
-    return ns, Path(dir_str)
-
-
-def _positive_int(raw: str, flag_name: str) -> int:
-    try:
-        value = int(raw)
-    except ValueError as exc:
-        msg = f"{flag_name} must be a positive integer, got {raw!r}"
-        raise ValueError(msg) from exc
-    if value <= 0:
-        msg = f"{flag_name} must be a positive integer, got {value}"
-        raise ValueError(msg)
-    return value
-
-
-def _is_envelope_sidecar(path: Path) -> bool:
-    name = path.name.lower()
-    return name == "envelope.json" or name.endswith(_ENVELOPE_SIDECAR_SUFFIXES)
-
-
-def _find_envelope_sidecar(path: Path) -> Path | None:
-    candidates: list[Path] = []
-    for suffix in _ENVELOPE_SIDECAR_SUFFIXES:
-        candidates.append(path.with_suffix(path.suffix + suffix))
-        candidates.append(path.with_suffix(suffix))
-    candidates.append(path.parent / "envelope.json")
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    return None
-
-
 def _resolve_pack_airlocked(
     pack_ref: str,
     *,
@@ -152,48 +103,21 @@ def _resolve_pack_airlocked(
     if not raw.startswith("depot://"):
         candidate = Path(raw)
         if candidate.is_dir():
-            manifest_path = _locate_manifest_in_dir(candidate)
+            manifest_path = locate_manifest_in_dir(candidate)
+            if manifest_path is None:
+                msg = f"No SmartScript JSON manifest found in directory '{candidate.name}'."
+                raise PackNotFoundError(msg)
             validated = validate_entry_point_path(manifest_path, pack_root=candidate)
             raw_bytes = validated.read_bytes()
-            parsed = _parse_manifest_json(raw_bytes, validated.name)
+            parsed = parse_manifest_json(raw_bytes, validated.name)
             return validated, candidate.resolve(), parsed, raw_bytes
 
     resolved = registry.resolve_uri(raw)
     registry._airlock_resolved_path(raw, resolved)
     validate_entry_point_path(resolved, pack_root=resolved.parent)
     raw_bytes = resolved.read_bytes()
-    parsed = _parse_manifest_json(raw_bytes, resolved.name)
+    parsed = parse_manifest_json(raw_bytes, resolved.name)
     return resolved, resolved.parent.resolve(), parsed, raw_bytes
-
-
-def _locate_manifest_in_dir(target: Path) -> Path:
-    smartscript_manifests = sorted(
-        p for p in target.glob("*.smartscript.json") if p.is_file() and not _is_envelope_sidecar(p)
-    )
-    if smartscript_manifests:
-        return smartscript_manifests[0]
-    explicit = target / "manifest.json"
-    if explicit.is_file():
-        return explicit
-    json_candidates = sorted(
-        p for p in target.glob("*.json") if p.is_file() and not _is_envelope_sidecar(p)
-    )
-    if json_candidates:
-        return json_candidates[0]
-    msg = f"No SmartScript JSON manifest found in directory '{target.name}'."
-    raise PackNotFoundError(msg)
-
-
-def _parse_manifest_json(raw_bytes: bytes, label: str) -> dict[str, Any]:
-    try:
-        parsed = json.loads(raw_bytes.decode("utf-8-sig"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        msg = f"Invalid JSON in pack manifest '{label}': {exc}"
-        raise ValueError(msg) from exc
-    if not isinstance(parsed, dict):
-        msg = f"Pack manifest '{label}' must be a JSON object."
-        raise TypeError(msg)
-    return parsed
 
 
 def _validate_boundary_inputs(
@@ -460,7 +384,7 @@ def _load_or_mint_envelope(
     """Return ``(payload_bytes, envelope, public_key, is_ephemeral)``."""
     if public_key_path is not None:
         pk_bytes, _pk_key_id, _pk_alg = load_public_key(public_key_path)
-        sidecar = _find_envelope_sidecar(manifest_path)
+        sidecar = find_envelope_sidecar(manifest_path)
         if sidecar is not None:
             env_data = json.loads(sidecar.read_text(encoding="utf-8-sig"))
             return raw_bytes, PackEnvelopeV2.from_dict(env_data), pk_bytes, False
@@ -749,14 +673,14 @@ def run_fuzz_audit(
         "schema_fuzz": schema_fuzz,
         "pqc_tamper_fuzz": pqc_tamper_fuzz,
     }
-    report_digest = _sha384_hex(_canonical_json_bytes(deterministic_body))
+    report_digest = sha384_canonical_json(deterministic_body)
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
     return {
         **deterministic_body,
         "report_digest_sha384": report_digest,
         "elapsed_ms": elapsed_ms,
-        "fuzzed_at_utc": _utc_now_iso(),
+        "fuzzed_at_utc": utc_now_iso(),
     }
 
 
@@ -790,67 +714,28 @@ def _format_plain(report: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _emit_error(error_code: str, message: str, *, as_json: bool) -> int:
-    if as_json:
-        payload = {"ok": False, "error_code": error_code, "error": message}
-        print(json.dumps(payload, sort_keys=True, ensure_ascii=True), file=sys.stderr)
-    else:
-        print(f"ERROR [{error_code}]: {message}", file=sys.stderr)
-    return 1
-
-
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="smartscript-depot-fuzz",
         description="Run live fail-closed pack schema and FIPS 205 SLH-DSA tamper fuzzing.",
     )
-    parser.add_argument(
-        "pack",
-        help="Pack manifest path, pack directory, or depot:// URI to fuzz.",
-    )
-    parser.add_argument(
-        "--registry-root",
-        action="append",
-        default=None,
-        help="Additional PackRegistry root as namespace=dir (repeatable).",
-    )
-    parser.add_argument(
-        "--seed",
-        type=int,
-        default=DEFAULT_SEED,
-        help=f"Deterministic PRNG seed (default: {DEFAULT_SEED}).",
-    )
-    parser.add_argument(
-        "--cases",
-        default=str(DEFAULT_CASES),
-        help=f"Number of seeded fuzz cases per suite (default: {DEFAULT_CASES}).",
-    )
-    parser.add_argument(
-        "--public-key",
-        default=None,
-        help="Optional external FIPS 205 public key JSON file for pre-signed envelopes.",
-    )
-    parser.add_argument(
-        "--json",
-        action="store_true",
-        help="Emit deterministic machine-readable JSON output.",
-    )
+    parser.add_argument("pack", help="Pack manifest path, pack directory, or depot:// URI to fuzz.")
+    add_common_cli_args(parser, registry_root=True)
+    parser.add_argument("--seed", type=int, default=DEFAULT_SEED, help=f"Deterministic PRNG seed (default: {DEFAULT_SEED}).")
+    parser.add_argument("--cases", default=str(DEFAULT_CASES), help=f"Number of seeded fuzz cases per suite (default: {DEFAULT_CASES}).")
+    parser.add_argument("--public-key", default=None, help="Optional external FIPS 205 public key JSON file for pre-signed envelopes.")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point for the standalone fail-closed pack schema & FIPS 205 tamper fuzzer CLI."""
-    raw_argv = list(sys.argv[1:] if argv is None else argv)
-    if raw_argv and raw_argv[0] == "fuzz":
-        raw_argv = raw_argv[1:]
-
     parser = _build_parser()
-    args = parser.parse_args(raw_argv)
+    args = parser.parse_args(normalize_argv(argv, "fuzz"))
     as_json = bool(args.json)
 
     try:
-        cases = _positive_int(args.cases, "--cases")
-        reg_roots = [_parse_registry_root(r) for r in (args.registry_root or ())]
+        cases = positive_int(args.cases, "--cases")
+        reg_roots = [parse_registry_root(r) for r in (args.registry_root or ())]
         pk_path = Path(args.public_key) if args.public_key else None
         report = run_fuzz_audit(
             args.pack,
@@ -866,13 +751,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         TypeError,
         OSError,
     ) as exc:
-        return _emit_error("fuzz_error", str(exc), as_json=as_json)
+        return emit_error("fuzz_error", str(exc), as_json=as_json)
 
-    if as_json:
-        print(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=True))
-    else:
-        print(_format_plain(report))
-
+    emit_json_or_text(report, as_json=as_json, plain_formatter=_format_plain)
     return 0 if report["ok"] else 1
 
 
