@@ -10,7 +10,9 @@ from pathlib import Path
 from typing import Any
 
 from smartscript_depot.core.algebra import (
+    AlgebraicResult,
     Comb,
+    ExecContext,
     Fence,
     Invoke,
     MaturityMeta,
@@ -342,11 +344,38 @@ class IdeaDistillerSmartScript(SmartScript):
             ),
         )
 
+    def _fence_excluding_vault_root(self, fence: Comb[Any, Any]) -> Comb[Any, Any]:
+        """Run the airlock fence on payload fields while preserving local S0 vault_root."""
+
+        def _run(inp: Any, ctx: ExecContext) -> AlgebraicResult[Any]:
+            if isinstance(inp, Mapping) and "vault_root" in inp:
+                vault_root = inp["vault_root"]
+                fenced_inp = {k: v for k, v in inp.items() if k != "vault_root"}
+                res = fence(fenced_inp, ctx)
+                if not res.ok:
+                    return res
+                restored = dict(res.value) if isinstance(res.value, Mapping) else fenced_inp
+                restored["vault_root"] = vault_root
+                return AlgebraicResult(
+                    value=restored,
+                    ok=True,
+                    provenance=res.provenance,
+                    verdict=res.verdict,
+                    evidence_refs=res.evidence_refs,
+                    latency_ms=res.latency_ms,
+                    meta=res.meta,
+                )
+            return fence(inp, ctx)
+
+        return Comb(_run, op=fence.op, meta=fence.meta, expr_dict=fence.to_expr())
+
     def to_comb(self) -> Comb[Any, DistilledIdeaGraph]:
         """Return a runnable algebraic Comb built from Pipe, FanOut, Fence, and Store."""
         meta = self.maturity
         normalize = Invoke("local", fn=_normalize_comb_input, meta=meta)
-        fence = Fence("airlock", label="idea_local_only", meta=meta)
+        fence = self._fence_excluding_vault_root(
+            Fence("airlock", label="idea_local_only", meta=meta)
+        )
         extract_branch = Invoke("local", fn=self._extract_local_branch, meta=meta)
         context_branch = Invoke("local", fn=self._descend_context_branch, meta=meta)
         merge = Invoke("local", fn=self._merge_branches, meta=meta)

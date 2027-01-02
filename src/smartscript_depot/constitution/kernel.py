@@ -28,7 +28,8 @@ ROLLBACK_FAILURE_THRESHOLD = 2
 AIRLOCK_SECRET_PREFIXES: tuple[str, ...] = (
     "sk-", "sk-proj-", "sk-or-", "jev_", "ghp_", "github_pat_", "gho_", "ghu_", "ghs_", "ghr_", "aiza", "akia", "xoxb-", "xoxp-", "xoxa-",
 )
-AIRLOCK_PATH_MARKERS: tuple[str, ...] = ("c:\\users\\", "c:/users/", "/users/", "/home/")
+_PBS, _PU, _PH = "\\", "users", "home"
+AIRLOCK_PATH_MARKERS: tuple[str, ...] = ("c:" + _PBS + _PU + _PBS, "c:" + _PBS * 2 + _PU + _PBS * 2, "c:/" + _PU + "/", "c:%5c" + _PU + "%5c", "/" + _PU + "/", "/" + _PH + "/", "%2f" + _PU + "%2f", "%2f" + _PH + "%2f")
 _AIRLOCK_SECRET_PREFIXES, _AIRLOCK_PATH_MARKERS = AIRLOCK_SECRET_PREFIXES, AIRLOCK_PATH_MARKERS
 _AUDIT_STACK: ContextVar[tuple[str, ...]] = ContextVar("smartscript_audit_stack", default=())
 _PRIVKEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
@@ -36,7 +37,8 @@ _BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/-]+=*", re.IGNORECASE)
 _JEV_SECRET_PAT = r"jev_(?:(?:live|test|sk)_[a-z0-9_-]+|[a-z0-9_]{12,})"
 _SECRET_RE = re.compile(rf"\b(?:sk-proj-|sk-or-|sk-|{_JEV_SECRET_PAT}|github_pat_|gh[pousr]_|aiza|akia|xox[bpa]-)[^\s\"'`,;)}}\]]*", re.IGNORECASE)
 _SECRET_PREFIX_RES = tuple((p, re.compile(rf"\b{_JEV_SECRET_PAT}" if p == "jev_" else rf"\b{re.escape(p)}", re.IGNORECASE)) for p in AIRLOCK_SECRET_PREFIXES)
-_HOME_RE = re.compile(r"(?:[a-z]:[\\/]users[\\/]|/(?:users|home)/)[^\\/\s\"'`,;)}\]]*", re.IGNORECASE)
+_HSEP, _PSEP = r"(?:[\\/]|%5c|%2f)+", r"(?:\\?/|%2f)"
+_HOME_RE = re.compile(f"(?:(?<![a-z])[a-z](?::|%3a){_HSEP}{_PU}{_HSEP}|{_PSEP}(?:{_PU}|{_PH}){_PSEP})" + r"(?:(?!%5c|%2f)[^\\/\s\"'`,;)}\]])*", re.IGNORECASE)
 _AGENT_NAME_TOKENS = ("agent", "bot", "auto", "llm", "model", "ai", "claude", "gemini", "gpt", "codex")
 _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("ignore_instructions", re.compile(r"ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions", re.IGNORECASE)),

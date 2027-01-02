@@ -278,26 +278,15 @@ def test_security_hygiene_supply_chain_dangerous_patterns_and_redaction() -> Non
     assert syn_tok not in hyg_res["redacted_content"]
     assert "tester" not in hyg_res["redacted_content"]
 
-    # E2E offline DAG detects and redacts synthetic Windows path.
-    win_receipt = executor.execute(
-        "depot://library/security-hygiene",
-        {"content": f"leak={syn_win}", "redact": True},
-        offline=True,
-    )
-    assert win_receipt.status == "ok"
-    _win_pat, win_hyg = win_receipt.outputs["value"]
-    assert win_hyg["clean"] is False
-    assert "SEC-PATH-WIN-USERS" in {f["rule_id"] for f in win_hyg["findings"]}
-    assert "tester" not in win_hyg["redacted_content"]
-
-    # Fence("airlock") fails closed on POSIX host-path leaks in full DAG execution.
-    blocked_receipt = executor.execute(
-        "depot://library/security-hygiene",
-        {"content": f"leak={syn_mac}"},
-        offline=True,
-    )
-    assert blocked_receipt.status == "violation"
-    assert "AIRLOCK_VIOLATION" in str(blocked_receipt.outputs.get("error"))
+    # Fence("airlock") fails closed on both JSON-escaped Windows (#580) and POSIX host-path leaks.
+    for leak_label, leak_path in (("Windows", syn_win), ("POSIX", syn_mac)):
+        blocked_receipt = executor.execute(
+            "depot://library/security-hygiene",
+            {"content": f"leak={leak_path}", "redact": True},
+            offline=True,
+        )
+        assert blocked_receipt.status == "violation", f"Expected airlock violation for {leak_label} host path"
+        assert "AIRLOCK_VIOLATION" in str(blocked_receipt.outputs.get("error"))
 
 
 def test_verify_docs_and_packs_reports_20_offline_library_packs_passing() -> None:
