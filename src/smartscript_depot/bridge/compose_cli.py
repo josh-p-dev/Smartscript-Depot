@@ -11,19 +11,25 @@ pipeline:
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import sys
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from smartscript_depot.bridge._cli_shared import (
+    add_common_cli_args,
+    emit_error,
+    emit_json_or_text,
+    normalize_argv,
+    parse_registry_root,
+    positive_int,
+    sha384_canonical_json,
+    utc_now_iso,
+)
 from smartscript_depot.bridge.plan_cli import evaluate_pack_trust
 from smartscript_depot.bridge.trust_cli import TrustStoreError
-from smartscript_depot.constitution.kernel import canonical_json_bytes
 from smartscript_depot.core.dag import (
     DagManifest,
     DagValidationError,
@@ -107,39 +113,6 @@ class _SelectedPack:
     match_source: str
 
 
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")  # noqa: UP017
-
-
-def _sha384_canonical(payload: Any) -> str:
-    return hashlib.sha384(canonical_json_bytes(payload)).hexdigest()
-
-
-def _parse_registry_root(spec: str) -> tuple[str, Path]:
-    if "=" not in spec:
-        msg = f"Invalid --registry-root value {spec!r}; expected namespace=dir"
-        raise ValueError(msg)
-    namespace, raw_dir = spec.split("=", 1)
-    ns = namespace.strip().strip("/")
-    root_dir = raw_dir.strip()
-    if not ns or not root_dir:
-        msg = f"Invalid --registry-root value {spec!r}; expected namespace=dir"
-        raise ValueError(msg)
-    return ns, Path(root_dir)
-
-
-def _positive_int(raw: str) -> int:
-    try:
-        value = int(raw)
-    except ValueError as exc:
-        msg = f"--limit must be a positive integer, got {raw!r}"
-        raise ValueError(msg) from exc
-    if value <= 0:
-        msg = f"--limit must be a positive integer, got {value}"
-        raise ValueError(msg)
-    return value
-
-
 def _parse_inputs(
     kv_inputs: Sequence[str] | None,
     inputs_json: str | None,
@@ -178,7 +151,7 @@ def _build_registry(
 ) -> tuple[PackRegistry, list[tuple[str, Path]]]:
     reg_roots: list[tuple[str, Path]] = []
     for spec in registry_roots or ():
-        reg_roots.append(_parse_registry_root(spec))
+        reg_roots.append(parse_registry_root(spec))
 
     for pdir_raw in packs_dirs or ():
         pdir = Path(pdir_raw)
@@ -577,8 +550,8 @@ def compose_packs(
         "policy_id": policy.policy_id,
         "stages": plan_stages,
     }
-    plan_digest = _sha384_canonical(plan_payload)
-    executed_at_utc = _utc_now_iso()
+    plan_digest = sha384_canonical_json(plan_payload)
+    executed_at_utc = utc_now_iso()
 
     if violations:
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
@@ -603,7 +576,7 @@ def compose_packs(
                 "stages": plan_stages,
             },
             "execution": None,
-            "receipt_digest_sha384": _sha384_canonical(
+            "receipt_digest_sha384": sha384_canonical_json(
                 {"ok": False, "plan_digest_sha384": plan_digest, "violations": violations}
             ),
         }
@@ -632,7 +605,7 @@ def compose_packs(
                 "stages": plan_stages,
             },
             "execution": None,
-            "receipt_digest_sha384": _sha384_canonical(
+            "receipt_digest_sha384": sha384_canonical_json(
                 {"ok": True, "mode": "dry_run", "plan_digest_sha384": plan_digest}
             ),
         }
@@ -647,7 +620,7 @@ def compose_packs(
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
     exec_ok = chain_receipt.status == "succeeded"
     exec_dict = chain_receipt.to_dict()
-    receipt_digest = _sha384_canonical(
+    receipt_digest = sha384_canonical_json(
         {
             "ok": exec_ok,
             "plan_digest_sha384": plan_digest,
@@ -733,105 +706,33 @@ def format_compose_plain(report: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _emit_error(error_code: str, message: str, *, as_json: bool) -> int:
-    if as_json:
-        payload = {
-            "schema_version": COMPOSE_SCHEMA_VERSION,
-            "ok": False,
-            "error_code": error_code,
-            "error": message,
-        }
-        print(json.dumps(payload, sort_keys=True, ensure_ascii=True), file=sys.stderr)
-    else:
-        print(f"ERROR [{error_code}]: {message}", file=sys.stderr)
-    return 1
-
-
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="smartscript-depot-compose",
         description="Live Multi-Pack Composition Studio CLI (discover, policy-gate, plan, chain).",
     )
-    parser.add_argument(
-        "goal",
-        nargs="*",
-        help="Goal description used to discover and rank matching packs.",
-    )
-    parser.add_argument(
-        "--pack",
-        action="append",
-        default=None,
-        help="Explicit pack URI or path to include in the chain (repeatable).",
-    )
-    parser.add_argument(
-        "--packs-dir",
-        action="append",
-        default=None,
-        help="Local pack directory to include (repeatable).",
-    )
-    parser.add_argument(
-        "--registry-root",
-        action="append",
-        default=None,
-        help="Additional PackRegistry root as namespace=dir (repeatable).",
-    )
-    parser.add_argument(
-        "--index",
-        default=None,
-        help="Path to a depot index manifest JSON file.",
-    )
-    parser.add_argument(
-        "--limit",
-        default=None,
-        help="Optional positive integer limit on matched packs.",
-    )
-    parser.add_argument(
-        "--policy",
-        default=None,
-        help="Path to a CapabilityPolicy JSON file (defaults to read-only default-deny).",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Preview the multi-pack composition plan without executing any steps.",
-    )
-    parser.add_argument(
-        "--input",
-        dest="inputs",
-        action="append",
-        default=None,
-        help="Initial input as key=value (repeatable).",
-    )
-    parser.add_argument(
-        "--inputs-json",
-        default=None,
-        help="JSON object string of initial inputs.",
-    )
-    parser.add_argument(
-        "--offline",
-        action="store_true",
-        help="Execute packs in offline mode without external model routers.",
-    )
-    parser.add_argument(
-        "--json",
-        action="store_true",
-        help="Emit deterministic machine-readable JSON output.",
-    )
+    parser.add_argument("goal", nargs="*", help="Goal description used to discover and rank matching packs.")
+    parser.add_argument("--pack", action="append", default=None, help="Explicit pack URI or path to include in the chain (repeatable).")
+    parser.add_argument("--packs-dir", action="append", default=None, help="Local pack directory to include (repeatable).")
+    add_common_cli_args(parser, registry_root=True)
+    parser.add_argument("--index", default=None, help="Path to a depot index manifest JSON file.")
+    parser.add_argument("--limit", default=None, help="Optional positive integer limit on matched packs.")
+    parser.add_argument("--policy", default=None, help="Path to a CapabilityPolicy JSON file (defaults to read-only default-deny).")
+    parser.add_argument("--dry-run", action="store_true", help="Preview the multi-pack composition plan without executing any steps.")
+    parser.add_argument("--input", dest="inputs", action="append", default=None, help="Initial input as key=value (repeatable).")
+    parser.add_argument("--inputs-json", default=None, help="JSON object string of initial inputs.")
+    parser.add_argument("--offline", action="store_true", help="Execute packs in offline mode without external model routers.")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point for the Live Multi-Pack Composition Studio CLI."""
-    raw_argv = list(sys.argv[1:] if argv is None else argv)
-    if raw_argv and raw_argv[0] == "compose":
-        raw_argv = raw_argv[1:]
-
     parser = _build_parser()
-    args = parser.parse_args(raw_argv)
+    args = parser.parse_args(normalize_argv(argv, "compose"))
     as_json = bool(args.json)
 
     try:
-        limit = _positive_int(args.limit) if args.limit is not None else None
+        limit = positive_int(args.limit, "--limit") if args.limit is not None else None
         initial_inputs = _parse_inputs(args.inputs, args.inputs_json)
         goal_text = " ".join(args.goal).strip()
         report, exit_code = compose_packs(
@@ -859,12 +760,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         TransparencyLogError,
         CheckpointIntegrityError,
     ) as exc:
-        return _emit_error("compose_error", str(exc), as_json=as_json)
+        return emit_error(
+            "compose_error",
+            str(exc),
+            as_json=as_json,
+            extra_fields={"schema_version": COMPOSE_SCHEMA_VERSION},
+        )
 
-    if as_json:
-        print(json.dumps(report, sort_keys=True, ensure_ascii=True))
-    else:
-        print(format_compose_plain(report))
+    emit_json_or_text(report, as_json=as_json, plain_formatter=format_compose_plain, indent=None)
     return exit_code
 
 
