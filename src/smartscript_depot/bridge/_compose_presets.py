@@ -154,8 +154,14 @@ def build_compose_report(
     return report
 
 
-def write_adoption_receipt(path: str | Path, receipt: Mapping[str, Any]) -> Path:
-    """Atomically write a ``depot.adoption_receipt.v1`` JSON payload with fsync."""
+def write_adoption_receipt(path: str | Path, receipt: Mapping[str, Any]) -> Path | None:
+    """Atomically write a ``depot.adoption_receipt.v1`` JSON payload with fsync.
+
+    When ``path`` is ``"-"`` (inline flag mode), no file is written and ``None``
+    is returned so callers emit ``adoption_receipt`` inline in JSON output.
+    """
+    if str(path) == "-":
+        return None
     return atomic_write_json(Path(path), receipt, indent=2, fsync=True)
 
 
@@ -169,6 +175,13 @@ def add_compose_preset_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--emit-adoption-receipt",
+        nargs="?",
+        const="-",
         default=None,
-        help="Atomically write the depot.adoption_receipt.v1 JSON telemetry receipt to this path.",
+        metavar="PATH",
+        help=(
+            "Emit the depot.adoption_receipt.v1 JSON telemetry receipt inline in "
+            "report output, and atomically write it to PATH when provided (omit PATH "
+            "or pass '-' for inline-only output without writing a file)."
+        ),
     )

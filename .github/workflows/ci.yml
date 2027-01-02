@@ -42,6 +42,9 @@ jobs:
       - name: MCP docs check
         run: python scripts/generate_mcp_docs.py --check
 
+      - name: Executable docs and offline library pack truth gate
+        run: python scripts/verify_docs_and_packs.py --strict
+
       - name: Test
         run: pytest -q
 
@@ -90,6 +93,7 @@ jobs:
               subprocess.check_call([str(py), "-m", "pip", "install", "--no-deps", str(wheels[0])])
               subprocess.check_call([str(cli), "--version"])
               subprocess.check_call([str(cli), "doctor"])
+              subprocess.check_call([str(py), "scripts/verify_docs_and_packs.py", "--strict", "--cli", str(cli)])
 
               verify_code = "\n".join([
                   "import importlib.metadata, importlib.resources",
