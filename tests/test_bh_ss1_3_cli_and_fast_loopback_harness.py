@@ -23,6 +23,7 @@ _LOOPBACK_FILES = (
     "test_ss_w24_2_disk_mirror_heal_crucible.py",
     "test_ss_w25_1_loopback_airgap_bundle_crucible.py",
     "test_ss_w25_2_loopback_transparency_log_crucible.py",
+    "test_ss_w26_2_loopback_federated_trust_crucible.py",
 )
 
 

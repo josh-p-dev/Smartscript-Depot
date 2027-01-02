@@ -167,8 +167,14 @@ def _start_loopback_server(
 ) -> tuple[http.server.ThreadingHTTPServer, threading.Thread, int]:
     handler_cls = _make_replica_handler(blobs)
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    server.timeout = 5.0
+    server.daemon_threads = True
     port = int(server.server_address[1])
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.02},
+        daemon=True,
+    )
     thread.start()
     return server, thread, port
 
@@ -177,9 +183,13 @@ def _stop_loopback_server(
     server: http.server.ThreadingHTTPServer,
     thread: threading.Thread,
 ) -> None:
-    server.shutdown()
-    thread.join(timeout=5.0)
-    server.server_close()
+    try:
+        server.shutdown()
+    finally:
+        try:
+            server.server_close()
+        finally:
+            thread.join(timeout=5.0)
 
 
 def run_disk_mirror_heal_crucible(

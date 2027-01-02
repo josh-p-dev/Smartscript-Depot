@@ -183,15 +183,27 @@ def run_loopback_transparency_log_crucible(
             ("127.0.0.1", 0),
             _make_witness_handler(honest_log, checkpoint_id="honest-cp-v2"),
         )
+        honest_server.timeout = 5.0
+        honest_server.daemon_threads = True
         split_server = http.server.ThreadingHTTPServer(
             ("127.0.0.1", 0),
             _make_witness_handler(split_view_log, checkpoint_id="split-cp-v2"),
         )
+        split_server.timeout = 5.0
+        split_server.daemon_threads = True
         honest_port = int(honest_server.server_address[1])
         split_port = int(split_server.server_address[1])
 
-        honest_thread = threading.Thread(target=honest_server.serve_forever, daemon=True)
-        split_thread = threading.Thread(target=split_server.serve_forever, daemon=True)
+        honest_thread = threading.Thread(
+            target=honest_server.serve_forever,
+            kwargs={"poll_interval": 0.02},
+            daemon=True,
+        )
+        split_thread = threading.Thread(
+            target=split_server.serve_forever,
+            kwargs={"poll_interval": 0.02},
+            daemon=True,
+        )
         honest_thread.start()
         split_thread.start()
 
@@ -246,12 +258,14 @@ def run_loopback_transparency_log_crucible(
             else:
                 failure_reasons.append("corrupt_checkpoint_not_rejected")
         finally:
-            honest_server.shutdown()
-            split_server.shutdown()
-            honest_thread.join(timeout=5.0)
-            split_thread.join(timeout=5.0)
-            honest_server.server_close()
-            split_server.server_close()
+            for srv, thr in ((honest_server, honest_thread), (split_server, split_thread)):
+                try:
+                    srv.shutdown()
+                finally:
+                    try:
+                        srv.server_close()
+                    finally:
+                        thr.join(timeout=5.0)
 
         if not (0 < do_router_loc <= 250):
             failure_reasons.append(f"do_router_loc_exceeded:{do_router_loc}")

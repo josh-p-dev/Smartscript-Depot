@@ -187,14 +187,26 @@ def run_loopback_cdn_shard_crucible(
         ("127.0.0.1", 0),
         _make_cdn_edge_handler(routes=edge_1_routes),
     )
+    edge_1_server.timeout = 5.0
+    edge_1_server.daemon_threads = True
     edge_2_server = http.server.ThreadingHTTPServer(
         ("127.0.0.1", 0),
         _make_cdn_edge_handler(routes=edge_2_routes),
     )
+    edge_2_server.timeout = 5.0
+    edge_2_server.daemon_threads = True
     edge_1_port = int(edge_1_server.server_address[1])
     edge_2_port = int(edge_2_server.server_address[1])
-    edge_1_thread = threading.Thread(target=edge_1_server.serve_forever, daemon=True)
-    edge_2_thread = threading.Thread(target=edge_2_server.serve_forever, daemon=True)
+    edge_1_thread = threading.Thread(
+        target=edge_1_server.serve_forever,
+        kwargs={"poll_interval": 0.02},
+        daemon=True,
+    )
+    edge_2_thread = threading.Thread(
+        target=edge_2_server.serve_forever,
+        kwargs={"poll_interval": 0.02},
+        daemon=True,
+    )
     edge_1_thread.start()
     edge_2_thread.start()
 
@@ -230,12 +242,14 @@ def run_loopback_cdn_shard_crucible(
             allow_loopback_only=True,
         )
     finally:
-        edge_1_server.shutdown()
-        edge_2_server.shutdown()
-        edge_1_thread.join(timeout=5.0)
-        edge_2_thread.join(timeout=5.0)
-        edge_1_server.server_close()
-        edge_2_server.server_close()
+        for srv, thr in ((edge_1_server, edge_1_thread), (edge_2_server, edge_2_thread)):
+            try:
+                srv.shutdown()
+            finally:
+                try:
+                    srv.server_close()
+                finally:
+                    thr.join(timeout=5.0)
 
     shards_verified = sum(
         1 for receipt in client_receipts if receipt.valid and receipt.selected_edge_url == edge_2_url
