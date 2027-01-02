@@ -14,6 +14,7 @@ import ipaddress
 import json
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 from smartscript_depot.core.effects import CANONICAL_EFFECTS
 
@@ -47,9 +48,57 @@ _FORBIDDEN_SYSTEM_PREFIXES: tuple[str, ...] = (
     "/boot",
 )
 
+_BACKSLASH = chr(92)
+_DRIVE_PREFIX_LEN = 2
+_SLASH_CHARS: tuple[str, str] = (_BACKSLASH, "/")
+
+_FORBIDDEN_WINDOWS_SYSTEM_DIRS: tuple[str, ...] = (
+    "windows",
+    "winnt",
+    "system32",
+    "syswow64",
+    "sysnative",
+    "programdata",
+    "program files",
+    "program files (x86)",
+    "perflogs",
+    "recovery",
+)
+
 _UNSPECIFIED_IPV4 = str(ipaddress.IPv4Address(0))
 _WILDCARD_EGRESS_HOSTS: frozenset[str] = frozenset(
     {"*", _UNSPECIFIED_IPV4, "::", f"{_UNSPECIFIED_IPV4}/0", "::/0"}
+)
+_UNSPECIFIED_IPV4_NET = ipaddress.IPv4Network(f"{_UNSPECIFIED_IPV4}/32")
+_UNSPECIFIED_IPV6_NET = ipaddress.IPv6Network("::/128")
+_MAPPED_UNSPECIFIED_IPV6_NET = ipaddress.IPv6Network(f"::ffff:{_UNSPECIFIED_IPV4}/128")
+_METADATA_IPV4_ADDRESSES: frozenset[ipaddress.IPv4Address] = frozenset(
+    {
+        ipaddress.IPv4Address("169.254.169.254"),
+        ipaddress.IPv4Address("100.100.100.200"),
+    }
+)
+_METADATA_IPV6_ADDRESSES: frozenset[ipaddress.IPv6Address] = frozenset(
+    {
+        ipaddress.IPv6Address("fd00:ec2::254"),
+    }
+)
+_METADATA_HOSTNAMES: frozenset[str] = frozenset(
+    {
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata.ec2.internal",
+    }
+)
+_FORBIDDEN_IPV4_NETS: tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.IPv4Network("169.254.0.0/16"),
+    ipaddress.IPv4Network("100.100.100.200/32"),
+)
+_FORBIDDEN_IPV6_NETS: tuple[ipaddress.IPv6Network, ...] = (
+    ipaddress.IPv6Network("fe80::/10"),
+    ipaddress.IPv6Network("fd00:ec2::254/128"),
+    ipaddress.IPv6Network("::ffff:169.254.0.0/112"),
+    ipaddress.IPv6Network("::ffff:100.100.100.200/128"),
 )
 
 
@@ -124,7 +173,7 @@ class IsolationVerificationReceipt:
 
 def _normalize_posix(raw_path: str) -> str:
     """Normalize slashes and strip trailing slash (preserving root '/')."""
-    normalized = raw_path.strip().replace("\\", "/")
+    normalized = raw_path.strip().replace(_BACKSLASH, "/")
     while "//" in normalized and not normalized.startswith("//"):
         normalized = normalized.replace("//", "/")
     if len(normalized) > 1 and normalized.endswith("/"):
@@ -133,26 +182,89 @@ def _normalize_posix(raw_path: str) -> str:
 
 
 def _has_traversal_segment(raw_path: str) -> bool:
-    parts = raw_path.replace("\\", "/").split("/")
+    parts = raw_path.replace(_BACKSLASH, "/").split("/")
     return ".." in parts
 
 
 def _has_drive_prefix(normalized: str) -> bool:
-    return len(normalized) >= 2 and normalized[0].isalpha() and normalized[1] == ":"
+    return (
+        len(normalized) >= _DRIVE_PREFIX_LEN
+        and normalized[0].isalpha()
+        and normalized[1] == ":"
+    )
+
+
+def _has_double_leading_slash(stripped: str) -> bool:
+    return (
+        len(stripped) >= _DRIVE_PREFIX_LEN
+        and stripped[0] in _SLASH_CHARS
+        and stripped[1] in _SLASH_CHARS
+    )
+
+
+def _is_windows_device_path(raw_path: str) -> bool:
+    stripped = raw_path.strip()
+    if not stripped:
+        return False
+    lower = stripped.replace(_BACKSLASH, "/").lower()
+    if lower.startswith(("//?/", "//./", "/??/")) or lower in ("//?", "//.", "/??"):
+        return True
+    return lower == "/device" or lower.startswith("/device/")
+
+
+def _is_unc_path(raw_path: str) -> bool:
+    stripped = raw_path.strip()
+    return _has_double_leading_slash(stripped) and not _is_windows_device_path(stripped)
+
+
+def _is_windows_system_dir(raw_path: str) -> bool:
+    normalized = _normalize_posix(raw_path).lower()
+    if _has_drive_prefix(normalized):
+        normalized = normalized[_DRIVE_PREFIX_LEN:]
+    normalized = normalized.lstrip("/")
+    if not normalized:
+        return False
+    first_segment = normalized.split("/", 1)[0].rstrip(". ")
+    return first_segment in _FORBIDDEN_WINDOWS_SYSTEM_DIRS
+
+
+def _classify_host_path_escape(raw_path: str) -> tuple[str, str] | None:
+    stripped = raw_path.strip()
+    if _is_windows_device_path(stripped):
+        return (
+            "DEVICE_PATH_ESCAPE",
+            f"Windows device/extended path prefix forbidden: '{raw_path}'",
+        )
+    if _is_unc_path(stripped):
+        return (
+            "UNC_PATH_ESCAPE",
+            f"UNC network share path forbidden: '{raw_path}'",
+        )
+    normalized = _normalize_posix(stripped)
+    if _is_windows_system_dir(normalized):
+        return (
+            "HOST_ROOT_PATH_ESCAPE",
+            f"Windows system directory path forbidden: '{raw_path}'",
+        )
+    if normalized == "/" or _has_drive_prefix(normalized):
+        return (
+            "HOST_ROOT_PATH_ESCAPE",
+            f"Host/system root path forbidden: '{raw_path}'",
+        )
+    lower = normalized.lower()
+    if any(
+        lower == prefix or lower.startswith(f"{prefix}/")
+        for prefix in _FORBIDDEN_SYSTEM_PREFIXES
+    ):
+        return (
+            "HOST_ROOT_PATH_ESCAPE",
+            f"Host/system root path forbidden: '{raw_path}'",
+        )
+    return None
 
 
 def _is_host_or_system_root(raw_path: str) -> bool:
-    stripped = raw_path.strip()
-    if stripped.startswith(("\\\\", "//")):
-        return True
-    normalized = _normalize_posix(stripped)
-    if normalized == "/" or _has_drive_prefix(normalized):
-        return True
-    lower = normalized.lower()
-    return any(
-        lower == prefix or lower.startswith(f"{prefix}/")
-        for prefix in _FORBIDDEN_SYSTEM_PREFIXES
-    )
+    return _classify_host_path_escape(raw_path) is not None
 
 
 def _check_capabilities(
@@ -249,12 +361,14 @@ def _check_single_path(
         )
         return
 
-    if _is_host_or_system_root(raw_path):
+    path_escape = _classify_host_path_escape(raw_path)
+    if path_escape is not None:
+        code, detail = path_escape
         violations.append(
             IsolationViolation(
-                code="HOST_ROOT_PATH_ESCAPE",
+                code=code,
                 rule="path_scopes",
-                detail=f"Host/system root path forbidden in {scope_name}: '{raw_path}'",
+                detail=f"{detail} in {scope_name}",
             )
         )
         return
@@ -386,6 +500,138 @@ def _check_read_only_write_boundary(
         )
 
 
+def _extract_egress_target(raw_host: str) -> str:
+    """Extract normalized host or CIDR token from an egress allowlist entry."""
+    token = raw_host.strip().lower()
+    if "://" in token:
+        parsed = urlsplit(token)
+        token = (parsed.hostname or "").strip().lower()
+    if token.startswith("["):
+        closing = token.find("]")
+        if closing != -1:
+            inner = token[1:closing]
+            remainder = token[closing + 1 :]
+            if not remainder or remainder.startswith((":", "/")):
+                token = inner
+    elif "/" not in token and token.count(":") == 1:
+        host_part, port_part = token.rsplit(":", 1)
+        if port_part.isdigit():
+            token = host_part
+    if "%" in token:
+        token = token.split("%", 1)[0]
+    return token.rstrip(".")
+
+
+def _check_ipv4_address(addr: ipaddress.IPv4Address, raw_host: str) -> tuple[str, str] | None:
+    if addr.is_unspecified:
+        return (
+            "UNRESTRICTED_NETWORK_EGRESS",
+            f"Unspecified egress address '{raw_host}' is forbidden",
+        )
+    if addr.is_link_local or addr in _METADATA_IPV4_ADDRESSES:
+        return (
+            "METADATA_OR_LINK_LOCAL_EGRESS_FORBIDDEN",
+            f"Link-local or cloud-metadata egress address '{raw_host}' is forbidden",
+        )
+    return None
+
+
+def _check_egress_address(
+    addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    raw_host: str,
+) -> tuple[str, str] | None:
+    if isinstance(addr, ipaddress.IPv4Address):
+        return _check_ipv4_address(addr, raw_host)
+    if addr.is_unspecified:
+        return (
+            "UNRESTRICTED_NETWORK_EGRESS",
+            f"Unspecified egress address '{raw_host}' is forbidden",
+        )
+    if addr.is_link_local or addr in _METADATA_IPV6_ADDRESSES:
+        return (
+            "METADATA_OR_LINK_LOCAL_EGRESS_FORBIDDEN",
+            f"Link-local or cloud-metadata egress address '{raw_host}' is forbidden",
+        )
+    mapped = addr.ipv4_mapped
+    if mapped is not None:
+        return _check_ipv4_address(mapped, raw_host)
+    sixtofour = addr.sixtofour
+    if sixtofour is not None:
+        return _check_ipv4_address(sixtofour, raw_host)
+    return None
+
+
+def _check_egress_network(
+    network: ipaddress.IPv4Network | ipaddress.IPv6Network,
+    raw_host: str,
+) -> list[tuple[str, str]]:
+    issues: list[tuple[str, str]] = []
+    if isinstance(network, ipaddress.IPv4Network):
+        if network.overlaps(_UNSPECIFIED_IPV4_NET):
+            issues.append(
+                (
+                    "UNRESTRICTED_NETWORK_EGRESS",
+                    f"Egress CIDR '{raw_host}' overlaps unspecified address range",
+                )
+            )
+        if any(network.overlaps(blocked) for blocked in _FORBIDDEN_IPV4_NETS):
+            issues.append(
+                (
+                    "METADATA_OR_LINK_LOCAL_EGRESS_FORBIDDEN",
+                    f"Egress CIDR '{raw_host}' overlaps link-local or cloud-metadata range",
+                )
+            )
+        return issues
+    if network.overlaps(_UNSPECIFIED_IPV6_NET) or network.overlaps(_MAPPED_UNSPECIFIED_IPV6_NET):
+        issues.append(
+            (
+                "UNRESTRICTED_NETWORK_EGRESS",
+                f"Egress CIDR '{raw_host}' overlaps unspecified address range",
+            )
+        )
+    if any(network.overlaps(blocked) for blocked in _FORBIDDEN_IPV6_NETS):
+        issues.append(
+            (
+                "METADATA_OR_LINK_LOCAL_EGRESS_FORBIDDEN",
+                f"Egress CIDR '{raw_host}' overlaps link-local or cloud-metadata range",
+            )
+        )
+    return issues
+
+
+def _classify_egress_host(raw_host: str) -> list[tuple[str, str]]:
+    token = _extract_egress_target(raw_host)
+    if not token:
+        return [
+            (
+                "UNRESTRICTED_NETWORK_EGRESS",
+                f"Wildcard or blank egress host '{raw_host}' is forbidden",
+            )
+        ]
+    if "/" in token:
+        try:
+            network = ipaddress.ip_network(token, strict=False)
+        except ValueError:
+            token = _extract_egress_target(token.split("/", 1)[0])
+        else:
+            return _check_egress_network(network, raw_host)
+    if token in _METADATA_HOSTNAMES or any(
+        token.endswith(f".{name}") for name in _METADATA_HOSTNAMES
+    ):
+        return [
+            (
+                "METADATA_OR_LINK_LOCAL_EGRESS_FORBIDDEN",
+                f"Cloud-metadata egress hostname '{raw_host}' is forbidden",
+            )
+        ]
+    try:
+        addr = ipaddress.ip_address(token)
+    except ValueError:
+        return []
+    issue = _check_egress_address(addr, raw_host)
+    return [issue] if issue is not None else []
+
+
 def _check_network_egress_boundary(
     profile: SandboxIsolationProfile,
     effects: set[str],
@@ -419,7 +665,15 @@ def _check_network_egress_boundary(
                         detail=f"Wildcard or blank egress host '{host}' is forbidden",
                     )
                 )
-                return
+                continue
+            for code, detail in _classify_egress_host(stripped):
+                violations.append(
+                    IsolationViolation(
+                        code=code,
+                        rule="network_egress_boundary",
+                        detail=detail,
+                    )
+                )
 
 
 def _compute_receipt_digest(
