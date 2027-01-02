@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,6 +13,8 @@ from smartscript_depot.agentic.safety import scan_prompt_injection, wrap_untrust
 from smartscript_depot.agentic.toolsets import ReadOnlyCuriosityToolset, Toolset
 from smartscript_depot.config.secrets import scrub_secrets
 from smartscript_depot.core.verdicts import ALIGNMENT_VERDICTS
+
+_logger = logging.getLogger(__name__)
 
 _STOP_WORDS: frozenset[str] = frozenset(
     {
@@ -131,7 +134,20 @@ def _is_process_route(router: Any, need: str, route: dict[str, Any]) -> bool:
         try:
             resolved = router.resolve(need)
             return getattr(getattr(resolved, "provider", None), "kind", None) == "process"
-        except Exception:  # noqa: BLE001
+        except (
+            AttributeError,
+            KeyError,
+            LookupError,
+            OSError,
+            RuntimeError,
+            TypeError,
+            ValueError,
+        ) as exc:
+            _logger.debug(
+                "Could not resolve route %r to detect process kind: %s",
+                need,
+                type(exc).__name__,
+            )
             return False
     return False
 
