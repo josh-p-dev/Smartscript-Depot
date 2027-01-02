@@ -1,0 +1,63 @@
+"""Internal pure-stdlib cells backing ``registry.compat_matrix_verifier``."""
+
+from smartscript_depot.registry._compat_matrix_cells.matrix_eval import (
+    _check_python_constraints,
+    _detect_dependency_cycles,
+    _diff_dependency_maps,
+    _evaluate_runtime_support,
+    _resolve_dep_key,
+    evaluate_compatibility_matrix,
+    evaluate_upgrade_diff,
+)
+from smartscript_depot.registry._compat_matrix_cells.report_io import (
+    CompatibilityIssue,
+    CompatMatrixError,
+    CompatMatrixReport,
+    CompatUpgradeDiff,
+    CompatUpgradeIssue,
+    PackCompatSpec,
+    _canonical_json_sha384,
+    _load_manifest_specs,
+    format_compat_report_json,
+    format_compat_report_text,
+    load_manifest_specs_from_target,
+)
+from smartscript_depot.registry._compat_matrix_cells.semver_rules import (
+    _PY_CLAUSE_RE,
+    _PY_PARTIAL_RE,
+    _RUNTIME_PARTS,
+    _compile_python_spec,
+    _CompiledPythonSpec,
+    _format_runtime,
+    _normalize_python_clause,
+    _normalize_runtimes,
+)
+
+__all__ = [
+    "_PY_CLAUSE_RE",
+    "_PY_PARTIAL_RE",
+    "_RUNTIME_PARTS",
+    "CompatMatrixError",
+    "CompatMatrixReport",
+    "CompatUpgradeDiff",
+    "CompatUpgradeIssue",
+    "CompatibilityIssue",
+    "PackCompatSpec",
+    "_CompiledPythonSpec",
+    "_canonical_json_sha384",
+    "_check_python_constraints",
+    "_compile_python_spec",
+    "_detect_dependency_cycles",
+    "_diff_dependency_maps",
+    "_evaluate_runtime_support",
+    "_format_runtime",
+    "_load_manifest_specs",
+    "_normalize_python_clause",
+    "_normalize_runtimes",
+    "_resolve_dep_key",
+    "evaluate_compatibility_matrix",
+    "evaluate_upgrade_diff",
+    "format_compat_report_json",
+    "format_compat_report_text",
+    "load_manifest_specs_from_target",
+]
