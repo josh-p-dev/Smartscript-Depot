@@ -40,7 +40,7 @@ def test_pack_composition_evolution_crucible_executes_unmocked() -> None:
     # Purity verification must prove pure-Python stdlib squad.
     assert receipt.squad_purity == SQUAD_PURITY_LABEL
     assert receipt.purity_checks == {
-        "zero_fractalpus_imports": True,
+        "zero_host_runtime_imports": True,
         "zero_runtime_deps": True,
     }
 

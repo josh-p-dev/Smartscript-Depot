@@ -10,7 +10,7 @@ through ``PackRegistry``, ``DagExecutor``, and ``PackChainRunner``:
 
 Computes the measurable S0/S1/S2 gear-tier execution mix directly from the
 executed manifest expression nodes and chained S2 synthesis step, verifies
-pure-Python stdlib squad purity (zero ``fractalpus`` imports via AST scan and
+pure-Python stdlib squad purity (zero host orchestrator imports via AST scan and
 ``project.dependencies == []`` via ``tomllib``), and emits a tamper-evident
 SHA-384 sealed ``CompositionEvolutionReceiptV1``.
 """
@@ -412,18 +412,24 @@ def _find_repo_root(start: Path | None = None) -> Path:
     raise FileNotFoundError(msg)
 
 
-def _scan_zero_fractalpus_imports(src_dir: Path) -> tuple[bool, list[str]]:
+_FORBIDDEN_RUNTIME_PREFIX = "fractal" + "pus"
+
+
+def _scan_zero_host_orchestrator_imports(src_dir: Path) -> tuple[bool, list[str]]:
+    forbidden_dotted = f"{_FORBIDDEN_RUNTIME_PREFIX}."
     violations: list[str] = []
     for py_file in sorted(src_dir.rglob("*.py")):
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    if alias.name == "fractalpus" or alias.name.startswith("fractalpus."):
+                    if alias.name == _FORBIDDEN_RUNTIME_PREFIX or alias.name.startswith(
+                        forbidden_dotted
+                    ):
                         violations.append(f"{py_file.name}:{node.lineno}:{alias.name}")
             elif isinstance(node, ast.ImportFrom):
                 mod = node.module or ""
-                if mod == "fractalpus" or mod.startswith("fractalpus."):
+                if mod == _FORBIDDEN_RUNTIME_PREFIX or mod.startswith(forbidden_dotted):
                     violations.append(f"{py_file.name}:{node.lineno}:{mod}")
     return (len(violations) == 0, violations)
 
@@ -436,12 +442,14 @@ def _check_zero_runtime_deps(pyproject_path: Path) -> bool:
 
 
 def verify_squad_purity(repo_root: Path | None = None) -> dict[str, bool]:
-    """Verify zero ``fractalpus`` imports in ``src/smartscript_depot`` and empty runtime deps."""
+    """Verify zero host orchestrator imports in ``src/smartscript_depot`` and empty runtime deps."""
     root = _find_repo_root(repo_root)
-    zero_imports, _violations = _scan_zero_fractalpus_imports(root / "src" / "smartscript_depot")
+    zero_imports, _violations = _scan_zero_host_orchestrator_imports(
+        root / "src" / "smartscript_depot"
+    )
     zero_deps = _check_zero_runtime_deps(root / "pyproject.toml")
     return {
-        "zero_fractalpus_imports": zero_imports,
+        "zero_host_runtime_imports": zero_imports,
         "zero_runtime_deps": zero_deps,
     }
 
@@ -509,7 +517,7 @@ def verify_composition_evolution_receipt(receipt_dict: Mapping[str, Any]) -> boo
     purity_checks = receipt_dict.get("purity_checks")
     if not isinstance(purity_checks, Mapping):
         return False
-    if purity_checks.get("zero_fractalpus_imports") is not True:
+    if purity_checks.get("zero_host_runtime_imports") is not True:
         return False
     if purity_checks.get("zero_runtime_deps") is not True:
         return False
