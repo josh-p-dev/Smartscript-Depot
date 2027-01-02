@@ -96,10 +96,16 @@ def _fast_dispatch(argv: list[str]) -> int | None:
     return None
 
 
-if __name__ == "__main__":
-    fast_rc = _fast_dispatch(sys.argv[1:])
+def main(argv: list[str] | None = None) -> int:
+    """Public CLI entrypoint that handles trivial flags without heavy imports."""
+    effective_argv = sys.argv[1:] if argv is None else list(argv)
+    fast_rc = _fast_dispatch(effective_argv)
     if fast_rc is not None:
-        raise SystemExit(fast_rc)
-    from smartscript_depot.bridge.cli import main
+        return fast_rc
+    from smartscript_depot.bridge.cli import main as bridge_main
 
+    return bridge_main(argv)
+
+
+if __name__ == "__main__":
     raise SystemExit(main())
