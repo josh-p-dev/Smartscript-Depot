@@ -11,6 +11,9 @@ import hashlib
 import hmac
 import json
 import re
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -494,11 +497,229 @@ def verify_cdn_shard_range_proof(
     )
 
 
+@dataclass(frozen=True)
+class CdnShardHttpFetchReceipt:
+    """Fail-closed receipt for multi-edge HTTP CDN shard fetch and verification."""
+
+    valid: bool
+    selected_edge_url: str | None
+    attempted_edges: tuple[str, ...]
+    failed_edges: tuple[tuple[str, str], ...]
+    failover_used: bool
+    verification_receipt: CdnShardVerificationReceipt | None
+    response_sha384: str
+    fetched_at_utc: str
+    errors: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "valid": self.valid,
+            "selected_edge_url": self.selected_edge_url,
+            "attempted_edges": list(self.attempted_edges),
+            "failed_edges": [
+                {"edge_url": edge_url, "reason": reason}
+                for edge_url, reason in self.failed_edges
+            ],
+            "failover_used": self.failover_used,
+            "verification_receipt": (
+                self.verification_receipt.to_dict()
+                if self.verification_receipt is not None
+                else None
+            ),
+            "response_sha384": self.response_sha384,
+            "fetched_at_utc": self.fetched_at_utc,
+            "errors": list(self.errors),
+        }
+
+
+def _validate_edge_url(edge_url: str, *, allow_loopback_only: bool) -> str | None:
+    parsed = urllib.parse.urlparse(edge_url)
+    if parsed.scheme not in {"http", "https"}:
+        return f"UNSUPPORTED_EDGE_SCHEME:{parsed.scheme or 'missing'}"
+    if not parsed.hostname:
+        return "MISSING_EDGE_HOSTNAME"
+    if allow_loopback_only and parsed.hostname != "127.0.0.1":
+        return f"NON_LOOPBACK_EDGE_HOST:{parsed.hostname}"
+    return None
+
+
+def _build_shard_request_url(edge_url: str, shard_path: str) -> str:
+    base = edge_url.rstrip("/")
+    suffix = shard_path if shard_path.startswith("/") else f"/{shard_path}"
+    return f"{base}{suffix}"
+
+
+def _fetch_single_edge_bytes(
+    full_url: str,
+    *,
+    timeout_s: float,
+) -> tuple[bytes | None, str | None, str | None]:
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPSHandler(),
+    )
+    try:
+        with opener.open(full_url, timeout=timeout_s) as response:
+            body = response.read()
+            header_sha384 = response.headers.get("X-Depot-Shard-SHA384")
+    except urllib.error.HTTPError as exc:
+        return None, None, f"HTTP_ERROR:{exc.code}"
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return None, None, f"TRANSPORT_ERROR:{type(exc).__name__}"
+    return body, header_sha384, None
+
+
+def _parse_and_verify_edge_body(
+    body: bytes,
+    header_sha384: str | None,
+    *,
+    expected_root_sha384: str,
+    total_entries: int,
+    start_index: int,
+    verified_at_utc: str,
+    backpressure_decision: BackpressureDecision | None,
+) -> tuple[CdnShardVerificationReceipt | None, str, str | None]:
+    response_sha384 = hashlib.sha384(body).hexdigest()
+    if header_sha384 is not None:
+        normalized_header = header_sha384.strip().lower()
+        if not _is_valid_sha384_hex(normalized_header) or not hmac.compare_digest(
+            normalized_header, response_sha384
+        ):
+            return None, response_sha384, "HEADER_SHA384_MISMATCH"
+
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None, response_sha384, "MALFORMED_SHARD_JSON"
+
+    if not isinstance(payload, Mapping):
+        return None, response_sha384, "INVALID_SHARD_PAYLOAD_SCHEMA"
+
+    entries = payload.get("entries")
+    range_proof = payload.get("range_proof")
+    if not isinstance(entries, list) or not isinstance(range_proof, Mapping):
+        return None, response_sha384, "INVALID_SHARD_PAYLOAD_SCHEMA"
+
+    receipt = verify_cdn_shard_range_proof(
+        expected_root_sha384,
+        total_entries,
+        start_index,
+        entries,
+        range_proof,
+        verified_at_utc=verified_at_utc,
+        backpressure_decision=backpressure_decision,
+    )
+    if not receipt.valid:
+        joined = ",".join(receipt.errors) or "UNKNOWN"
+        return receipt, response_sha384, f"MERKLE_PROOF_INVALID:{joined}"
+    return receipt, response_sha384, None
+
+
+def fetch_and_verify_cdn_shard_http(
+    edge_urls: Sequence[str],
+    *,
+    expected_root_sha384: str,
+    total_entries: int,
+    start_index: int,
+    shard_path: str,
+    timeout_s: float = 10.0,
+    allow_loopback_only: bool = True,
+    verified_at_utc: str | None = None,
+    backpressure_decision: BackpressureDecision | None = None,
+) -> CdnShardHttpFetchReceipt:
+    """Fetch a CDN index shard over HTTP(S) with fail-closed multi-edge failover."""
+    timestamp = verified_at_utc or datetime.now(UTC).isoformat()
+    if backpressure_decision is not None and not backpressure_decision.allow:
+        return CdnShardHttpFetchReceipt(
+            valid=False,
+            selected_edge_url=None,
+            attempted_edges=(),
+            failed_edges=(),
+            failover_used=False,
+            verification_receipt=None,
+            response_sha384="",
+            fetched_at_utc=timestamp,
+            errors=(f"MIRROR_BACKPRESSURE_ACTIVE:{backpressure_decision.reason}",),
+        )
+
+    if not edge_urls:
+        return CdnShardHttpFetchReceipt(
+            valid=False,
+            selected_edge_url=None,
+            attempted_edges=(),
+            failed_edges=(),
+            failover_used=False,
+            verification_receipt=None,
+            response_sha384="",
+            fetched_at_utc=timestamp,
+            errors=("NO_EDGE_URLS_PROVIDED",),
+        )
+
+    attempted_edges: list[str] = []
+    failed_edges: list[tuple[str, str]] = []
+    last_receipt: CdnShardVerificationReceipt | None = None
+
+    for edge_url in edge_urls:
+        attempted_edges.append(edge_url)
+        url_error = _validate_edge_url(edge_url, allow_loopback_only=allow_loopback_only)
+        if url_error is not None:
+            failed_edges.append((edge_url, url_error))
+            continue
+
+        full_url = _build_shard_request_url(edge_url, shard_path)
+        body, header_sha384, fetch_error = _fetch_single_edge_bytes(
+            full_url,
+            timeout_s=timeout_s,
+        )
+        if fetch_error is not None or body is None:
+            failed_edges.append((edge_url, fetch_error or "EMPTY_RESPONSE"))
+            continue
+
+        receipt, response_sha384, verify_error = _parse_and_verify_edge_body(
+            body,
+            header_sha384,
+            expected_root_sha384=expected_root_sha384,
+            total_entries=total_entries,
+            start_index=start_index,
+            verified_at_utc=timestamp,
+            backpressure_decision=backpressure_decision,
+        )
+        if receipt is not None:
+            last_receipt = receipt
+        if verify_error is None and receipt is not None:
+            return CdnShardHttpFetchReceipt(
+                valid=True,
+                selected_edge_url=edge_url,
+                attempted_edges=tuple(attempted_edges),
+                failed_edges=tuple(failed_edges),
+                failover_used=bool(failed_edges),
+                verification_receipt=receipt,
+                response_sha384=response_sha384,
+                fetched_at_utc=timestamp,
+                errors=(),
+            )
+        failed_edges.append((edge_url, verify_error or "VERIFICATION_FAILED"))
+
+    return CdnShardHttpFetchReceipt(
+        valid=False,
+        selected_edge_url=None,
+        attempted_edges=tuple(attempted_edges),
+        failed_edges=tuple(failed_edges),
+        failover_used=len(attempted_edges) > 1,
+        verification_receipt=last_receipt,
+        response_sha384="",
+        fetched_at_utc=timestamp,
+        errors=tuple(f"{edge}:{reason}" for edge, reason in failed_edges),
+    )
+
+
 __all__ = [
     "CDN_SHARD_LEAF_DOMAIN_PREFIX",
     "CDN_SHARD_PROOF_SCHEMA_VERSION",
     "EMPTY_MERKLE_ROOT",
     "INTERNAL_DOMAIN_PREFIX",
+    "CdnShardHttpFetchReceipt",
     "CdnShardRangeProof",
     "CdnShardVerificationReceipt",
     "RangeProofNode",
@@ -506,6 +727,7 @@ __all__ = [
     "compute_internal_hash",
     "compute_shard_leaf_hash",
     "compute_shard_merkle_root",
+    "fetch_and_verify_cdn_shard_http",
     "generate_cdn_shard_range_proof",
     "verify_cdn_shard_range_proof",
 ]
