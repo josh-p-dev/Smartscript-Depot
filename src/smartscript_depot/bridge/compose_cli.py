@@ -31,6 +31,18 @@ from smartscript_depot.bridge._cli_shared import (
     sha384_canonical_json,
     utc_now_iso,
 )
+from smartscript_depot.bridge._compose_presets import (
+    COMPOSE_PRESETS,
+    COMPOSE_SCHEMA_VERSION,
+    DEFAULT_READ_ONLY_POLICY,
+    PRECEDENCE_RULE,
+    PRESET_OFFLINE_POLICY,
+    add_compose_preset_args,
+    build_compose_report,
+    resolve_preset_packs,
+    select_compose_policy,
+    write_adoption_receipt,
+)
 from smartscript_depot.bridge.plan_cli import evaluate_pack_trust
 from smartscript_depot.bridge.trust_cli import TrustStoreError
 from smartscript_depot.core.dag import (
@@ -65,11 +77,9 @@ from smartscript_depot.meta.composer import (
 from smartscript_depot.security.capability_policy_engine import (
     CapabilityFinding,
     CapabilityPolicy,
-    CapabilityPolicyRule,
     PolicyAction,
     PolicyLoadError,
     evaluate_manifest_permissions,
-    load_capability_policy,
 )
 from smartscript_depot.security.revocation_transparency_log import (
     CheckpointIntegrityError,
@@ -77,26 +87,12 @@ from smartscript_depot.security.revocation_transparency_log import (
 )
 from smartscript_depot.verification.effect_checker import check_manifest_effects
 
-COMPOSE_SCHEMA_VERSION = "depot.bridge.compose.v1"
-PRECEDENCE_RULE = "DENY > AUDIT > ALLOW"
-
-DEFAULT_READ_ONLY_POLICY = CapabilityPolicy(
-    policy_id="compose-default-read-only",
-    rules=(
-        CapabilityPolicyRule(
-            rule_id="allow-read-only",
-            action=PolicyAction.ALLOW,
-            capabilities=("read_only",),
-            reason="Default composition policy allows read_only effects only.",
-        ),
-    ),
-    default_action=PolicyAction.DENY,
-)
-
 __all__ = [
+    "COMPOSE_PRESETS",
     "COMPOSE_SCHEMA_VERSION",
     "DEFAULT_READ_ONLY_POLICY",
     "PRECEDENCE_RULE",
+    "PRESET_OFFLINE_POLICY",
     "compose_packs",
     "format_compose_plain",
     "main",
@@ -493,6 +489,7 @@ def _execute_pack_chain(
                 depends_on=depends_on,
                 input_map=input_map,
                 on_rollback=_make_rollback(pack.uri),
+                pack_uri=pack.uri,
             )
         )
         prev_step_id = step_id
@@ -505,47 +502,12 @@ def _execute_pack_chain(
     )
 
 
-def _build_compose_report(
-    *,
-    ok: bool,
-    mode: str,
-    goal: str,
-    executed_at_utc: str,
-    elapsed_ms: float,
-    policy: CapabilityPolicy,
-    policy_path: str | None,
-    policy_reports: list[dict[str, Any]],
-    violations: list[dict[str, Any]],
-    plan_digest: str,
-    plan_stages: list[dict[str, Any]],
-    execution: dict[str, Any] | None,
-    receipt_payload: Mapping[str, Any],
-) -> dict[str, Any]:
-    return {
-        "schema_version": COMPOSE_SCHEMA_VERSION,
-        "ok": ok,
-        "mode": mode,
-        "goal": goal,
-        "executed_at_utc": executed_at_utc,
-        "elapsed_ms": elapsed_ms,
-        "policy_gate": {
-            "passed": not violations,
-            "policy_id": policy.policy_id,
-            "policy_source": str(policy_path) if policy_path else "builtin:compose-default-read-only",
-            "precedence": PRECEDENCE_RULE,
-            "pack_verdicts": policy_reports,
-            "violations": violations,
-        },
-        "plan": {"plan_digest_sha384": plan_digest, "stage_count": len(plan_stages), "stages": plan_stages},
-        "execution": execution,
-        "receipt_digest_sha384": sha384_canonical_json(receipt_payload),
-    }
-
-
 def compose_packs(
     goal: str,
     *,
     packs: Sequence[str] | None = None,
+    preset: str | None = None,
+    emit_adoption_receipt: str | None = None,
     packs_dirs: Sequence[str] | None = None,
     registry_roots: Sequence[str] | None = None,
     index_path: str | None = None,
@@ -561,6 +523,8 @@ def compose_packs(
 ) -> tuple[dict[str, Any], int]:
     """Run the 4-stage multi-pack composition pipeline and return (report, exit_code)."""
     t0 = time.perf_counter()
+    resolved_packs, effective_offline, match_source = resolve_preset_packs(preset, packs, offline=offline)
+
     registry, reg_roots = _build_registry(
         packs_dirs=packs_dirs,
         registry_roots=registry_roots,
@@ -569,21 +533,21 @@ def compose_packs(
         public_key=public_key,
     )
     selected = (
-        [_load_resolved_pack(t, registry, stage_index=i, match_score=1.0, match_source="explicit_pack") for i, t in enumerate(packs, start=1)]
-        if packs
+        [_load_resolved_pack(t, registry, stage_index=i, match_score=1.0, match_source=match_source) for i, t in enumerate(resolved_packs, start=1)]
+        if resolved_packs
         else _discover_matching_packs(goal, registry=registry, packs_dirs=packs_dirs, reg_roots=reg_roots, index_path=index_path, limit=limit)
     )
     if pqc_strict:
         _verify_selected_packs_pqc_strict(selected, registry, envelope_path=envelope)
 
-    policy = load_capability_policy(policy_path) if policy_path is not None else DEFAULT_READ_ONLY_POLICY
+    policy = select_compose_policy(policy_path, preset, DEFAULT_READ_ONLY_POLICY)
     policy_reports = [_evaluate_pack_policy_gate(pack, policy) for pack in selected]
     violations = [rep for rep in policy_reports if not rep["allowed"]]
     plan_stages = [_build_plan_stage(pack, rep, registry) for pack, rep in zip(selected, policy_reports, strict=True)]
-    plan_digest = sha384_canonical_json({"goal": goal, "policy_id": policy.policy_id, "stages": plan_stages})
+    plan_digest = sha384_canonical_json({"goal": goal, "preset": preset, "policy_id": policy.policy_id, "stages": plan_stages})
     executed_at_utc = utc_now_iso()
     common_kw: dict[str, Any] = {
-        "goal": goal,
+        "goal": goal or (f"preset:{preset}" if preset else ""),
         "executed_at_utc": executed_at_utc,
         "policy": policy,
         "policy_path": policy_path,
@@ -594,21 +558,25 @@ def compose_packs(
     }
     if violations:
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-        return _build_compose_report(**common_kw, ok=False, mode="dry_run" if dry_run else "live", elapsed_ms=elapsed_ms, execution=None, receipt_payload={"ok": False, "plan_digest_sha384": plan_digest, "violations": violations}), 1
+        return build_compose_report(**common_kw, ok=False, mode="dry_run" if dry_run else "live", elapsed_ms=elapsed_ms, execution=None, receipt_payload={"ok": False, "plan_digest_sha384": plan_digest, "violations": violations}), 1
     if dry_run:
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-        return _build_compose_report(**common_kw, ok=True, mode="dry_run", elapsed_ms=elapsed_ms, execution=None, receipt_payload={"ok": True, "mode": "dry_run", "plan_digest_sha384": plan_digest}), 0
+        return build_compose_report(**common_kw, ok=True, mode="dry_run", elapsed_ms=elapsed_ms, execution=None, receipt_payload={"ok": True, "mode": "dry_run", "plan_digest_sha384": plan_digest}), 0
 
-    chain_receipt = _execute_pack_chain(selected, registry=registry, initial_inputs=initial_inputs or {}, offline=offline, pqc_strict=pqc_strict)
+    chain_receipt = _execute_pack_chain(selected, registry=registry, initial_inputs=initial_inputs or {}, offline=effective_offline, pqc_strict=pqc_strict)
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
     exec_ok = chain_receipt.status == "succeeded"
-    return _build_compose_report(
+    adoption_receipt = chain_receipt.to_adoption_receipt_dict()
+    if emit_adoption_receipt:
+        write_adoption_receipt(emit_adoption_receipt, adoption_receipt)
+    return build_compose_report(
         **common_kw,
         ok=exec_ok,
         mode="live",
         elapsed_ms=elapsed_ms,
         execution=chain_receipt.to_dict(),
         receipt_payload={"ok": exec_ok, "plan_digest_sha384": plan_digest, "chain_provenance_sha384": chain_receipt.chain_provenance_sha384, "status": chain_receipt.status},
+        adoption_receipt=adoption_receipt if exec_ok else None,
     ), (0 if exec_ok else 1)
 
 
@@ -671,6 +639,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("goal", nargs="*", help="Goal description used to discover and rank matching packs.")
     parser.add_argument("--pack", action="append", default=None, help="Explicit pack URI or path to include in the chain (repeatable).")
+    add_compose_preset_args(parser)
     parser.add_argument("--packs-dir", action="append", default=None, help="Local pack directory to include (repeatable).")
     add_common_cli_args(parser, registry_root=True)
     parser.add_argument("--index", default=None, help="Path to a depot index manifest JSON file.")
@@ -700,6 +669,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         report, exit_code = compose_packs(
             goal_text,
             packs=args.pack,
+            preset=args.preset,
+            emit_adoption_receipt=args.emit_adoption_receipt,
             packs_dirs=args.packs_dir,
             registry_roots=args.registry_root,
             index_path=args.index,
