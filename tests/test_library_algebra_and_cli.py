@@ -348,6 +348,13 @@ class TestIdeaDistillerObsidianContextDescend:
         after_snapshot = _snapshot_tree(vault)
         assert after_snapshot == before_snapshot
 
+        # Untrusted host-path leaks in raw_text still fail the airlock fence even with local vault_root.
+        syn_win = "C:" + "\\" + "Us" + "ers" + "\\" + "leakuser" + "\\" + "secret.txt"
+        blocked = distiller.to_comb()({"raw_text": f"leak={syn_win}", "vault_root": vault})
+        assert blocked.ok is False
+        assert blocked.verdict == "VIOLATION"
+        assert "AIRLOCK_VIOLATION" in str(blocked.error)
+
 
 class TestCliVerbs:
     def test_mcp_help_exits_zero_without_importing_mcp_server(
