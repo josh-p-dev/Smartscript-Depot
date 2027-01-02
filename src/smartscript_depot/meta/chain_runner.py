@@ -9,9 +9,21 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from smartscript_depot.constitution.kernel import canonical_json_bytes
+from smartscript_depot.meta._chain_checkpoint import (
+    CHECKPOINT_SCHEMA_VERSION,
+    ChainCheckpoint,
+    ReplayParityResult,
+    build_chain_checkpoint,
+    compare_chain_replay,
+    compute_checkpoint_sha384,
+    load_chain_checkpoint,
+    save_chain_checkpoint,
+    validate_checkpoint_for_chain,
+)
 from smartscript_depot.meta.composer import SmartScriptComposer, validate_opaque_s0_leaf
 from smartscript_depot.meta.stage_controller import ActiveDoPinStore, StageController
 
@@ -513,6 +525,25 @@ def _execute_lifo_rollbacks(
     return receipts
 
 
+def _step_receipt_from_dict(raw: Mapping[str, Any]) -> StepExecutionReceipt:
+    return StepExecutionReceipt(
+        step_id=str(raw["step_id"]),
+        status=str(raw["status"]),
+        started_utc=str(raw["started_utc"]),
+        completed_utc=str(raw["completed_utc"]),
+        input_sha384=str(raw["input_sha384"]),
+        output_sha384=str(raw["output_sha384"]),
+        prev_provenance_sha384=str(raw["prev_provenance_sha384"]),
+        dep_provenance_sha384s={str(k): str(v) for k, v in dict(raw["dep_provenance_sha384s"]).items()},
+        step_provenance_sha384=str(raw["step_provenance_sha384"]),
+        error=raw.get("error"),
+        output_preview=copy.deepcopy(raw.get("output_preview")),
+        gear_tier=raw.get("gear_tier"),
+        pack_uri=str(raw.get("pack_uri", "")),
+        elapsed_ms=float(raw.get("elapsed_ms", 0.0)),
+    )
+
+
 def run_pack_chain(
     steps: Sequence[ChainStepSpec],
     *,
@@ -521,6 +552,8 @@ def run_pack_chain(
     composer: SmartScriptComposer | None = None,
     pin_store: ActiveDoPinStore | None = None,
     stage_controller: StageController | None = None,
+    checkpoint_path: str | Path | None = None,
+    resume_from: str | Path | None = None,
 ) -> ChainExecutionReceipt:
     """Execute a validated pack chain DAG with deterministic passing, rollback, and SHA-384 provenance."""
     ordered = topological_sort_steps(steps)
@@ -528,6 +561,15 @@ def run_pack_chain(
 
     for step in ordered:
         _validate_step_guards(step, composer)
+
+    loaded_checkpoint: ChainCheckpoint | None = None
+    if resume_from is not None:
+        loaded_checkpoint = load_chain_checkpoint(resume_from)
+        validate_checkpoint_for_chain(
+            loaded_checkpoint,
+            chain_id=chain_id,
+            execution_order=execution_order,
+        )
 
     pin_snapshot = pin_store.snapshot_pin() if pin_store is not None else None
     stage_snapshot = stage_controller.snapshot_state() if stage_controller is not None else None
@@ -540,11 +582,25 @@ def run_pack_chain(
     tier_counts: dict[str, int] = dict.fromkeys(_GEAR_TIERS, 0)
     pack_uris: list[str] = []
     completed: list[tuple[ChainStepSpec, dict[str, Any], Any]] = []
+    completed_step_ids: list[str] = []
+    skipped_step_ids: set[str] = set()
     prev_prov = ""
     failed_step_id: str | None = None
     failure_error: str | None = None
 
+    if loaded_checkpoint is not None:
+        step_outputs = copy.deepcopy(loaded_checkpoint.step_outputs)
+        step_provenances = dict(loaded_checkpoint.step_provenances)
+        step_receipts = [_step_receipt_from_dict(r) for r in loaded_checkpoint.step_receipts]
+        tier_counts = _normalize_tier_counts(loaded_checkpoint.tier_counts)
+        pack_uris = [str(uri) for uri in loaded_checkpoint.pack_uris if str(uri).strip()]
+        completed_step_ids = list(loaded_checkpoint.completed_step_ids)
+        skipped_step_ids = set(completed_step_ids)
+        prev_prov = loaded_checkpoint.prev_provenance_sha384
+
     for step in ordered:
+        if step.step_id in skipped_step_ids:
+            continue
         step_started = _utc_now_iso()
         step_t0 = time.perf_counter()
         explicit_tier = _normalize_gear_tier(step.gear_tier)
@@ -675,6 +731,20 @@ def run_pack_chain(
         step_provenances[step.step_id] = prov
         prev_prov = prov
         completed.append((step, step_input, output))
+        completed_step_ids.append(step.step_id)
+        if checkpoint_path is not None:
+            ckpt = build_chain_checkpoint(
+                chain_id=chain_id,
+                execution_order=execution_order,
+                completed_step_ids=completed_step_ids,
+                step_outputs=step_outputs,
+                step_receipts=step_receipts,
+                step_provenances=step_provenances,
+                prev_provenance_sha384=prev_prov,
+                tier_counts=tier_counts,
+                pack_uris=pack_uris,
+            )
+            save_chain_checkpoint(checkpoint_path, ckpt)
 
     rollback_receipts: list[RollbackReceipt] = []
     pin_rolled_back = False
@@ -739,6 +809,8 @@ class PackChainRunner:
         *,
         chain_id: str = "chain",
         initial_inputs: Mapping[str, Any] | None = None,
+        checkpoint_path: str | Path | None = None,
+        resume_from: str | Path | None = None,
     ) -> ChainExecutionReceipt:
         return run_pack_chain(
             steps,
@@ -747,19 +819,30 @@ class PackChainRunner:
             composer=self.composer,
             pin_store=self.pin_store,
             stage_controller=self.stage_controller,
+            checkpoint_path=checkpoint_path,
+            resume_from=resume_from,
         )
 
 
 __all__ = [
     "ADOPTION_RECEIPT_SCHEMA_VERSION",
+    "CHECKPOINT_SCHEMA_VERSION",
+    "ChainCheckpoint",
     "ChainExecutionReceipt",
     "ChainStepError",
     "ChainStepSpec",
     "ChainValidationError",
     "PackChainRunner",
     "PackChainStep",
+    "ReplayParityResult",
     "RollbackReceipt",
     "StepExecutionReceipt",
+    "build_chain_checkpoint",
+    "compare_chain_replay",
+    "compute_checkpoint_sha384",
+    "load_chain_checkpoint",
     "run_pack_chain",
+    "save_chain_checkpoint",
     "topological_sort_steps",
+    "validate_checkpoint_for_chain",
 ]
