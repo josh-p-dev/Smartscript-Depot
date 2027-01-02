@@ -13,6 +13,11 @@ from pathlib import Path
 from typing import Any
 
 from smartscript_depot import __version__
+from smartscript_depot.bridge._cli_registry import (
+    build_command_index,
+    discover_cli_entries,
+    dispatch_lazy_command,
+)
 from smartscript_depot.bridge.jsonrpc import JsonRpcServer, _local_doctor, _serialize_manifest
 from smartscript_depot.core.dag import topological_sort_steps
 from smartscript_depot.core.executor import DagExecutor
@@ -248,6 +253,14 @@ def _build_parser() -> argparse.ArgumentParser:
     revoke_p.add_argument("--reason", default="compromised", help="Revocation reason (default: compromised).")
     revoke_p.add_argument("--epoch", type=int, default=None, help="Optional key epoch.")
     revoke_p.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    for entry in discover_cli_entries(builtin_commands=_BUILTIN_COMMANDS):
+        sub.add_parser(
+            entry.command,
+            aliases=list(entry.aliases),
+            help=entry.help_text,
+            add_help=False,
+        )
 
     return parser
 
@@ -1304,10 +1317,22 @@ _COMMAND_HANDLERS: dict[str, Callable[[argparse.Namespace, PackRegistry], int]] 
 }
 
 
+_BUILTIN_COMMANDS: frozenset[str] = frozenset(_COMMAND_HANDLERS)
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for ``smartscript-depot``."""
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and not raw_argv[0].startswith("-"):
+        lazy_index = build_command_index(
+            discover_cli_entries(builtin_commands=_BUILTIN_COMMANDS)
+        )
+        lazy_entry = lazy_index.get(raw_argv[0])
+        if lazy_entry is not None:
+            return dispatch_lazy_command(lazy_entry, raw_argv[1:])
+
     parser = _build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
     registry = PackRegistry()
 
     handler = _COMMAND_HANDLERS.get(args.command)
