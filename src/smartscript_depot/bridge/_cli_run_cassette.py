@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+_logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     import argparse
@@ -35,7 +38,11 @@ def _try_default_router() -> Any:
         return None
     try:
         return CapabilityRouter()
-    except Exception:  # noqa: BLE001
+    except (ImportError, OSError, RuntimeError, ValueError, TypeError, AttributeError) as exc:
+        _logger.debug(
+            "Default CapabilityRouter unavailable: %s",
+            type(exc).__name__,
+        )
         return None
 
 
