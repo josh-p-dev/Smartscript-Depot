@@ -14,7 +14,9 @@ from typing import Any
 
 from smartscript_depot.config.providers import JevS1Client
 from smartscript_depot.constitution.kernel import check_airlock
+from smartscript_depot.core.executor import DagExecutor
 from smartscript_depot.core.registry import PackRegistry
+from smartscript_depot.meta._do_executor import execute_routed_pack
 from smartscript_depot.meta._do_stack import do_frame_scope
 from smartscript_depot.meta.composer import SmartScriptComposer
 from smartscript_depot.meta.stage_controller import ActiveDoPinStore, StageController
@@ -96,6 +98,7 @@ class DoRouter:
         self, *, registry: PackRegistry | None = None, stage_controller: StageController | None = None,
         pin_store: ActiveDoPinStore | None = None, composer: SmartScriptComposer | None = None,
         cells_dir: Path | str | None = None, jev_client: JevS1Client | None = None, enable_live_s1: bool = True,
+        executor: DagExecutor | None = None,
     ) -> None:
         self.registry = registry or PackRegistry()
         for ns in ("meta", "verify"):
@@ -103,7 +106,7 @@ class DoRouter:
                 self.registry.register_root(ns, _PACKS_ROOT / ns)
         self.stage_controller = stage_controller or StageController()
         self.pin_store, self.composer = pin_store, composer or SmartScriptComposer()
-        self.jev_client, self.enable_live_s1 = jev_client, enable_live_s1
+        self.jev_client, self.enable_live_s1, self.executor = jev_client, enable_live_s1, executor
         self._cells: dict[str, tuple[Callable[..., Any], bool]] = {}
         self.register_cell("verify/slice", verify_slice, read_only=True)
         if cells_dir is not None:
@@ -227,11 +230,20 @@ class DoRouter:
                 outputs["composed"] = self.composer.compose(intent, parameters=ctx)
             elif route == "PASS_THROUGH":
                 status = "fallback"
-            s2_ms = (time.perf_counter() - t_s2) * 1000.0
+            s2_ms, execute_ms = (time.perf_counter() - t_s2) * 1000.0, 0.0
+            if route in {"ROUTE_TO_EXISTING", "AUTO_COMPOSE_NOW"}:
+                exec_out, execute_ms, exec_err = execute_routed_pack(
+                    route=route, intent=intent, context=ctx, decision=decision,
+                    registry=self.registry, executor=self.executor, composed=outputs.get("composed"),
+                )
+                if exec_out is not None:
+                    outputs["execution"] = exec_out
+                if exec_err is not None:
+                    status = exec_err
             self.stage_controller.record_execution(succeeded=(status != "error"), escaped=(route == "PASS_THROUGH"))
             return build_signed_do_receipt(
                 status=status, route=route, pack_uri="depot://meta/do", pack_version="0.2.0",
                 capability_stage=self.stage_controller.stage,
-                latency_ms={"s0": 0.0, "s1": s1_ms, "s2_compose": s2_ms, "execute": 0.0},
-                outputs=outputs, n_minus_1_rollback_ref=self._record_pin(True), secret_key=secret_key,
+                latency_ms={"s0": 0.0, "s1": s1_ms, "s2_compose": s2_ms, "execute": execute_ms},
+                outputs=outputs, n_minus_1_rollback_ref=self._record_pin(status != "error"), secret_key=secret_key,
             )
