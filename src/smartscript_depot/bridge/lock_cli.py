@@ -9,13 +9,21 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
-import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from smartscript_depot.bridge._cli_shared import (
+    ArgDef,
+    CliSpec,
+    SubparserSpec,
+    atomic_write_bytes,
+    canonical_json_bytes,
+    emit_error,
+    emit_json_or_text,
+    run_cli_main,
+)
 from smartscript_depot.feed.attestation import (
     LOCKFILE_SCHEMA_VERSION,
     build_pack_lockfile,
@@ -24,65 +32,24 @@ from smartscript_depot.feed.attestation import (
 
 DEFAULT_LOCKFILE_PATH = Path("packs.lock.json")
 
-__all__ = [
-    "DEFAULT_LOCKFILE_PATH",
-    "LOCKFILE_SCHEMA_VERSION",
-    "LockCliError",
-    "main",
-]
+_COMMON_ARGS: tuple[ArgDef, ...] = (
+    (("--packs-dir",), {"required": True}),
+    (("--pqc-strict",), {"action": "store_true"}),
+    (("--trust-store-dir",), {"default": None}),
+    (("--trust-store",), {"default": None}),
+    (("--revocation-log",), {"default": None}),
+    (("--checkpoint",), {"default": None}),
+)
+
+__all__ = ["DEFAULT_LOCKFILE_PATH", "LOCKFILE_SCHEMA_VERSION", "LockCliError", "main"]
 
 
 class LockCliError(ValueError):
     """Raised when lockfile CLI persistence or input validation fails closed."""
 
 
-def _canonical_json_bytes(payload: Mapping[str, Any]) -> bytes:
-    return json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-    ).encode("ascii")
-
-
-def _atomic_write_bytes(target: Path, data: bytes) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=target.parent,
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as fh:
-            tmp_path = Path(fh.name)
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, target)
-    except OSError as exc:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-        msg = f"Atomic write failed for {target}: {exc}"
-        raise LockCliError(msg) from exc
-
-
-def _emit(payload: Mapping[str, Any], *, as_json: bool) -> None:
-    if as_json:
-        print(json.dumps(dict(payload), indent=2, sort_keys=True, ensure_ascii=True))
-        return
-    for key, value in payload.items():
-        print(f"{key}: {value}")
-
-
-def _emit_error(error_code: str, message: str, *, as_json: bool) -> int:
-    payload = {"ok": False, "error_code": error_code, "error": message}
-    if as_json:
-        print(json.dumps(payload, sort_keys=True, ensure_ascii=True), file=sys.stderr)
-    else:
-        print(f"ERROR [{error_code}]: {message}", file=sys.stderr)
-    return 1
+def _format_kv(payload: Mapping[str, Any]) -> str:
+    return "\n".join(f"{key}: {value}" for key, value in payload.items())
 
 
 def _cmd_lock(args: argparse.Namespace) -> int:
@@ -96,8 +63,11 @@ def _cmd_lock(args: argparse.Namespace) -> int:
         revocation_checkpoint_path=args.checkpoint,
     )
     output_path = Path(args.output)
-    _atomic_write_bytes(output_path, _canonical_json_bytes(lockfile))
-
+    try:
+        atomic_write_bytes(output_path, canonical_json_bytes(lockfile), fsync=True)
+    except OSError as exc:
+        msg = f"Atomic write failed for {output_path}: {exc}"
+        raise LockCliError(msg) from exc
     summary = {
         "ok": True,
         "command": "lock",
@@ -107,21 +77,16 @@ def _cmd_lock(args: argparse.Namespace) -> int:
         "pqc_strict": lockfile["pqc_strict"],
         "lockfile_sha384": lockfile["lockfile_sha384"],
     }
-    _emit(summary, as_json=bool(args.json))
+    emit_json_or_text(summary, as_json=bool(args.json), plain_formatter=_format_kv)
     return 0
 
 
 def _cmd_verify_lock(args: argparse.Namespace) -> int:
     lockfile_path = Path(args.lockfile)
     try:
-        raw_text = lockfile_path.read_text(encoding="utf-8")
-        lockfile = json.loads(raw_text)
+        lockfile = json.loads(lockfile_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        return _emit_error(
-            "lockfile_read_error",
-            f"Failed to read lockfile {lockfile_path}: {exc}",
-            as_json=bool(args.json),
-        )
+        return emit_error("lockfile_read_error", f"Failed to read lockfile {lockfile_path}: {exc}", as_json=bool(args.json))
 
     report = verify_pack_lockfile(
         lockfile,
@@ -133,73 +98,49 @@ def _cmd_verify_lock(args: argparse.Namespace) -> int:
         revocation_checkpoint_path=args.checkpoint,
         allow_extra_packs=bool(args.allow_extra_packs),
     )
-    payload: dict[str, Any] = {
-        "command": "verify-lock",
-        "lockfile_path": str(lockfile_path),
-        **report.to_dict(),
-    }
+    payload: dict[str, Any] = {"command": "verify-lock", "lockfile_path": str(lockfile_path), **report.to_dict()}
     if report.ok:
-        _emit(payload, as_json=bool(args.json))
+        emit_json_or_text(payload, as_json=bool(args.json), plain_formatter=_format_kv)
         return 0
     if args.json:
         print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=True), file=sys.stderr)
     else:
-        print(
-            f"FAILED [verify-lock]: {len(report.errors)} issue(s) detected in {lockfile_path}",
-            file=sys.stderr,
-        )
+        print(f"FAILED [verify-lock]: {len(report.errors)} issue(s) detected in {lockfile_path}", file=sys.stderr)
         for err in report.errors:
             print(f"  - {err}", file=sys.stderr)
     return 1
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="smartscript-depot-lock",
-        description="Deterministic SHA-384 and FIPS 205 pack lockfile CLI.",
-    )
-    sub = parser.add_subparsers(dest="command", required=True)
+def _dispatch(args: argparse.Namespace) -> int:
+    return (_cmd_lock if args.command == "lock" else _cmd_verify_lock)(args)
 
-    lock_p = sub.add_parser("lock", help="Generate a deterministic pack lockfile.")
-    lock_p.add_argument("--packs-dir", required=True)
-    lock_p.add_argument("-o", "--output", default=str(DEFAULT_LOCKFILE_PATH))
-    lock_p.add_argument("--pqc-strict", action="store_true")
-    lock_p.add_argument("--trust-store-dir", default=None)
-    lock_p.add_argument("--trust-store", default=None)
-    lock_p.add_argument("--revocation-log", default=None)
-    lock_p.add_argument("--checkpoint", default=None)
-    lock_p.add_argument("--generated-utc", default=None)
-    lock_p.add_argument("--json", action="store_true")
 
-    verify_p = sub.add_parser(
-        "verify-lock",
-        help="Verify a packs directory against a deterministic lockfile fail-closed.",
-    )
-    verify_p.add_argument("--packs-dir", required=True)
-    verify_p.add_argument("-l", "--lockfile", default=str(DEFAULT_LOCKFILE_PATH))
-    verify_p.add_argument("--pqc-strict", action="store_true")
-    verify_p.add_argument("--trust-store-dir", default=None)
-    verify_p.add_argument("--trust-store", default=None)
-    verify_p.add_argument("--revocation-log", default=None)
-    verify_p.add_argument("--checkpoint", default=None)
-    verify_p.add_argument("--allow-extra-packs", action="store_true")
-    verify_p.add_argument("--json", action="store_true")
-
-    return parser
+_CLI_SPEC = CliSpec(
+    prog="smartscript-depot-lock",
+    description="Deterministic SHA-384 and FIPS 205 pack lockfile CLI.",
+    handler=_dispatch,
+    subparsers=(
+        SubparserSpec(
+            name="lock",
+            help="Generate a deterministic pack lockfile.",
+            args=(*_COMMON_ARGS, (("-o", "--output"), {"default": str(DEFAULT_LOCKFILE_PATH)}), (("--generated-utc",), {"default": None})),
+            add_json=True,
+        ),
+        SubparserSpec(
+            name="verify-lock",
+            help="Verify a packs directory against a deterministic lockfile fail-closed.",
+            args=(*_COMMON_ARGS, (("-l", "--lockfile"), {"default": str(DEFAULT_LOCKFILE_PATH)}), (("--allow-extra-packs",), {"action": "store_true"})),
+            add_json=True,
+        ),
+    ),
+    error_types=(LockCliError, ValueError, OSError),
+    default_error_code="lock_cli_error",
+)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point for the deterministic pack lockfile CLI."""
-    parser = _build_parser()
-    args = parser.parse_args(argv)
-    handlers = {
-        "lock": _cmd_lock,
-        "verify-lock": _cmd_verify_lock,
-    }
-    try:
-        return handlers[args.command](args)
-    except (LockCliError, ValueError, OSError) as exc:
-        return _emit_error("lock_cli_error", str(exc), as_json=bool(getattr(args, "json", False)))
+    return run_cli_main(_CLI_SPEC, argv)
 
 
 if __name__ == "__main__":
