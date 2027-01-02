@@ -31,7 +31,9 @@ __all__ = [
     "SPDXParseError",
     "SPDXWithExpression",
     "audit_pack_spdx_licenses",
+    "extract_spdx_license_ids",
     "parse_spdx_expression",
+    "validate_spdx_expression",
 ]
 
 _OPERATORS: frozenset[str] = frozenset({"AND", "OR", "WITH"})
@@ -242,6 +244,45 @@ def parse_spdx_expression(expression: str) -> SPDXExpression:
         raise SPDXParseError("SPDX expression must not be empty or whitespace.")
     tokens = _tokenize_spdx(expression)
     return _SPDXParser(tokens, expression).parse()
+
+
+def _collect_expression_ids(expr: SPDXExpression, target: set[str]) -> None:
+    """Recursively collect SPDX license identifier tokens from an AST."""
+    if isinstance(expr, SPDXLicenseId):
+        target.add(str(expr))
+        return
+    if isinstance(expr, SPDXWithExpression):
+        target.add(str(expr.license_expr))
+        target.add(str(expr))
+        return
+    _collect_expression_ids(expr.left, target)
+    _collect_expression_ids(expr.right, target)
+
+
+def extract_spdx_license_ids(expression: str | SPDXExpression) -> tuple[str, ...]:
+    """Return sorted unique SPDX license identifiers present in ``expression``."""
+    ast = parse_spdx_expression(expression) if isinstance(expression, str) else expression
+    collected: set[str] = set()
+    _collect_expression_ids(ast, collected)
+    return tuple(sorted(collected))
+
+
+def validate_spdx_expression(expression: str) -> tuple[bool, str, tuple[str, ...]]:
+    """Validate an SPDX license expression without raising.
+
+    Returns ``(valid, detail, license_ids)`` where ``detail`` is the normalized
+    expression string when valid or the parse error message when invalid.
+    """
+    if not isinstance(expression, str):
+        return False, f"SPDX expression must be a string, got {type(expression).__name__}", ()
+    stripped = expression.strip()
+    if not stripped:
+        return False, "SPDX expression must not be empty or whitespace.", ()
+    try:
+        ast = parse_spdx_expression(stripped)
+    except SPDXParseError as exc:
+        return False, str(exc), ()
+    return True, str(ast), extract_spdx_license_ids(ast)
 
 
 @dataclass(frozen=True)
