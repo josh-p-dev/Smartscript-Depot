@@ -54,7 +54,7 @@ consent.
 
 SmartScript Depot is **useful on its own** and serves as the **composable SmartScript & verification backbone for Fractalpus**:
 
-- **Standalone (`v0.37.0`):** Pure Python 3.11+ standard library (`dependencies = []`), deterministic `$0` local execution via `--offline --json`, fail-closed capability policies and egress airlock, **FIPS 205 `SLH-DSA` + `SHA-384`** post-quantum signed packs, **16 bundled `depot://library/*` packs**, and a universal dual-framed **stdio MCP server** (`smartscript-depot mcp`).
+- **Standalone (`v0.37.0`):** Pure Python 3.11+ standard library (`dependencies = []`), deterministic `$0` local execution via `--offline --json`, fail-closed capability policies and egress airlock, **FIPS 205 `SLH-DSA` + `SHA-384`** post-quantum signed packs, **20 bundled `depot://library/*` packs**, and a universal dual-framed **stdio MCP server** (`smartscript-depot mcp`).
 - **Fractalpus & CI Integration:** Plug SmartScript Depot directly into CI pipelines and Fractalpus's composable SmartScript & adoption cockpit:
 
 ```bash
@@ -243,27 +243,31 @@ gate_ability = "s1_gate"
 
 ---
 
-## Bundled `depot://library/*` Packs (16)
+## Bundled `depot://library/*` Packs (20)
 
-All 16 packs ship inside the wheel under `src/smartscript_depot/packs/library/` with zero third-party runtime dependencies:
+All 20 packs ship inside the wheel under `src/smartscript_depot/packs/library/` with zero third-party runtime dependencies:
 
 | Pack URI | Description |
 | :--- | :--- |
 | `depot://library/barge-in-turn` | Concise spoken response formatter paired with an async non-cancelling background-job handoff state machine supporting `<50ms` TTS interrupt. |
 | `depot://library/ci-failure-triage` | Structured CI log classification, failure signature deduplication, and minimal reproducer extraction across S0/S1/S2. |
 | `depot://library/discussion-triage-and-reply` | Idempotent 3-gear GitHub Discussion triage and fail-closed airlocked reply engine with deterministic `content_sha256` markers. |
+| `depot://library/exorcise-audit` | Deterministic offline audit for dead private symbols, monolith LOC drift, duplicate content, and stale temporary repository artifacts. |
 | `depot://library/idea-distiller` | Transforms raw stream-of-consciousness notes into a verbatim archive plus atomic concept nodes, tags, entities, and `[[wikilinks]]`. |
 | `depot://library/intent-router` | S0 input normalization plus calibrated S1 (`<180ms`) intent classification across pluggable app skills with S2 escalation on ambiguity. |
 | `depot://library/living-issue-auditor` | 3-gear anti-hollowing and anti-slop rubric auditor for living GitHub issues across S0 checks, S1 cyclic rubric gating, and S2 remediation. |
 | `depot://library/living-issue-author` | 3-gear living-doc spec author for Epics, Issues, and Sub-Issues with fail-closed airlock scrubbing and grounded repo citations. |
 | `depot://library/living-issue-context-packer` | Hierarchical 3-gear context packer performing role × level × relevance-filtered progressive disclosure with digest deduplication. |
 | `depot://library/living-issue-memory-sync` | Idempotent 3-gear decision-log and memory patch engine for living GitHub issues with PR/SHA/file receipt extraction. |
+| `depot://library/plan-roadmap` | Deterministic offline roadmap and epic decomposition checker validating file-ownership disjointness, dependency acyclicity, and parallel waves. |
 | `depot://library/public-hygiene-scrubber` | Fail-closed detection and redaction check for secrets, API tokens, private keys, and machine-local host paths prior to public egress. |
 | `depot://library/release-asset-verifier` | Deterministic integrity verification for release wheel, sdist, and `SHA256SUMS` manifests before publishing or installing artifacts. |
 | `depot://library/rich-feedback-synthesis` | 3-gear feedback synthesizer enforcing anti-sparsity gating, capability outcome breakdowns, and Bucket-A airlock redaction. |
 | `depot://library/role-evolver` | 3-gear specialist role minting, evolution, and autophagy SmartScript with fail-closed Immutable Kernel guard and ceiling validation. |
+| `depot://library/security-hygiene` | Deterministic offline supply-chain, dangerous-code-pattern, secret, and public-hygiene verification with fail-closed redaction. |
 | `depot://library/selective-context-router` | Deterministic 3-gear router filtering living-issue memory and role cards scoped to `(role_id, task_family, touched_globs)` within a char budget. |
 | `depot://library/taste-profiler` | Ingests canonical `StreamingEventV1` records (with Spotify export adapter) into an evolving temporal taste and context profile. |
+| `depot://library/update-hygiene` | Deterministic offline verification of dependency pinning, duplicate packages, SemVer validity, version drift across manifests, and changelog alignment. |
 | `depot://library/voice-io` | Pluggable local-first S0 audio interface contracts (`WakeWordDetector`, `VadSegmenter`, `SttBackend`, `TtsBackend`, `VoiceSessionPipeline`). |
 
 ---

@@ -24,6 +24,7 @@ from smartscript_depot.core._ref_library_handlers import pack_declares_gear as _
 from smartscript_depot.core._ref_library_handlers import unavailable_msg as _unavailable_msg
 from smartscript_depot.core._ref_library_handlers import unavailable_result as _unavailable_result
 from smartscript_depot.core._ref_library_handlers import wrap_receipt_as_result as _wrap_receipt_as_result
+from smartscript_depot.core._ref_workflow_pack_handlers import resolve_workflow_library_s0_handler
 from smartscript_depot.core.algebra import AlgebraicResult, Comb, ExecContext, compile_expr
 from smartscript_depot.core.dag import DagManifest, DagNode, NestedUseCycleError
 from smartscript_depot.core.dependency_resolver import (
@@ -122,7 +123,7 @@ class StepRefResolver:
         s0_fn = self._resolve_builtin_s0(ref)
         if s0_fn is not None:
             return s0_fn
-        lib_fn = resolve_library_s0_handler(ref)
+        lib_fn = resolve_library_s0_handler(ref) or resolve_workflow_library_s0_handler(ref)
         if lib_fn is not None:
             return lib_fn
         pack_fn = self._resolve_pack_step_or_gear(ref, ctx=ctx, stage=stage)
@@ -222,7 +223,11 @@ class StepRefResolver:
         if step is not None and step_kind in _S0_KINDS:
             for candidate in (step.ref, step.params.get("action"), step.id):
                 if isinstance(candidate, str) and candidate:
-                    builtin = self._resolve_builtin_s0(candidate) or resolve_library_s0_handler(candidate)
+                    builtin = (
+                        self._resolve_builtin_s0(candidate)
+                        or resolve_library_s0_handler(candidate)
+                        or resolve_workflow_library_s0_handler(candidate)
+                    )
                     if builtin is not None:
                         return builtin
             return None
@@ -379,7 +384,12 @@ class StepRefResolver:
             if active_manifest is not None and _is_self_manifest_uri(base_uri, active_manifest):
                 if not fragment:
                     return None
-                return self._resolve_builtin_s0(fragment) or resolve_library_s0_handler(fragment) or self._resolve_pack_step_or_gear(fragment, ctx=ctx, stage=None)
+                return (
+                    self._resolve_builtin_s0(fragment)
+                    or resolve_library_s0_handler(fragment)
+                    or resolve_workflow_library_s0_handler(fragment)
+                    or self._resolve_pack_step_or_gear(fragment, ctx=ctx, stage=None)
+                )
 
         fed = self._resolve_federated_if_needed(ref)
         if fed is not None:

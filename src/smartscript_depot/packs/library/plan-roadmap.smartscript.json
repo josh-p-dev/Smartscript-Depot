@@ -1,0 +1,217 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "schema_version": "smartscript.v2.1",
+  "id": "library/plan-roadmap",
+  "extends": "depot://bases/3gear-core",
+  "uri": "depot://library/plan-roadmap",
+  "name": "Plan Roadmap",
+  "version": "1.0.0",
+  "description": "Deterministic offline roadmap and epic decomposition checker validating file-ownership disjointness, dependency acyclicity, and parallel execution waves.",
+  "maturity": {
+    "stage": 0,
+    "provenance": "s0_deterministic",
+    "fallback_ref": "depot://library/plan-roadmap",
+    "effect_row": [
+      "read_only"
+    ],
+    "usage_count": 0,
+    "reason": "Deterministic S0 ownership conflict and topological wave verification with optional S1 risk triage and S2 epic decomposition."
+  },
+  "effect_row": [
+    "read_only"
+  ],
+  "expr": {
+    "op": "pipe",
+    "label": "plan_roadmap_pipeline",
+    "steps": [
+      {
+        "op": "fence",
+        "mode": "airlock",
+        "label": "airlock_roadmap_input",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ],
+        "body": {
+          "op": "ref",
+          "ref": "plan_roadmap:normalize_tasks",
+          "label": "normalize_tasks",
+          "stage": "S0",
+          "effect_row": [
+            "read_only"
+          ]
+        }
+      },
+      {
+        "op": "fanout",
+        "label": "validate_waves_and_dependencies",
+        "branches": [
+          {
+            "op": "ref",
+            "ref": "plan_roadmap:check_disjoint_waves",
+            "label": "check_disjoint_waves",
+            "stage": "S0",
+            "effect_row": [
+              "read_only"
+            ]
+          },
+          {
+            "op": "ref",
+            "ref": "plan_roadmap:toposort_dependencies",
+            "label": "toposort_dependencies",
+            "stage": "S0",
+            "effect_row": [
+              "read_only"
+            ]
+          }
+        ]
+      },
+      {
+        "op": "store",
+        "label": "receipt_store",
+        "key": "plan_roadmap:last_plan",
+        "stage": "S0",
+        "effect_row": [
+          "read_only"
+        ]
+      }
+    ]
+  },
+  "abilities": [
+    "s0_local",
+    "s1_gate",
+    "s2_fast"
+  ],
+  "gears": {
+    "s0": {
+      "ability": "s0_local",
+      "purpose": "Normalize roadmap tasks, detect overlapping file ownership across concurrent tasks, identify cycles or dangling dependencies, and compute parallel waves.",
+      "max_latency_ms": 30,
+      "steps": [
+        "normalize_task_paths_and_dependencies",
+        "detect_concurrent_file_ownership_conflicts",
+        "toposort_into_parallel_waves",
+        "report_cycles_and_dangling_edges"
+      ],
+      "fallback_behavior": "fail_closed"
+    },
+    "s1": {
+      "ability": "s1_gate",
+      "purpose": "Score task coupling and risk profile to classify isolated sniper slices versus multi-wave coordinated epics.",
+      "max_latency_ms": 180,
+      "confidence_threshold": 0.8,
+      "escalation_triggers": [
+        "overlapping_ownership_conflict",
+        "dependency_cycle_detected",
+        "cross_subsystem_task"
+      ]
+    },
+    "s2": {
+      "ability": "s2_fast",
+      "purpose": "Propose refined disjoint sub-issue boundaries and observable acceptance criteria to resolve conflicts or oversized tasks.",
+      "max_latency_ms": 1800,
+      "rules": [
+        "enforce_strict_disjoint_file_ownership",
+        "preserve_dependency_order"
+      ]
+    }
+  },
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "epic_title": {
+        "type": "string"
+      },
+      "tasks": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "owned_files": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "depends_on": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "output_schema": {
+    "type": "object",
+    "required": [
+      "gear_used"
+    ],
+    "properties": {
+      "disjoint": {
+        "type": "boolean"
+      },
+      "conflicts": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        }
+      },
+      "unowned_tasks": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "acyclic": {
+        "type": "boolean"
+      },
+      "waves": {
+        "type": "array",
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "cycles": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "dangling_deps": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        }
+      },
+      "gear_used": {
+        "type": "string",
+        "enum": [
+          "s0_local",
+          "s1_gate",
+          "s2_fast"
+        ]
+      }
+    }
+  },
+  "tags": [
+    "library",
+    "planning",
+    "roadmap",
+    "epics",
+    "disjoint-waves",
+    "offline",
+    "3gear"
+  ]
+}
