@@ -192,6 +192,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Fail closed unless a valid FIPS 205 SLH-DSA PQC envelope signature is verified.",
     )
+    verify_p.add_argument(
+        "--require-signature",
+        action="store_true",
+        help="Fail closed unless a valid FIPS 205 SLH-DSA signature is present and verified.",
+    )
     verify_p.add_argument("--json", action="store_true", help="Emit JSON output.")
     verify_p.add_argument("--out", default=None, help="Optional output file path (UTF-8).")
 
@@ -331,40 +336,77 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
 
 def _cmd_verify(args: argparse.Namespace, registry: PackRegistry) -> int:
     from smartscript_depot.verification import VerificationPolicy, verify_manifest_static
+    from smartscript_depot.verification.pqc_key_rotation import load_public_key
 
     manifest = registry.load_manifest(args.target)
+    raw_bytes: bytes | None = None
+    raw_manifest: dict[str, Any] | None = None
+    target_path = Path(args.target)
+    source_path = target_path if target_path.is_file() else getattr(manifest, "_source_path", None)
+    if source_path is not None:
+        sp = Path(source_path)
+        if sp.is_file():
+            raw_bytes = sp.read_bytes()
+            parsed = json.loads(raw_bytes.decode("utf-8-sig"))
+            if isinstance(parsed, dict):
+                raw_manifest = parsed
+
+    env_data: dict[str, Any] | None = None
+    if args.envelope:
+        loaded_env = json.loads(Path(args.envelope).read_text(encoding="utf-8-sig"))
+        env_data = loaded_env if isinstance(loaded_env, dict) else {"_invalid": loaded_env}
+
+    pub_key_bytes: bytes | None = None
+    if args.public_key:
+        pub_key_bytes, _, _ = load_public_key(args.public_key)
+
+    require_sig = bool(args.require_signature or args.pqc_strict)
     allowed_tokens = _split_tokens(args.allowed_effects)
     policy = VerificationPolicy(
         allowed_effects=allowed_tokens or None,
         max_cost_usd=args.max_cost,
         max_depth=args.max_depth,
+        require_signature=require_sig,
+        public_key=pub_key_bytes,
+        envelope=env_data,
+        pqc_strict=True,
     )
     report = verify_manifest_static(
         manifest,
         policy=policy,
         manifest_loader=registry.load_manifest,
+        raw_manifest=raw_manifest,
+        raw_bytes=raw_bytes,
     )
+
     pqc_requested = bool(args.pqc_strict or args.envelope or args.public_key)
     pqc_result: dict[str, Any] | None = None
     if pqc_requested:
-        pack_bytes = _load_pack_bytes_for_pqc(args.target, manifest)
-        pqc_result = _verify_pack_pqc(
-            pack_bytes=pack_bytes,
-            envelope_path=args.envelope,
-            public_key_path=args.public_key,
-            pqc_strict=bool(args.pqc_strict),
-        )
+        sig_res = report.signature_result
+        pqc_result = {
+            "ok": bool(sig_res.ok and sig_res.signature_verified) if sig_res is not None else False,
+            "error": (sig_res.reason if sig_res is not None and not sig_res.signature_verified else None),
+            "alg": sig_res.alg if sig_res is not None else "",
+            "digest_alg": sig_res.digest_alg if sig_res is not None else "",
+            "key_id": sig_res.key_id if sig_res is not None else "",
+            "pqc_strict": bool(args.pqc_strict),
+        }
+        if args.pqc_strict and not args.envelope and not (sig_res and sig_res.signature_present):
+            pqc_result["error"] = "MISSING_PQC_ENVELOPE"
 
     overall_ok = bool(report.ok and (pqc_result["ok"] if pqc_result is not None else True))
     if args.json:
         payload = report.to_dict()
+        payload["ok"] = overall_ok
         if pqc_result is not None:
             payload["pqc"] = pqc_result
-            payload["ok"] = overall_ok
     else:
         payload = {
             "ok": overall_ok,
             "manifest_id": report.manifest_id,
+            "static_policy_ok": report.static_policy_ok,
+            "signature_verified": report.signature_verified,
+            "signature_reason": report.signature_reason,
             "effect_ok": report.effect_result.ok,
             "taint_ok": report.taint_result.ok,
             "bounds_ok": report.bounds_result.ok,
