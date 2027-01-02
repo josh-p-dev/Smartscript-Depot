@@ -44,7 +44,7 @@ Take the wheel and drive.
 | **System 1 (`s1_gate`)** | Calibrated fast decision gating | `<180ms` hosted `jev-1.16.0` API | Intent routing, barge-in detection, safety/relevance scoring, escalation gates |
 | **System 2 (`s2_fast`, `s2_deep`)** | Uncapped 1M-context reasoning & curious exploration | OpenRouter `:floor` routing with ability tiers | Idea distillation, multi-document synthesis, taste profiling, code/prose drafting |
 
-Read [docs/PHILOSOPHY.md](docs/PHILOSOPHY.md) for the full rationale behind System 0/1/2, ARMOR anti-flattening, and Self-Applying Constitutions, and [docs/ARCHITECTURE_V030.md](docs/ARCHITECTURE_V030.md) for the lean `v0.4.0` core architecture.
+Read [docs/PHILOSOPHY.md](docs/PHILOSOPHY.md) for the full rationale behind System 0/1/2, ARMOR anti-flattening, and Self-Applying Constitutions, and [docs/ARCHITECTURE_V030.md](docs/ARCHITECTURE_V030.md) for the lean `v0.28.0` core architecture.
 
 > **Experimental Frontier Archive:** In `v0.4.0`, the 10 experimental frontier modules (`optimizer`, `causal`, `evolution`, `prompt_compiler`, `calibration`, `federation`, `frontier`, `context`, `ledger`, `studio`) were pruned from `src/` to keep the runtime lean and zero-dependency. They remain preserved at git tag `archive/frontier-2026-12-28`.
 
@@ -206,27 +206,42 @@ See [docs/EXTENDING.md](docs/EXTENDING.md) for a complete walkthrough of custom 
 
 ### 4. CLI Workflows
 
-All 10 `v0.4.0` CLI subcommands (`run`, `list`, `inspect`, `explain`, `serve-rpc`, `init`, `doctor`, `do`, `mcp`, `verify`) work seamlessly from one entry point:
+All 17 `v0.28.0` CLI subcommands (`run`, `new`, `audit`, `list`, `inspect`, `explain`, `serve-rpc`, `init`, `doctor`, `do`, `mcp`, `verify`, `install`, `attestation verify`, `rotate-key`, `sign`, `revoke-key`) emit human-friendly output by default and support `--json` for structured machine output (except stdio servers `mcp` and `serve-rpc`):
 
 ```bash
 # Setup & diagnostics
 smartscript-depot init                       # Create ~/.smartscript-depot/config.toml
-smartscript-depot doctor                     # Verify environment, registry, and hygiene
+smartscript-depot doctor                     # Verify environment, registry, and hygiene (use --live to probe endpoints)
 
-# Execute & route
-smartscript-depot do "distill my last memo"  # Route an intent through depot://meta/do
-smartscript-depot run depot://meta/do        # Execute a pack URI or manifest directly
+# Author, execute & route
+smartscript-depot new my-pack                # Scaffold a new smartscript.v2.1 pack file
+smartscript-depot do "distill my last memo"  # Live /do execution & routing through depot://meta/do
+smartscript-depot run depot://meta/do        # Execute a pack URI or manifest directly (--dry-run, --trace, --offline)
 smartscript-depot list                       # List registered depot:// SmartScript packs
-smartscript-depot inspect depot://meta/do    # Inspect resolved manifest JSON and metadata
+smartscript-depot inspect depot://meta/do    # Inspect resolved manifest metadata
 smartscript-depot explain depot://meta/do    # Explain composition tree and effect row
+smartscript-depot audit depot://meta/do      # Run adversarial resilience audit on a pack
 
-# Verify & interoperability
-smartscript-depot verify depot://meta/do     # Run static IFC, effect-row & bounds verification
-smartscript-depot mcp                        # Zero-dependency stdio MCP server
+# Verify, install & post-quantum signing
+smartscript-depot verify depot://meta/do --envelope pack.env.json --public-key pk.json --pqc-strict
+                                             # Static IFC, effect-row, bounds & strict FIPS 205 SLH-DSA verification
+smartscript-depot install ./pack.json --envelope pack.env.json --public-key pk.json --pqc-strict
+                                             # Verify and install a pack with fail-closed PQC gating
+smartscript-depot attestation verify bundle.json
+                                             # Verify offline bundle attestations
+smartscript-depot rotate-key --key-dir ./keys
+                                             # Generate a new SLH-DSA signing keypair for the next epoch
+smartscript-depot sign ./pack.json --key ./keys/sk.json --out pack.env.json
+                                             # Sign a pack into a PackEnvelopeV2 (SLH-DSA + SHA-384)
+smartscript-depot revoke-key --krl krl.json --key-id <id>
+                                             # Append a key ID to a depot.krl.v1 Key Revocation List
+
+# Interoperability
+smartscript-depot mcp                        # Zero-dependency universal stdio MCP server
 smartscript-depot serve-rpc                  # Newline-delimited JSON-RPC 2.0 over stdio
 ```
 
-Any client (TypeScript, Obsidian plugins, Rust CLIs, desktop apps, or MCP hosts) can invoke `depot://` SmartScripts over stdio without duplicating routing logic or API configuration.
+Append `--json` to any CLI command for deterministic JSON output. Any client (TypeScript, Obsidian plugins, Rust CLIs, desktop apps, or MCP hosts) can invoke `depot://` SmartScripts over stdio without duplicating routing logic or API configuration.
 
 ---
 
@@ -251,10 +266,21 @@ Any client (TypeScript, Obsidian plugins, Rust CLIs, desktop apps, or MCP hosts)
 
 ---
 
+## Post-Quantum Supply-Chain Security (`v0.28.0`)
+
+`v0.28.0` ships a pure Python 3.11+ standard-library runtime (`dependencies = []`, zero third-party runtime dependencies) with end-to-end post-quantum pack signing, verification, and revocation:
+
+- **FIPS 205 `SLH-DSA` + `SHA-384` signing & verification** (`smartscript_depot.verification.pqc_slh_dsa`, `pqc_envelope`) — detached `PackEnvelopeV2` envelopes default to `slh-dsa-shake-256f` and `sha384` digest binding.
+- **Fail-closed `pqc_strict` policy** — `verify --pqc-strict` and `install --pqc-strict` require a verified FIPS 205 `SLH-DSA` envelope signature and block deprecated `ed25519` (`DEPRECATED_ALG_BLOCKED`).
+- **Key rotation & `depot.krl.v1` revocation lists** (`pqc_key_rotation`, `krl_lockfile_verifier`) — epoch key rotation (`rotate-key`), signing (`sign`), and Key Revocation List management (`revoke-key`).
+- **Live `/do` execution & universal stdio MCP bridge** — routes intents directly through `depot://meta/do` and exposes tools and `depot://` resources over dual-framed stdio MCP.
+
+---
+
 ## Documentation
 
-- [docs/MCP_SERVER.md](docs/MCP_SERVER.md) — Universal stdio MCP server setup for Antigravity, Codex CLI, Claude Code, and Cursor, plus all **6** `depot_*` MCP tools (`depot_do`, `depot_explain`, `depot_still_gate`, `depot_video_judge`, `depot_doctor`, `depot_verify`).
-- [docs/ARCHITECTURE_V030.md](docs/ARCHITECTURE_V030.md) — Architecture of the lean `v0.4.0` core, static verifier, async runtime, and bridges (pruned frontier modules preserved at `archive/frontier-2026-12-28`).
+- [docs/MCP_SERVER.md](docs/MCP_SERVER.md) — Universal stdio MCP server setup for Antigravity, Codex CLI, Claude Code, and Cursor, plus all **7** `depot_*` MCP tools (`depot_do`, `depot_explain`, `depot_still_gate`, `depot_video_judge`, `depot_doctor`, `depot_verify`, `depot_verify_attestation`).
+- [docs/ARCHITECTURE_V030.md](docs/ARCHITECTURE_V030.md) — Architecture of the lean `v0.28.0` core, static verifier, async runtime, and bridges (pruned frontier modules preserved at `archive/frontier-2026-12-28`).
 - [docs/EXTENDING.md](docs/EXTENDING.md) — Writing custom SmartScripts, registering `entry_points` packs, Fractal Algebra (`v2.1`), and MCP integration.
 - [docs/PHILOSOPHY.md](docs/PHILOSOPHY.md) — System 0/1/2, *"Regex is dead, long live Regex"*, ARMOR anti-flattening, and Self-Applying Constitutions.
 

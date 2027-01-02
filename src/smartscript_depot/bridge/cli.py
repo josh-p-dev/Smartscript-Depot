@@ -21,15 +21,54 @@ from smartscript_depot.core.registry import PackNotFoundError, PackRegistry
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
+def _format_human(data: Any, *, indent: int = 0) -> str:
+    prefix = "  " * indent
+    if isinstance(data, dict):
+        if not data:
+            return f"{prefix}(none)"
+        lines: list[str] = []
+        for key, value in data.items():
+            if isinstance(value, dict):
+                if not value:
+                    lines.append(f"{prefix}{key}: (none)")
+                else:
+                    lines.append(f"{prefix}{key}:")
+                    lines.append(_format_human(value, indent=indent + 1))
+            elif isinstance(value, list):
+                if not value:
+                    lines.append(f"{prefix}{key}: (none)")
+                elif all(not isinstance(item, (dict, list)) for item in value):
+                    lines.append(f"{prefix}{key}: {', '.join(str(item) for item in value)}")
+                else:
+                    lines.append(f"{prefix}{key}:")
+                    for item in value:
+                        if isinstance(item, (dict, list)):
+                            nested = _format_human(item, indent=indent + 2).lstrip()
+                            lines.append(f"{prefix}  - {nested}")
+                        else:
+                            lines.append(f"{prefix}  - {item}")
+            else:
+                lines.append(f"{prefix}{key}: {value}")
+        return "\n".join(lines)
+    if isinstance(data, list):
+        if not data:
+            return f"{prefix}(none)"
+        lines = []
+        for item in data:
+            if isinstance(item, (dict, list)):
+                nested = _format_human(item, indent=indent + 1).lstrip()
+                lines.append(f"{prefix}- {nested}")
+            else:
+                lines.append(f"{prefix}- {item}")
+        return "\n".join(lines)
+    return f"{prefix}{data}"
+
+
 def _emit(data: Any, *, as_json: bool, out: str | None = None) -> None:
     if as_json:
         rendered = json.dumps(data, indent=2, ensure_ascii=False, default=str)
-    elif isinstance(data, dict):
-        rendered = "\n".join(f"{key}: {value}" for key, value in data.items())
-    elif isinstance(data, list):
-        rendered = "\n".join(str(item) for item in data)
     else:
-        rendered = str(data)
+        rendered = _format_human(data)
 
     if out:
         out_path = Path(out)
@@ -136,13 +175,37 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("mcp", help="Run Model Context Protocol (MCP) server over stdio.")
 
-    verify_p = sub.add_parser("verify", help="Statically verify a SmartScript manifest.")
+    verify_p = sub.add_parser("verify", help="Statically and optionally PQC-verify a SmartScript manifest.")
     verify_p.add_argument("target", help="Pack URI (depot://...) or filesystem path.")
     verify_p.add_argument("--allowed-effects", nargs="+", default=None, help="Allowed effect tags.")
     verify_p.add_argument("--max-cost", type=float, default=None, help="Maximum allowed USD cost.")
     verify_p.add_argument("--max-depth", type=int, default=32, help="Maximum call/recursion depth.")
+    verify_p.add_argument("--envelope", default=None, help="Path to detached PackEnvelopeV2 JSON file.")
+    verify_p.add_argument("--public-key", default=None, help="Path to SLH-DSA public key JSON file.")
+    verify_p.add_argument(
+        "--pqc-strict",
+        action="store_true",
+        help="Fail closed unless a valid FIPS 205 SLH-DSA PQC envelope signature is verified.",
+    )
     verify_p.add_argument("--json", action="store_true", help="Emit JSON output.")
     verify_p.add_argument("--out", default=None, help="Optional output file path (UTF-8).")
+
+    install_p = sub.add_parser("install", help="Verify and install a SmartScript pack.")
+    install_p.add_argument("target", help="Pack file path or depot:// URI to install.")
+    install_p.add_argument(
+        "--dest",
+        default=None,
+        help="Destination directory (default: ~/.smartscript-depot/packs).",
+    )
+    install_p.add_argument("--envelope", default=None, help="Path to detached PackEnvelopeV2 JSON file.")
+    install_p.add_argument("--public-key", default=None, help="Path to SLH-DSA public key JSON file.")
+    install_p.add_argument(
+        "--pqc-strict",
+        action="store_true",
+        help="Require valid FIPS 205 SLH-DSA PQC signature verification before installing.",
+    )
+    install_p.add_argument("--force", action="store_true", help="Overwrite existing installed pack.")
+    install_p.add_argument("--json", action="store_true", help="Emit JSON output.")
 
     att_p = sub.add_parser("attestation", help="Verify offline bundle attestations.")
     att_sub = att_p.add_subparsers(dest="attestation_command", required=True)
@@ -189,6 +252,70 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _load_pack_bytes_for_pqc(target: str, manifest: Any) -> bytes:
+    target_path = Path(target)
+    if target_path.is_file():
+        return target_path.read_bytes()
+    manifest_dict = manifest.to_dict() if hasattr(manifest, "to_dict") else manifest
+    return json.dumps(manifest_dict, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+
+
+def _verify_pack_pqc(
+    *,
+    pack_bytes: bytes,
+    envelope_path: str | None,
+    public_key_path: str | None,
+    pqc_strict: bool,
+) -> dict[str, Any]:
+    from smartscript_depot.verification.pqc_envelope import verify_pack_envelope
+    from smartscript_depot.verification.pqc_key_rotation import load_public_key
+
+    if not envelope_path:
+        return {
+            "ok": False,
+            "error": "MISSING_PQC_ENVELOPE",
+            "pqc_strict": pqc_strict,
+        }
+    if not public_key_path:
+        return {
+            "ok": False,
+            "error": "MISSING_PUBLIC_KEY",
+            "pqc_strict": pqc_strict,
+        }
+    env_data = json.loads(Path(envelope_path).read_text(encoding="utf-8-sig"))
+    if not isinstance(env_data, dict):
+        return {
+            "ok": False,
+            "error": "INVALID_ENVELOPE_FORMAT",
+            "pqc_strict": pqc_strict,
+        }
+    public_key, _key_id, _alg = load_public_key(public_key_path)
+    result = verify_pack_envelope(
+        pack_bytes,
+        env_data,
+        public_key=public_key,
+        pqc_strict=pqc_strict,
+    )
+    payload = result.to_dict()
+    payload["pqc_strict"] = pqc_strict
+    return payload
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".install-", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def _cmd_verify(args: argparse.Namespace, registry: PackRegistry) -> int:
     from smartscript_depot.verification import VerificationPolicy, verify_manifest_static
 
@@ -204,20 +331,107 @@ def _cmd_verify(args: argparse.Namespace, registry: PackRegistry) -> int:
         policy=policy,
         manifest_loader=registry.load_manifest,
     )
-    payload: dict[str, Any] = (
-        report.to_dict()
-        if args.json
-        else {
-            "ok": report.ok,
+    pqc_requested = bool(args.pqc_strict or args.envelope or args.public_key)
+    pqc_result: dict[str, Any] | None = None
+    if pqc_requested:
+        pack_bytes = _load_pack_bytes_for_pqc(args.target, manifest)
+        pqc_result = _verify_pack_pqc(
+            pack_bytes=pack_bytes,
+            envelope_path=args.envelope,
+            public_key_path=args.public_key,
+            pqc_strict=bool(args.pqc_strict),
+        )
+
+    overall_ok = bool(report.ok and (pqc_result["ok"] if pqc_result is not None else True))
+    if args.json:
+        payload = report.to_dict()
+        if pqc_result is not None:
+            payload["pqc"] = pqc_result
+            payload["ok"] = overall_ok
+    else:
+        payload = {
+            "ok": overall_ok,
             "manifest_id": report.manifest_id,
             "effect_ok": report.effect_result.ok,
             "taint_ok": report.taint_result.ok,
             "bounds_ok": report.bounds_result.ok,
             "elapsed_ms": round(report.elapsed_ms, 3),
         }
-    )
+        if pqc_result is not None:
+            payload["pqc_ok"] = pqc_result["ok"]
+            if pqc_result.get("error"):
+                payload["pqc_error"] = pqc_result["error"]
+            if pqc_result.get("alg"):
+                payload["pqc_alg"] = pqc_result["alg"]
     _emit(payload, as_json=bool(args.json), out=args.out)
-    return 0 if report.ok else 1
+    return 0 if overall_ok else 1
+
+
+def _cmd_install(args: argparse.Namespace, registry: PackRegistry) -> int:
+    from smartscript_depot.verification import VerificationPolicy, verify_manifest_static
+
+    manifest = registry.load_manifest(args.target)
+    report = verify_manifest_static(
+        manifest,
+        policy=VerificationPolicy(),
+        manifest_loader=registry.load_manifest,
+    )
+    if not report.ok:
+        payload: dict[str, Any] = {
+            "ok": False,
+            "error": "STATIC_VERIFICATION_FAILED",
+            "manifest_id": report.manifest_id,
+        }
+        _emit(payload, as_json=bool(args.json))
+        return 1
+
+    pack_bytes = _load_pack_bytes_for_pqc(args.target, manifest)
+    pqc_requested = bool(args.pqc_strict or args.envelope or args.public_key)
+    pqc_result: dict[str, Any] | None = None
+    if pqc_requested:
+        pqc_result = _verify_pack_pqc(
+            pack_bytes=pack_bytes,
+            envelope_path=args.envelope,
+            public_key_path=args.public_key,
+            pqc_strict=bool(args.pqc_strict),
+        )
+        if not pqc_result["ok"]:
+            fail_payload: dict[str, Any] = {
+                "ok": False,
+                "error": pqc_result.get("error") or "PQC_VERIFICATION_FAILED",
+                "manifest_id": report.manifest_id,
+                "pqc": pqc_result,
+            }
+            _emit(fail_payload, as_json=bool(args.json))
+            return 1
+
+    dest_dir = Path(args.dest) if args.dest else Path.home() / ".smartscript-depot" / "packs"
+    target_path = Path(args.target)
+    if target_path.is_file():
+        filename = target_path.name
+    else:
+        raw_name = str(manifest.name or manifest.id or "pack").replace("/", "_")
+        filename = raw_name if raw_name.endswith(".json") else f"{raw_name}.smartscript.json"
+    install_path = dest_dir / filename
+    if install_path.exists() and not args.force:
+        print(
+            f"Error: Target file already exists: {install_path}. Use --force to overwrite.",
+            file=sys.stderr,
+        )
+        return 1
+
+    _atomic_write_bytes(install_path, pack_bytes)
+    success_payload: dict[str, Any] = {
+        "ok": True,
+        "manifest_id": report.manifest_id,
+        "installed_path": str(install_path),
+        "pqc_verified": bool(pqc_result is not None and pqc_result["ok"]),
+        "pqc_strict": bool(args.pqc_strict),
+    }
+    if pqc_result is not None:
+        success_payload["pqc"] = pqc_result
+    _emit(success_payload, as_json=bool(args.json))
+    return 0
 
 
 def _validate_safe_ident(value: str, label: str) -> str | None:
@@ -1082,6 +1296,7 @@ _COMMAND_HANDLERS: dict[str, Callable[[argparse.Namespace, PackRegistry], int]] 
     "do": _cmd_do,
     "mcp": _cmd_mcp,
     "verify": _cmd_verify,
+    "install": _cmd_install,
     "attestation": _cmd_attestation,
     "rotate-key": _cmd_rotate_key,
     "sign": _cmd_sign,

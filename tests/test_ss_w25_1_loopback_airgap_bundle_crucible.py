@@ -23,6 +23,16 @@ SHA384_HEX_LEN = 96
 MAX_DO_ROUTER_LOC = 250
 
 
+def _stop_server(server: http.server.ThreadingHTTPServer, thread: threading.Thread) -> None:
+    try:
+        server.shutdown()
+    finally:
+        try:
+            server.server_close()
+        finally:
+            thread.join(timeout=5.0)
+
+
 def _serve_single_endpoint(
     payload: bytes,
     *,
@@ -41,8 +51,14 @@ def _serve_single_endpoint(
             _ = (format, args)
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    server.timeout = 5.0
+    server.daemon_threads = True
     port = int(server.server_address[1])
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.05},
+        daemon=True,
+    )
     thread.start()
     return server, thread, f"http://127.0.0.1:{port}/bundle.tar.gz"
 
@@ -119,9 +135,7 @@ def test_adversarial_1byte_http_corruption_leaves_dest_empty(tmp_path: Path) -> 
             allow_loopback_only=True,
         )
     finally:
-        server.shutdown()
-        thread.join(timeout=5.0)
-        server.server_close()
+        _stop_server(server, thread)
 
     assert report_digest.valid is False
     assert list(dest_with_digest.iterdir()) == []
@@ -145,9 +159,7 @@ def test_http_503_failure_leaves_dest_empty(tmp_path: Path) -> None:
             allow_loopback_only=True,
         )
     finally:
-        server.shutdown()
-        thread.join(timeout=5.0)
-        server.server_close()
+        _stop_server(server, thread)
 
     assert report.valid is False
     assert any("503" in err for err in report.errors)

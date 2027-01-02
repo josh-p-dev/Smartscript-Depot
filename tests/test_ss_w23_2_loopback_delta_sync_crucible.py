@@ -36,6 +36,16 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 _DO_ROUTER_MAX_LOC = 250
 
 
+def _stop_server(server: http.server.ThreadingHTTPServer, thread: threading.Thread) -> None:
+    try:
+        server.shutdown()
+    finally:
+        try:
+            server.server_close()
+        finally:
+            thread.join(timeout=5.0)
+
+
 def _snapshot_dir(root: Path) -> dict[str, bytes]:
     return {
         p.relative_to(root).as_posix(): p.read_bytes()
@@ -151,8 +161,14 @@ def test_loopback_http_tampered_inner_blob_manifest_and_raw_1byte_fail_closed(
             _ = (format, args)
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    server.timeout = 5.0
+    server.daemon_threads = True
     port = int(server.server_address[1])
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.05},
+        daemon=True,
+    )
     thread.start()
 
     try:
@@ -176,9 +192,7 @@ def test_loopback_http_tampered_inner_blob_manifest_and_raw_1byte_fail_closed(
             assert _snapshot_dir(mirror) == before_snap
             assert compute_mirror_root_sha384(mirror) == before_root
     finally:
-        server.shutdown()
-        thread.join(timeout=5.0)
-        server.server_close()
+        _stop_server(server, thread)
 
 
 @pytest.mark.parametrize(
@@ -231,8 +245,14 @@ def test_fetch_and_apply_rejects_outer_patch_sha384_mismatch(tmp_path: Path) -> 
             _ = (format, args)
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    server.timeout = 5.0
+    server.daemon_threads = True
     port = int(server.server_address[1])
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.05},
+        daemon=True,
+    )
     thread.start()
 
     try:
@@ -246,9 +266,7 @@ def test_fetch_and_apply_rejects_outer_patch_sha384_mismatch(tmp_path: Path) -> 
             )
         assert _snapshot_dir(base_dir) == before_snap
     finally:
-        server.shutdown()
-        thread.join(timeout=5.0)
-        server.server_close()
+        _stop_server(server, thread)
 
 
 def test_structural_invariants_do_router_no_fractalpus_no_invented_cap() -> None:

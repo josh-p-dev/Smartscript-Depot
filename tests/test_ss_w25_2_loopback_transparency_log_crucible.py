@@ -32,6 +32,16 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 _DO_ROUTER_MAX_LOC = 250
 
 
+def _stop_server(server: http.server.ThreadingHTTPServer, thread: threading.Thread) -> None:
+    try:
+        server.shutdown()
+    finally:
+        try:
+            server.server_close()
+        finally:
+            thread.join(timeout=5.0)
+
+
 def _serve_witness(
     log: RevocationTransparencyLog,
 ) -> tuple[http.server.ThreadingHTTPServer, threading.Thread, int]:
@@ -59,8 +69,14 @@ def _serve_witness(
             _ = (format, args)
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    server.timeout = 5.0
+    server.daemon_threads = True
     port = int(server.server_address[1])
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.05},
+        daemon=True,
+    )
     thread.start()
     return server, thread, port
 
@@ -126,9 +142,7 @@ def test_split_view_witness_rejection_diagnostics_directly(tmp_path: Path) -> No
         assert result.reason == "equivocating_root_same_size"
         assert result.to_dict()["split_view_detected"] is True
     finally:
-        server.shutdown()
-        thread.join(timeout=5.0)
-        server.server_close()
+        _stop_server(server, thread)
 
 
 def test_corrupted_on_disk_checkpoint_fails_closed(tmp_path: Path) -> None:
