@@ -14,6 +14,14 @@ if TYPE_CHECKING:
     from smartscript_depot.core.registry import PackRegistry
 
 
+def _facade_attr(name: str, default: Any) -> Any:
+    """Resolve ``name`` through ``smartscript_depot.bridge.cli`` if present in its ``__dict__``."""
+    cli_mod = sys.modules.get("smartscript_depot.bridge.cli")
+    if cli_mod is not None and name in cli_mod.__dict__:
+        return cli_mod.__dict__[name]
+    return default
+
+
 def _strip_volatile_context(context: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(context, dict):
         return {}
@@ -230,18 +238,11 @@ class _CassetteRouterAdapter:
         )
 
 
-def _run_dry_run(
-    args: argparse.Namespace,
-    registry: PackRegistry,
-    *,
-    emit_fn: Callable[..., None] | None = None,
-) -> int:
+def _run_dry_run(args: argparse.Namespace, registry: PackRegistry) -> int:
+    from smartscript_depot.bridge.cli import _emit
     from smartscript_depot.core.dag import topological_sort_steps
     from smartscript_depot.core.effects import join_effects, order_effects
     from smartscript_depot.explain import format_dry_run_plan, infer_effects
-
-    if emit_fn is None:
-        from smartscript_depot.bridge.cli import _emit as emit_fn
 
     manifest = registry.load_manifest(args.target, resolve_inheritance=True)
     sorted_steps = topological_sort_steps(manifest.steps)
@@ -283,7 +284,7 @@ def _run_dry_run(
         "aggregate_effects": aggregate_effects,
     }
     if args.json:
-        emit_fn(payload, as_json=True)
+        _emit(payload, as_json=True)
     else:
         print(format_dry_run_plan(manifest_dict, steps_info))
     return 0
@@ -347,7 +348,9 @@ def _bind_explicit_envelope(
         raise PackTrustError(msg)
 
     envelope = PackEnvelopeV2.from_dict(env_data)
-    _validate_envelope_signature_b64(envelope.signature_b64)
+    _facade_attr("_validate_envelope_signature_b64", _validate_envelope_signature_b64)(
+        envelope.signature_b64
+    )
 
     resolved_target = target_path.resolve()
     orig_loader = registry._load_envelope_for_pack
@@ -393,7 +396,9 @@ def _prepare_run_registry(
         strict_registry._airlock_uri_input(args.target)
         resolved = strict_registry.resolve_uri(args.target)
         strict_registry._airlock_resolved_path(args.target, resolved)
-        _bind_explicit_envelope(strict_registry, resolved, envelope_path)
+        _facade_attr("_bind_explicit_envelope", _bind_explicit_envelope)(
+            strict_registry, resolved, envelope_path
+        )
 
     strict_registry.verify_pack_path(args.target)
     return strict_registry, True
@@ -403,9 +408,6 @@ def _execute_with_optional_cassette(
     args: argparse.Namespace,
     registry: PackRegistry,
     ctx: dict[str, Any],
-    *,
-    router_factory: Callable[[], Any] | None = None,
-    executor_getter: Callable[[], Any] | None = None,
 ) -> tuple[dict[str, Any] | None, int | None]:
     from smartscript_depot.core.registry import PackTrustError
     from smartscript_depot.testing.cassette import (
@@ -414,22 +416,26 @@ def _execute_with_optional_cassette(
         CassetteMissError,
     )
 
+    prepare_registry = _facade_attr("_prepare_run_registry", _prepare_run_registry)
     try:
-        run_registry, pqc_strict = _prepare_run_registry(args, registry)
+        run_registry, pqc_strict = prepare_registry(args, registry)
     except PackTrustError as exc:
         print(f"Error: PQC trust verification failed ({exc})", file=sys.stderr)
         return None, 1
 
-    if router_factory is None:
-        router_factory = _try_default_router
-    if executor_getter is None:
+    router_factory = _facade_attr("_try_default_router", _try_default_router)
+    cli_mod = sys.modules.get("smartscript_depot.bridge.cli")
+    if cli_mod is not None and "DagExecutor" in cli_mod.__dict__:
+        executor_cls: Any = cli_mod.__dict__["DagExecutor"]
+    else:
         from smartscript_depot.core.executor import DagExecutor
 
-        executor_cls: Any = DagExecutor
-    else:
-        executor_cls = executor_getter()
+        executor_cls = DagExecutor
 
-    adapter: _CassetteRouterAdapter | None = None
+    adapter_cls = _facade_attr("_CassetteRouterAdapter", _CassetteRouterAdapter)
+    report_errors = _facade_attr("_report_cassette_errors", _report_cassette_errors)
+
+    adapter: Any = None
     if args.cassette:
         is_offline = bool(getattr(args, "offline", False))
         harness = CassetteHarness(
@@ -439,7 +445,7 @@ def _execute_with_optional_cassette(
         )
         if args.cassette_mode == "replay":
             base_router = None
-            adapter = _CassetteRouterAdapter(
+            adapter = adapter_cls(
                 harness,
                 base_router=base_router,
                 cassette_path=str(args.cassette),
@@ -452,7 +458,7 @@ def _execute_with_optional_cassette(
             )
         else:
             base_router = None if is_offline else router_factory()
-            adapter = _CassetteRouterAdapter(
+            adapter = adapter_cls(
                 harness,
                 base_router=base_router,
                 cassette_path=str(args.cassette),
@@ -492,7 +498,7 @@ def _execute_with_optional_cassette(
         )
         return None, 1
 
-    if adapter is not None and _report_cassette_errors(adapter, str(args.cassette)):
+    if adapter is not None and report_errors(adapter, str(args.cassette)):
         return None, 1
 
     payload = receipt.to_dict() if hasattr(receipt, "to_dict") else receipt

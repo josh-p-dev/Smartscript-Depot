@@ -15,6 +15,14 @@ if TYPE_CHECKING:
     from smartscript_depot.core.registry import PackRegistry
 
 
+def _facade_attr(name: str, default: Any) -> Any:
+    """Resolve ``name`` through ``smartscript_depot.bridge.cli`` if present in its ``__dict__``."""
+    cli_mod = sys.modules.get("smartscript_depot.bridge.cli")
+    if cli_mod is not None and name in cli_mod.__dict__:
+        return cli_mod.__dict__[name]
+    return default
+
+
 def _get_emit(emit_fn: Callable[..., None] | None) -> Callable[..., None]:
     if emit_fn is not None:
         return emit_fn
@@ -218,11 +226,15 @@ def _cmd_install(
         emit(payload, as_json=bool(args.json))
         return 1
 
-    pack_bytes = _load_pack_bytes_for_pqc(args.target, manifest)
+    load_pack_bytes = _facade_attr("_load_pack_bytes_for_pqc", _load_pack_bytes_for_pqc)
+    verify_pack_pqc = _facade_attr("_verify_pack_pqc", _verify_pack_pqc)
+    atomic_write_bytes = _facade_attr("_atomic_write_bytes", _atomic_write_bytes)
+
+    pack_bytes = load_pack_bytes(args.target, manifest)
     pqc_requested = bool(args.pqc_strict or args.envelope or args.public_key)
     pqc_result: dict[str, Any] | None = None
     if pqc_requested:
-        pqc_result = _verify_pack_pqc(
+        pqc_result = verify_pack_pqc(
             pack_bytes=pack_bytes,
             envelope_path=args.envelope,
             public_key_path=args.public_key,
@@ -253,7 +265,7 @@ def _cmd_install(
         )
         return 1
 
-    _atomic_write_bytes(install_path, pack_bytes)
+    atomic_write_bytes(install_path, pack_bytes)
     success_payload: dict[str, Any] = {
         "ok": True,
         "manifest_id": report.manifest_id,

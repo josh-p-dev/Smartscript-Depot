@@ -10,7 +10,6 @@ from smartscript_depot import __version__
 
 if TYPE_CHECKING:
     import argparse
-    from collections.abc import Callable
 
     from smartscript_depot.core.registry import PackRegistry
 
@@ -67,22 +66,11 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(msg)
 
 
-def _get_dag_executor() -> Any:
-    executor_cls = globals().get("DagExecutor")
-    if executor_cls is None:
-        from smartscript_depot.core.executor import DagExecutor as executor_cls
-
-        globals()["DagExecutor"] = executor_cls
-    return executor_cls
-
-
-def _get_default_router_factory() -> Callable[[], Any]:
-    factory = globals().get("_try_default_router")
-    if factory is None:
-        from smartscript_depot.bridge._cli_run_cassette import _try_default_router as factory
-
-        globals()["_try_default_router"] = factory
-    return factory
+def _resolve_facade(name: str, module_name: str, attr_name: str | None = None) -> Any:
+    """Resolve ``name`` through ``cli`` globals when monkeypatched, else lazily import."""
+    if name in globals():
+        return globals()[name]
+    return getattr(importlib.import_module(module_name), attr_name or name)
 
 
 def _format_human(data: Any, *, indent: int = 0) -> str:
@@ -289,8 +277,6 @@ def _build_parser() -> argparse.ArgumentParser:
 def _cmd_run(args: argparse.Namespace, registry: PackRegistry) -> int:
     import json
 
-    from smartscript_depot.bridge._cli_run_cassette import _execute_with_optional_cassette, _run_dry_run
-
     try:
         ctx = json.loads(args.context) if args.context else {}
     except json.JSONDecodeError as exc:
@@ -301,15 +287,14 @@ def _cmd_run(args: argparse.Namespace, registry: PackRegistry) -> int:
         return 2
 
     if args.dry_run:
-        return _run_dry_run(args, registry, emit_fn=_emit)
+        run_dry_run = _resolve_facade("_run_dry_run", "smartscript_depot.bridge._cli_run_cassette")
+        return run_dry_run(args, registry)
 
-    payload, err_code = _execute_with_optional_cassette(
-        args,
-        registry,
-        ctx,
-        router_factory=_get_default_router_factory(),
-        executor_getter=_get_dag_executor,
+    execute_fn = _resolve_facade(
+        "_execute_with_optional_cassette",
+        "smartscript_depot.bridge._cli_run_cassette",
     )
+    payload, err_code = execute_fn(args, registry, ctx)
     if err_code is not None or payload is None:
         return err_code if err_code is not None else 1
 

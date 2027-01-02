@@ -248,3 +248,70 @@ def test_do_router_and_zero_fractalpus_invariants() -> None:
         content = (REPO_ROOT / rel).read_text(encoding="utf-8")
         assert "import fractalpus" not in content
         assert "from fractalpus" not in content
+
+
+def test_bridge_cli_facade_monkeypatch_honored_for_run_and_pqc_helpers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from smartscript_depot.bridge import cli
+
+    pack = tmp_path / "facade.smartscript.json"
+    pack.write_text(
+        json.dumps(
+            {
+                "schema_version": "smartscript.v2.1",
+                "id": "local.facade",
+                "name": "facade",
+                "effect_row": ["read_only"],
+                "steps": [
+                    {
+                        "id": "s1",
+                        "kind": "det",
+                        "params": {"action": "json_codec", "mode": "canonicalize", "payload": {}},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    dry_calls: list[str] = []
+
+    def _fake_dry_run(args: Any, registry: Any) -> int:
+        dry_calls.append(args.target)
+        return 77
+
+    monkeypatch.setattr(cli, "_run_dry_run", _fake_dry_run)
+    assert cli.main(["run", str(pack), "--dry-run"]) == 77
+    assert dry_calls == [str(pack)]
+
+    exec_calls: list[str] = []
+
+    def _fake_execute(args: Any, registry: Any, ctx: dict[str, Any]) -> tuple[dict[str, Any], None]:
+        exec_calls.append(args.target)
+        return {"status": "ok", "script_id": "local.facade"}, None
+
+    monkeypatch.setattr(cli, "_execute_with_optional_cassette", _fake_execute)
+    assert cli.main(["run", str(pack), "--json"]) == 0
+    assert exec_calls == [str(pack)]
+
+    pqc_calls: list[bool] = []
+    write_calls: list[Path] = []
+
+    def _fake_verify_pqc(**kwargs: Any) -> dict[str, Any]:
+        pqc_calls.append(bool(kwargs.get("pqc_strict")))
+        return {"ok": False, "error": "PATCHED_REJECT"}
+
+    def _fake_atomic_write(path: Path, data: bytes) -> None:
+        write_calls.append(path)
+
+    monkeypatch.setattr(cli, "_verify_pack_pqc", _fake_verify_pqc)
+    monkeypatch.setattr(cli, "_atomic_write_bytes", _fake_atomic_write)
+    assert cli.main(["install", str(pack), "--pqc-strict", "--dest", str(tmp_path / "dest"), "--json"]) == 1
+    assert pqc_calls == [True]
+    assert write_calls == []
+
+    monkeypatch.setattr(cli, "_verify_pack_pqc", lambda **kwargs: {"ok": True})
+    assert cli.main(["install", str(pack), "--pqc-strict", "--dest", str(tmp_path / "dest"), "--json"]) == 0
+    assert len(write_calls) == 1

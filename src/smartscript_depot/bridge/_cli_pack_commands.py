@@ -18,6 +18,14 @@ if TYPE_CHECKING:
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
+def _facade_attr(name: str, default: Any) -> Any:
+    """Resolve ``name`` through ``smartscript_depot.bridge.cli`` if present in its ``__dict__``."""
+    cli_mod = sys.modules.get("smartscript_depot.bridge.cli")
+    if cli_mod is not None and name in cli_mod.__dict__:
+        return cli_mod.__dict__[name]
+    return default
+
+
 def _get_emit(emit_fn: Callable[..., None] | None) -> Callable[..., None]:
     if emit_fn is not None:
         return emit_fn
@@ -64,11 +72,13 @@ def _cmd_new(
     emit_fn: Callable[..., None] | None = None,
 ) -> int:
     emit = _get_emit(emit_fn)
-    name_err = _validate_safe_ident(args.name, "name")
+    validate_safe_ident = _facade_attr("_validate_safe_ident", _validate_safe_ident)
+    atomic_write_json = _facade_attr("_atomic_write_json", _atomic_write_json)
+    name_err = validate_safe_ident(args.name, "name")
     if name_err is not None:
         print(f"Error: {name_err}", file=sys.stderr)
         return 2
-    ns_err = _validate_safe_ident(args.namespace, "namespace")
+    ns_err = validate_safe_ident(args.namespace, "namespace")
     if ns_err is not None:
         print(f"Error: {ns_err}", file=sys.stderr)
         return 2
@@ -111,7 +121,7 @@ def _cmd_new(
             "description": description,
         },
     }
-    _atomic_write_json(target, manifest)
+    atomic_write_json(target, manifest)
 
     payload = {
         "ok": True,
@@ -406,7 +416,7 @@ def _cmd_doctor(
     if args.json:
         emit(report, as_json=True)
     else:
-        print(_format_doctor_report(report))
+        print(_facade_attr("_format_doctor_report", _format_doctor_report)(report))
     return 0
 
 
