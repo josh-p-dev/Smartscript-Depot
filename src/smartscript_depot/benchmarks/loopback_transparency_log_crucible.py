@@ -32,6 +32,8 @@ from smartscript_depot.security.revocation_transparency_log import (
     verify_witness_against_checkpoint,
 )
 
+from ._crucible_shared import count_do_router_loc as _count_do_router_loc
+
 VERIFICATION_TIER = "live_verified_disk_and_http"
 _FIXED_TIMESTAMP_UTC = "2027-01-01T00:00:00+00:00"
 _REGISTRY_ID = "crucible-revocation-registry"
@@ -79,11 +81,6 @@ class LoopbackTransparencyLogCrucibleReceipt:
             "corrupt_checkpoint_diagnostic": self.corrupt_checkpoint_diagnostic,
             "failure_reason": self.failure_reason,
         }
-
-
-def _count_do_router_loc() -> int:
-    router_path = Path(__file__).resolve().parents[1] / "meta" / "do_router.py"
-    return len(router_path.read_text(encoding="utf-8").splitlines())
 
 
 def _make_entry(index: int, *, key_tag: str = "prod") -> dict[str, Any]:

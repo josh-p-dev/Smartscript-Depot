@@ -44,7 +44,9 @@ from smartscript_depot.verification.pqc_envelope import (
 from smartscript_depot.verification.pqc_quorum_verifier import verify_pqc_quorum
 from smartscript_depot.verification.pqc_slh_dsa import generate_keypair
 
-_DO_ROUTER_MAX_LOC = 250
+from ._crucible_shared import DO_ROUTER_MAX_LOC as _DO_ROUTER_MAX_LOC
+from ._crucible_shared import count_do_router_loc as _count_do_router_loc
+
 _REQUIRED_STAGE_COUNT = 4
 _BUNDLE_SCHEMA_VERSION = "airgap.bundle.v1"
 
@@ -105,20 +107,6 @@ class AirgapCrucibleReceipt:
             "quorum_met": self.quorum_met,
             "error_code": self.error_code,
         }
-
-
-def _count_do_router_loc(repo_root: Path | str | None) -> int:
-    """Count lines in ``src/smartscript_depot/meta/do_router.py`` fail-closed."""
-    if repo_root is not None:
-        router_path = Path(repo_root) / "src" / "smartscript_depot" / "meta" / "do_router.py"
-    else:
-        router_path = Path(__file__).resolve().parents[1] / "meta" / "do_router.py"
-    try:
-        if not router_path.is_file():
-            return 0
-        return len(router_path.read_text(encoding="utf-8").splitlines())
-    except OSError:
-        return 0
 
 
 def _derive_seed_triplet(seed: bytes) -> tuple[bytes, bytes, bytes]:

@@ -16,7 +16,6 @@ verification inside a temporary directory:
 
 from __future__ import annotations
 
-import argparse
 import hmac
 import json
 import os
@@ -35,6 +34,10 @@ from smartscript_depot.packaging.reproducible_pack_builder import (
     verify_reproducible_pack_tarball,
     verify_tarball_zero_bom,
 )
+
+from ._crucible_shared import build_crucible_parser as _build_crucible_parser
+from ._crucible_shared import count_do_router_loc as _measure_do_router_loc
+from ._crucible_shared import is_sha384_hex as _is_valid_sha384_hex
 
 DO_ROUTER_MAX_LOC = 250
 VERIFICATION_TIER = "live_verified_disk_crucible"
@@ -70,13 +73,6 @@ class DiskReproduciblePackCrucibleReceipt:
     def to_json(self, *, indent: int | None = None) -> str:
         """Serialize receipt as canonical JSON."""
         return json.dumps(self.to_dict(), sort_keys=True, indent=indent)
-
-
-def _measure_do_router_loc() -> int:
-    router_path = Path(__file__).resolve().parents[1] / "meta" / "do_router.py"
-    if not router_path.is_file():
-        return 0
-    return len(router_path.read_text(encoding="utf-8").splitlines())
 
 
 def _build_pack_fixtures(pack_file_count: int) -> list[tuple[str, bytes]]:
@@ -121,10 +117,6 @@ def _write_pack_tree(
         target.write_bytes(payload)
     for item in root.rglob("*"):
         os.utime(item, (mtime_seconds, mtime_seconds))
-
-
-def _is_valid_sha384_hex(value: str) -> bool:
-    return len(value) == 96 and all(ch in "0123456789abcdef" for ch in value)
 
 
 def run_disk_reproducible_pack_crucible(
@@ -275,11 +267,10 @@ def run_disk_reproducible_pack_crucible(
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint emitting the reproducible pack crucible JSON receipt."""
-    parser = argparse.ArgumentParser(
-        description="Run the real on-disk cross-build reproducible pack & zero-BOM crucible.",
+    parser = _build_crucible_parser(
+        "Run the real on-disk cross-build reproducible pack & zero-BOM crucible.",
     )
     parser.add_argument("--pack-file-count", type=int, default=8)
-    parser.add_argument("--indent", type=int, default=2)
     args = parser.parse_args(argv)
 
     receipt = run_disk_reproducible_pack_crucible(pack_file_count=args.pack_file_count)

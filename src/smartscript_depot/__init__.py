@@ -3,22 +3,14 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-from smartscript_depot.core.verdicts import (
-    ALIGNMENT_VERDICTS as ALIGNMENT_VERDICTS,
-)
-from smartscript_depot.core.verdicts import (
-    AlignmentVerdict as AlignmentVerdict,
-)
-from smartscript_depot.core.verdicts import (
-    ConstitutionalVerdictV1 as ConstitutionalVerdictV1,
-)
-from smartscript_depot.core.verdicts import (
-    SmartScriptRunReceipt as SmartScriptRunReceipt,
-)
-
-__version__ = "0.37.0"
+__version__ = "0.38.0"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    # Verdicts (lazy so bare import avoids core.canonical -> _hashlib)
+    "ALIGNMENT_VERDICTS": ("smartscript_depot.core.verdicts", "ALIGNMENT_VERDICTS"),
+    "AlignmentVerdict": ("smartscript_depot.core.verdicts", "AlignmentVerdict"),
+    "ConstitutionalVerdictV1": ("smartscript_depot.core.verdicts", "ConstitutionalVerdictV1"),
+    "SmartScriptRunReceipt": ("smartscript_depot.core.verdicts", "SmartScriptRunReceipt"),
     # Core
     "Depot": ("smartscript_depot.depot", "Depot"),
     "SmartScript": ("smartscript_depot.core.base", "SmartScript"),

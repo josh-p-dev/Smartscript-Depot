@@ -34,6 +34,8 @@ from smartscript_depot.registry.compat_matrix_verifier import (
     verify_compatibility_matrix_from_disk,
 )
 
+from ._crucible_shared import count_do_router_loc as _measure_do_router_loc
+
 __all__ = [
     "DEFAULT_TARGET_RUNTIMES",
     "DO_ROUTER_MAX_LOC",
@@ -76,13 +78,6 @@ class DiskCompatMatrixCrucibleReceipt:
         data["runtimes_verified"] = list(self.runtimes_verified)
         data["compatible_runtimes"] = list(self.compatible_runtimes)
         return data
-
-
-def _measure_do_router_loc() -> int:
-    router_path = Path(__file__).resolve().parents[1] / "meta" / "do_router.py"
-    if not router_path.is_file():
-        return 0
-    return len(router_path.read_text(encoding="utf-8").splitlines())
 
 
 def _canonical_sha384(payload: dict[str, Any]) -> str:

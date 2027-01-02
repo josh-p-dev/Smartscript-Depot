@@ -19,7 +19,6 @@ import json
 import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
 from smartscript_depot.security.key_rotation_ceremony import (
@@ -31,6 +30,8 @@ from smartscript_depot.security.key_rotation_ceremony import (
     is_supported_pqc_algorithm,
     normalize_pqc_algorithm,
 )
+
+from ._crucible_shared import count_do_router_loc as _count_do_router_loc
 
 VERIFICATION_TIER = "live_verified_loopback_http"
 _FIXED_TIMESTAMP_UTC = "2027-01-01T00:00:00Z"
@@ -83,11 +84,6 @@ class LoopbackQuorumCeremonyCrucibleReceipt:
             "timestamp_utc": self.timestamp_utc,
             "failure_reason": self.failure_reason,
         }
-
-
-def _count_do_router_loc() -> int:
-    router_path = Path(__file__).resolve().parents[1] / "meta" / "do_router.py"
-    return len(router_path.read_text(encoding="utf-8").splitlines())
 
 
 def _derive_custodian_key(signer_id: str) -> bytes:

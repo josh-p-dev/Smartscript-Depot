@@ -20,8 +20,10 @@ import json
 import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from ._crucible_shared import count_do_router_loc as _count_do_router_loc
+from ._crucible_shared import flip_single_byte as _flip_single_byte
 
 if TYPE_CHECKING:
     from smartscript_depot.mirror.cdn_shard_verifier import CdnShardHttpFetchReceipt
@@ -69,11 +71,6 @@ class LoopbackCdnShardCrucibleReceipt:
         return json.dumps(self.to_dict(), indent=2, sort_keys=True)
 
 
-def _count_do_router_loc() -> int:
-    router_path = Path(__file__).resolve().parents[1] / "meta" / "do_router.py"
-    return len(router_path.read_text(encoding="utf-8").splitlines())
-
-
 def _build_catalog_entries(total_entries: int) -> list[dict[str, Any]]:
     return [
         {
@@ -85,14 +82,6 @@ def _build_catalog_entries(total_entries: int) -> list[dict[str, Any]]:
         }
         for idx in range(total_entries)
     ]
-
-
-def _flip_single_byte(data: bytes) -> bytes:
-    if not data:
-        return b"\x01"
-    mutated = bytearray(data)
-    mutated[len(mutated) // 2] ^= 0x01
-    return bytes(mutated)
 
 
 def _make_cdn_edge_handler(

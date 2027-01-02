@@ -36,6 +36,7 @@ __all__ = [
     "load_single_shard_v2",
     "namespace_for_rel_path",
     "profile_sharded_index_cold_start",
+    "search_sharded_index_v2_fast",
     "sha384_canonical",
     "verify_shard_manifest",
     "verify_sharded_depot_index_v2",
@@ -880,4 +881,34 @@ def profile_sharded_index_cold_start(
         target_pack_id=target_pack_id,
         memory_budget_kb=memory_budget_kb,
         latency_budget_ms=latency_budget_ms,
+    )
+
+
+def search_sharded_index_v2_fast(
+    root_manifest: Mapping[str, Any],
+    query: str = "",
+    *,
+    warm_index: Any = None,
+    namespace: str | None = None,
+    tag: str | None = None,
+    capability: str | None = None,
+    trust_tier: str | None = None,
+    limit: int | None = None,
+    use_fast_path: bool = True,
+    fallback_on_cold: bool = False,
+) -> Any:
+    """Lazily delegate warm inverted-token search to ``_index_fast_search``."""
+    from smartscript_depot.feed._index_fast_search import search_sharded_index_fast
+
+    return search_sharded_index_fast(
+        root_manifest,
+        query,
+        warm_index=warm_index,
+        namespace=namespace,
+        tag=tag,
+        capability=capability,
+        trust_tier=trust_tier,
+        limit=limit,
+        use_fast_path=use_fast_path,
+        fallback_on_cold=fallback_on_cold,
     )

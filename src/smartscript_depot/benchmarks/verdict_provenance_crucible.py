@@ -16,6 +16,8 @@ from smartscript_depot.core.verdicts import (
     ConstitutionalVerdictV1,
 )
 
+from ._crucible_shared import is_sha384_hex as _is_sha384_hex
+
 __all__ = [
     "GENESIS_VERDICT_CHAIN_SHA384",
     "VERDICT_LEDGER_SCHEMA_VERSION",
@@ -31,20 +33,10 @@ __all__ = [
 VERDICT_LEDGER_SCHEMA_VERSION = "verdict_provenance_ledger.v1"
 GENESIS_VERDICT_CHAIN_SHA384 = "0" * 96
 
-_SHA384_HEX_LEN = 96
-_HEX_CHARS = frozenset("0123456789abcdef")
 
 AdmissionInput = Mapping[str, Any] | bytes | str
 VerdictLike = ConstitutionalVerdictV1 | Mapping[str, Any]
 VerdictEvaluator = Callable[[AdmissionInput], VerdictLike]
-
-
-def _is_sha384_hex(digest: Any) -> bool:
-    return (
-        isinstance(digest, str)
-        and len(digest) == _SHA384_HEX_LEN
-        and all(ch in _HEX_CHARS for ch in digest)
-    )
 
 
 def _compute_input_digest_sha384(admission_input: AdmissionInput) -> str:
