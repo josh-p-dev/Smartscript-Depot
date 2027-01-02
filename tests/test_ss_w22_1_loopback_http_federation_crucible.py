@@ -102,6 +102,8 @@ def test_loopback_http_crucible_closes_all_listening_sockets() -> None:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind(("127.0.0.1", port))
 
 
