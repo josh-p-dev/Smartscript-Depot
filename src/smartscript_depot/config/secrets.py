@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from collections.abc import Collection, Mapping, Sequence
 from typing import Any
+
+_logger = logging.getLogger(__name__)
 
 
 class ConfigSecretLeakError(ValueError):
@@ -99,12 +102,23 @@ def resolve_secret(
 
     try:
         import keyring  # type: ignore[import-not-found]
-    except Exception:  # noqa: BLE001
+    except (ImportError, OSError, RuntimeError, ValueError, TypeError, AttributeError) as exc:
+        _logger.debug(
+            "Optional keyring import unavailable for %s: %s",
+            env_var,
+            type(exc).__name__,
+        )
         return None
 
     try:
         secret = keyring.get_password(keyring_service, env_var)
-    except Exception:  # noqa: BLE001
+    except (ImportError, OSError, RuntimeError, ValueError, TypeError, AttributeError) as exc:
+        _logger.debug(
+            "Keyring lookup failed for service=%s key=%s: %s",
+            keyring_service,
+            env_var,
+            type(exc).__name__,
+        )
         return None
 
     if isinstance(secret, str) and secret.strip():

@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import copy
+import logging
 import types
 import uuid
 from collections.abc import AsyncIterator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
+
+_logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from smartscript_depot.core.dag import DagManifest
@@ -25,7 +28,11 @@ def _try_build_router() -> Any:
         from smartscript_depot.config.router import CapabilityRouter
 
         return CapabilityRouter()
-    except Exception:  # noqa: BLE001
+    except (ImportError, OSError, RuntimeError, ValueError, TypeError, AttributeError) as exc:
+        _logger.debug(
+            "Default CapabilityRouter unavailable: %s",
+            type(exc).__name__,
+        )
         return None
 
 
