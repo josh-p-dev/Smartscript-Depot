@@ -1,10 +1,11 @@
 """One-command standalone Pack Doctor CLI for Smartscript-Depot.
 
-Runs four read-safe self-check probes with pure Python 3.11+ stdlib:
+Runs five read-safe self-check probes with pure Python 3.11+ stdlib:
   1. Python 3.11+ & Pure Stdlib Health
   2. PQC Trust Store & Revocation Readiness
   3. Installed Pack Signatures & Airlock Health
   4. Temp Directory & Loopback Socket Readiness
+  5. Offline Library & Registry Lookup Speed
 
 Supports both ``doctor`` subcommand and direct flag invocation:
     python -m smartscript_depot.bridge.doctor_cli [--json] [flags]
@@ -20,6 +21,7 @@ import os
 import socket
 import sys
 import tempfile
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -46,6 +48,7 @@ from smartscript_depot.bridge.trust_cli import (
 )
 from smartscript_depot.core.registry import (
     EntryPointAirlockError,
+    PackNotFoundError,
     PackRegistry,
     validate_entry_point_path,
 )
@@ -462,6 +465,127 @@ def _probe_temp_and_loopback(temp_dir: str | Path | None) -> dict[str, Any]:
     )
 
 
+def _probe_offline_library_and_registry_speed() -> dict[str, Any]:
+    """Verify bundled depot://library/* resolution offline and time cold vs warm lookups."""
+    try:
+        enum_registry = PackRegistry(include_defaults=True, discover_plugins=False)
+        library_uris = sorted(
+            {
+                str(entry["uri"])
+                for entry in enum_registry.list_packs()
+                if str(entry.get("uri", "")).startswith("depot://library/")
+            }
+        )
+    except (OSError, ValueError) as exc:
+        return _make_check(
+            "offline_library_and_registry_speed",
+            "Offline Library & Registry Lookup Speed",
+            "fail",
+            f"Failed to enumerate bundled library packs: {exc}",
+            "Verify bundled library packs are installed and readable offline.",
+            {
+                "ok": False,
+                "bundled_library_count": 0,
+                "resolved_count": 0,
+                "cold_ms": 0.0,
+                "warm_ms": 0.0,
+                "failed_uris": [],
+                "errors": [str(exc)],
+            },
+        )
+
+    if not library_uris:
+        return _make_check(
+            "offline_library_and_registry_speed",
+            "Offline Library & Registry Lookup Speed",
+            "fail",
+            "No bundled depot://library/* packs were discovered.",
+            "Reinstall Smartscript-Depot so bundled packs/library assets are present.",
+            {
+                "ok": False,
+                "bundled_library_count": 0,
+                "resolved_count": 0,
+                "cold_ms": 0.0,
+                "warm_ms": 0.0,
+                "failed_uris": [],
+                "errors": ["No bundled depot://library/* packs discovered."],
+            },
+        )
+
+    probe_registry = PackRegistry(include_defaults=True, discover_plugins=False)
+    resolved_paths: dict[str, Path] = {}
+    failed_uris: list[str] = []
+    failed_set: set[str] = set()
+    errors: list[str] = []
+
+    def _record_failure(uri: str, reason: str) -> None:
+        if uri not in failed_set:
+            failed_set.add(uri)
+            failed_uris.append(uri)
+        errors.append(f"{uri}: {reason}")
+
+    cold_started = time.perf_counter()
+    for uri in library_uris:
+        try:
+            resolved_paths[uri] = probe_registry.resolve_uri(uri)
+        except (PackNotFoundError, EntryPointAirlockError, OSError, ValueError) as exc:
+            _record_failure(uri, f"cold resolve failed ({exc})")
+    cold_ms = max(0.0, (time.perf_counter() - cold_started) * 1000.0)
+
+    warm_started = time.perf_counter()
+    for uri in resolved_paths:
+        try:
+            probe_registry.resolve_uri(uri)
+        except (PackNotFoundError, EntryPointAirlockError, OSError, ValueError) as exc:
+            _record_failure(uri, f"warm resolve failed ({exc})")
+    warm_ms = max(0.0, (time.perf_counter() - warm_started) * 1000.0)
+
+    for uri, path in resolved_paths.items():
+        if not path.is_file():
+            _record_failure(uri, f"resolved path is not a file ({path.name})")
+            continue
+        try:
+            parsed = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            _record_failure(uri, f"corrupt library pack JSON ({exc})")
+            continue
+        if not isinstance(parsed, dict):
+            _record_failure(uri, "library pack JSON root must be an object")
+
+    bundled_count = len(library_uris)
+    resolved_count = sum(1 for uri in library_uris if uri not in failed_set)
+    ok = not failed_uris and resolved_count == bundled_count
+    cold_rounded = round(cold_ms, 6)
+    warm_rounded = round(warm_ms, 6)
+    evidence: dict[str, Any] = {
+        "ok": ok,
+        "bundled_library_count": bundled_count,
+        "resolved_count": resolved_count,
+        "cold_ms": cold_rounded,
+        "warm_ms": warm_rounded,
+        "failed_uris": failed_uris,
+        "errors": errors,
+        "cache_telemetry": probe_registry.discovery_telemetry(),
+    }
+    if ok:
+        return _make_check(
+            "offline_library_and_registry_speed",
+            "Offline Library & Registry Lookup Speed",
+            "pass",
+            f"Resolved {resolved_count}/{bundled_count} bundled library pack(s) offline (cold={cold_rounded:.3f}ms, warm={warm_rounded:.3f}ms).",
+            "",
+            evidence,
+        )
+    return _make_check(
+        "offline_library_and_registry_speed",
+        "Offline Library & Registry Lookup Speed",
+        "fail",
+        f"{len(failed_uris)} of {bundled_count} bundled library pack(s) failed offline verification.",
+        "Restore or repair the failing depot://library/* pack manifest(s) and re-run doctor.",
+        evidence,
+    )
+
+
 def run_doctor(
     *,
     trust_store: str | Path | None = None,
@@ -472,13 +596,14 @@ def run_doctor(
     strict: bool = False,
     strict_pqc: bool = False,
 ) -> dict[str, Any]:
-    """Execute all four Pack Doctor self-check probes and return a structured receipt."""
+    """Execute all five Pack Doctor self-check probes and return a structured receipt."""
     trust_check, trust_ctx = _probe_pqc_trust_store(trust_store, trust_store_dir, strict=strict)
     checks = [
         _probe_runtime_stdlib(),
         trust_check,
         _probe_packs_and_airlock(packs_dirs or (), include_builtin=include_builtin, trust_ctx=trust_ctx, strict_pqc=strict_pqc),
         _probe_temp_and_loopback(temp_dir),
+        _probe_offline_library_and_registry_speed(),
     ]
     summary = {"pass": 0, "warn": 0, "fail": 0, "total": len(checks)}
     for check in checks:

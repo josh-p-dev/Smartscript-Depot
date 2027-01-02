@@ -33,6 +33,7 @@ _EXPECTED_CHECK_IDS = {
     "pqc_trust_store",
     "pack_signatures_airlock",
     "temp_loopback",
+    "offline_library_and_registry_speed",
 }
 _EXPECTED_CHECK_KEYS = {
     "id",
@@ -182,7 +183,7 @@ def test_healthy_end_to_end_json_plain_subcommand_and_module(
     _assert_no_eta_strings(out_json)
     receipt = json.loads(out_json)
     assert receipt["overall_status"] == "pass"
-    assert receipt["summary"] == {"pass": 4, "warn": 0, "fail": 0, "total": 4}
+    assert receipt["summary"] == {"pass": 5, "warn": 0, "fail": 0, "total": 5}
     checks = _assert_receipt_schema(receipt)
     assert checks["pack_signatures_airlock"]["evidence"]["passed"] == 1
     assert checks["temp_loopback"]["evidence"]["writable"] is True
