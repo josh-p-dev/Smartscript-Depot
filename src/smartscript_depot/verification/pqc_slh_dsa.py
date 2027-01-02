@@ -2,10 +2,11 @@
 
 Implements genuine FIPS 205 signing and verification for:
 - ``SLH-DSA-SHAKE-256f`` (canonical alias: ``slh-dsa-shake-256f``)
+- ``SLH-DSA-SHAKE-256s`` (canonical alias: ``slh-dsa-shake-256s``)
 - ``SLH-DSA-SHA2-256f`` (canonical alias: ``slh-dsa-sha2-256f``)
 
 Uses strictly Python 3.11+ standard library modules (``hashlib``, ``hmac``,
-``secrets``) with zero third-party runtime dependencies.
+``secrets``, ``struct``) with zero third-party runtime dependencies.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import secrets
+import struct
 from dataclasses import dataclass
 
 # FIPS 205 ADRS type constants (Section 4.2, Table 1)
@@ -23,6 +25,14 @@ _ADRS_FORS_TREE = 3
 _ADRS_FORS_ROOTS = 4
 _ADRS_WOTS_PRF = 5
 _ADRS_FORS_PRF = 6
+
+# Pre-compiled struct packers/unpackers for zero-allocation ADRS updates
+_PACK_U32 = struct.Struct(">I").pack_into
+_UNPACK_U32 = struct.Struct(">I").unpack_from
+_ZERO_12 = b"\x00" * 12
+_ADRS_LEN = 32
+_ADRS_C_LEN = 22
+_MAX_CONTEXT_LEN = 255
 
 
 @dataclass(frozen=True)
@@ -150,9 +160,9 @@ class _Adrs:
 
     def __init__(self, initial: bytes | bytearray | None = None) -> None:
         if initial is None:
-            self._buf = bytearray(32)
+            self._buf = bytearray(_ADRS_LEN)
         else:
-            if len(initial) != 32:
+            if len(initial) != _ADRS_LEN:
                 raise ValueError("ADRS must be exactly 32 bytes")
             self._buf = bytearray(initial)
 
@@ -162,49 +172,64 @@ class _Adrs:
     def to_bytes(self) -> bytes:
         return bytes(self._buf)
 
+    def to_compressed_into(self, dst: bytearray, offset: int = 0) -> None:
+        """Write the 22-byte compressed ADRS^c directly into ``dst``."""
+        b = self._buf
+        dst[offset] = b[3]
+        dst[offset + 1 : offset + 9] = b[8:16]
+        dst[offset + 9] = b[19]
+        dst[offset + 10 : offset + 22] = b[20:32]
+
     def to_compressed(self) -> bytes:
         """22-byte compressed ADRS^c for SHA2 instantiations (FIPS 205 Section 11.2)."""
-        b = self._buf
-        return bytes((b[3],)) + bytes(b[8:16]) + bytes((b[19],)) + bytes(b[20:32])
+        out = bytearray(_ADRS_C_LEN)
+        self.to_compressed_into(out, 0)
+        return bytes(out)
 
     def set_layer_address(self, layer: int) -> None:
-        self._buf[0:4] = layer.to_bytes(4, "big")
+        _PACK_U32(self._buf, 0, layer)
 
     def set_tree_address(self, tree: int) -> None:
         self._buf[4:16] = tree.to_bytes(12, "big")
 
     def set_type_and_clear(self, adrs_type: int) -> None:
-        self._buf[16:20] = adrs_type.to_bytes(4, "big")
-        self._buf[20:32] = b"\x00" * 12
+        buf = self._buf
+        _PACK_U32(buf, 16, adrs_type)
+        buf[20:32] = _ZERO_12
 
     def set_key_pair_address(self, keypair: int) -> None:
-        self._buf[20:24] = keypair.to_bytes(4, "big")
+        _PACK_U32(self._buf, 20, keypair)
 
     def get_key_pair_address(self) -> int:
-        return int.from_bytes(self._buf[20:24], "big")
+        return _UNPACK_U32(self._buf, 20)[0]
 
     def set_chain_address(self, chain: int) -> None:
-        self._buf[24:28] = chain.to_bytes(4, "big")
+        _PACK_U32(self._buf, 24, chain)
 
     def set_tree_height(self, height: int) -> None:
-        self._buf[24:28] = height.to_bytes(4, "big")
+        _PACK_U32(self._buf, 24, height)
 
     def set_hash_address(self, hash_idx: int) -> None:
-        self._buf[28:32] = hash_idx.to_bytes(4, "big")
+        _PACK_U32(self._buf, 28, hash_idx)
 
     def set_tree_index(self, index: int) -> None:
-        self._buf[28:32] = index.to_bytes(4, "big")
+        _PACK_U32(self._buf, 28, index)
 
     def get_tree_index(self) -> int:
-        return int.from_bytes(self._buf[28:32], "big")
+        return _UNPACK_U32(self._buf, 28)[0]
 
 
 def _mgf1_sha512(seed: bytes, length: int) -> bytes:
     """MGF1 with SHA-512 per RFC 8017 / FIPS 205 Section 11.2."""
     out = bytearray()
     counter = 0
+    sha512 = hashlib.sha512
+    buf = bytearray(len(seed) + 4)
+    buf[: len(seed)] = seed
+    seed_len = len(seed)
     while len(out) < length:
-        out.extend(hashlib.sha512(seed + counter.to_bytes(4, "big")).digest())
+        _PACK_U32(buf, seed_len, counter)
+        out.extend(sha512(buf).digest())
         counter += 1
     return bytes(out[:length])
 
@@ -212,14 +237,45 @@ def _mgf1_sha512(seed: bytes, length: int) -> bytes:
 class _TweakableHash:
     """FIPS 205 Section 11 tweakable hash instantiations (SHAKE256 or SHA2)."""
 
-    __slots__ = ("_is_shake", "_m", "_n", "_pad64", "_pad128")
+    __slots__ = (
+        "_is_shake",
+        "_m",
+        "_n",
+        "_pad64",
+        "_pad128",
+        "_sha2_f_buf",
+        "_sha2_h_buf",
+        "_sha256_base",
+        "_sha512_base",
+        "_shake_f_buf",
+        "_shake_h_buf",
+    )
 
-    def __init__(self, params: SlhDsaParams) -> None:
+    def __init__(self, params: SlhDsaParams, pk_seed: bytes | None = None) -> None:
         self._is_shake = params.hash_family == "shake"
-        self._n = params.n
+        n = params.n
+        self._n = n
         self._m = params.m
-        self._pad64 = b"\x00" * (64 - params.n)
-        self._pad128 = b"\x00" * (128 - params.n)
+        self._pad64 = b"\x00" * (64 - n)
+        self._pad128 = b"\x00" * (128 - n)
+        self._shake_f_buf = bytearray(n + _ADRS_LEN + n)
+        self._shake_h_buf = bytearray(n + _ADRS_LEN + 2 * n)
+        self._sha2_f_buf = bytearray(_ADRS_C_LEN + n)
+        self._sha2_h_buf = bytearray(_ADRS_C_LEN + 2 * n)
+        self._sha256_base: hashlib._Hash | None = None
+        self._sha512_base: hashlib._Hash | None = None
+        if pk_seed is not None:
+            self.bind_pk_seed(pk_seed)
+
+    def bind_pk_seed(self, pk_seed: bytes) -> None:
+        """Pre-populate contiguous buffers and SHA-2 block-aligned hash prefixes."""
+        n = self._n
+        if self._is_shake:
+            self._shake_f_buf[:n] = pk_seed
+            self._shake_h_buf[:n] = pk_seed
+        else:
+            self._sha256_base = hashlib.sha256(pk_seed + self._pad64)
+            self._sha512_base = hashlib.sha512(pk_seed + self._pad128)
 
     def h_msg(self, r: bytes, pk_seed: bytes, pk_root: bytes, msg: bytes) -> bytes:
         if self._is_shake:
@@ -233,9 +289,22 @@ class _TweakableHash:
         return _mgf1_sha512(r + pk_seed + inner, self._m)
 
     def prf(self, pk_seed: bytes, sk_seed: bytes, adrs: _Adrs) -> bytes:
+        n = self._n
         if self._is_shake:
-            return hashlib.shake_256(pk_seed + adrs.to_bytes() + sk_seed).digest(self._n)
-        return hashlib.sha256(pk_seed + self._pad64 + adrs.to_compressed() + sk_seed).digest()[: self._n]
+            buf = self._shake_f_buf
+            buf[:n] = pk_seed
+            buf[n : n + _ADRS_LEN] = adrs._buf
+            buf[n + _ADRS_LEN : 2 * n + _ADRS_LEN] = sk_seed
+            return hashlib.shake_256(buf).digest(n)
+        base = self._sha256_base
+        if base is None:
+            base = hashlib.sha256(pk_seed + self._pad64)
+        buf = self._sha2_f_buf
+        adrs.to_compressed_into(buf, 0)
+        buf[_ADRS_C_LEN : _ADRS_C_LEN + n] = sk_seed
+        h = base.copy()
+        h.update(buf)
+        return h.digest()[:n]
 
     def prf_msg(self, sk_prf: bytes, opt_rand: bytes, msg: bytes) -> bytes:
         if self._is_shake:
@@ -247,19 +316,54 @@ class _TweakableHash:
         return hmac.new(sk_prf, opt_rand + msg, hashlib.sha512).digest()[: self._n]
 
     def f(self, pk_seed: bytes, adrs: _Adrs, m1: bytes) -> bytes:
+        n = self._n
         if self._is_shake:
-            return hashlib.shake_256(pk_seed + adrs.to_bytes() + m1).digest(self._n)
-        return hashlib.sha256(pk_seed + self._pad64 + adrs.to_compressed() + m1).digest()[: self._n]
+            buf = self._shake_f_buf
+            buf[:n] = pk_seed
+            buf[n : n + _ADRS_LEN] = adrs._buf
+            buf[n + _ADRS_LEN : 2 * n + _ADRS_LEN] = m1
+            return hashlib.shake_256(buf).digest(n)
+        base = self._sha256_base
+        if base is None:
+            base = hashlib.sha256(pk_seed + self._pad64)
+        buf = self._sha2_f_buf
+        adrs.to_compressed_into(buf, 0)
+        buf[_ADRS_C_LEN : _ADRS_C_LEN + n] = m1
+        h = base.copy()
+        h.update(buf)
+        return h.digest()[:n]
 
     def h(self, pk_seed: bytes, adrs: _Adrs, m2: bytes) -> bytes:
+        n = self._n
         if self._is_shake:
-            return hashlib.shake_256(pk_seed + adrs.to_bytes() + m2).digest(self._n)
-        return hashlib.sha512(pk_seed + self._pad128 + adrs.to_compressed() + m2).digest()[: self._n]
+            buf = self._shake_h_buf
+            buf[:n] = pk_seed
+            buf[n : n + _ADRS_LEN] = adrs._buf
+            buf[n + _ADRS_LEN : 3 * n + _ADRS_LEN] = m2
+            return hashlib.shake_256(buf).digest(n)
+        base = self._sha512_base
+        if base is None:
+            base = hashlib.sha512(pk_seed + self._pad128)
+        buf = self._sha2_h_buf
+        adrs.to_compressed_into(buf, 0)
+        buf[_ADRS_C_LEN : _ADRS_C_LEN + 2 * n] = m2
+        h = base.copy()
+        h.update(buf)
+        return h.digest()[:n]
 
     def t_l(self, pk_seed: bytes, adrs: _Adrs, m_l: bytes) -> bytes:
+        n = self._n
         if self._is_shake:
-            return hashlib.shake_256(pk_seed + adrs.to_bytes() + m_l).digest(self._n)
-        return hashlib.sha512(pk_seed + self._pad128 + adrs.to_compressed() + m_l).digest()[: self._n]
+            h = hashlib.shake_256()
+            h.update(pk_seed)
+            h.update(adrs._buf)
+            h.update(m_l)
+            return h.digest(n)
+        base = self._sha512_base
+        h = hashlib.sha512(pk_seed + self._pad128) if base is None else base.copy()
+        h.update(adrs.to_compressed())
+        h.update(m_l)
+        return h.digest()[:n]
 
 
 def _base_2b(data: bytes, b: int, out_len: int) -> list[int]:
@@ -291,6 +395,31 @@ def _wots_msg_and_csum(msg: bytes, params: SlhDsaParams) -> list[int]:
     return digits
 
 
+def _init_wots_buffers(
+    pk_seed: bytes,
+    sk_seed: bytes,
+    adrs_buf: bytearray,
+    keypair: int,
+    n: int,
+) -> tuple[bytearray, bytearray]:
+    """Build contiguous SHAKE256 PRF and F buffers for a WOTS+ leaf."""
+    prf_buf = bytearray(n + _ADRS_LEN + n)
+    prf_buf[:n] = pk_seed
+    prf_buf[n : n + _ADRS_LEN] = adrs_buf
+    _PACK_U32(prf_buf, n + 16, _ADRS_WOTS_PRF)
+    prf_buf[n + 20 : n + 32] = _ZERO_12
+    _PACK_U32(prf_buf, n + 20, keypair)
+    prf_buf[n + _ADRS_LEN :] = sk_seed
+
+    f_buf = bytearray(n + _ADRS_LEN + n)
+    f_buf[:n] = pk_seed
+    f_buf[n : n + _ADRS_LEN] = adrs_buf
+    _PACK_U32(f_buf, n + 16, _ADRS_WOTS_HASH)
+    f_buf[n + 20 : n + 32] = _ZERO_12
+    _PACK_U32(f_buf, n + 20, keypair)
+    return prf_buf, f_buf
+
+
 def _chain(
     x: bytes,
     start: int,
@@ -300,9 +429,28 @@ def _chain(
     th: _TweakableHash,
 ) -> bytes:
     """FIPS 205 Algorithm 5: WOTS+ chaining function."""
+    if steps == 0:
+        return x
+    n = th._n
+    adrs_buf = adrs._buf
+    if th._is_shake:
+        buf = th._shake_f_buf
+        buf[:n] = pk_seed
+        buf[n : n + _ADRS_LEN] = adrs_buf
+        hash_off = n + 28
+        msg_off = n + _ADRS_LEN
+        msg_end = msg_off + n
+        shake = hashlib.shake_256
+        tmp = x
+        for j in range(start, start + steps):
+            _PACK_U32(buf, hash_off, j)
+            buf[msg_off:msg_end] = tmp
+            tmp = shake(buf).digest(n)
+        _PACK_U32(adrs_buf, 28, start + steps - 1)
+        return tmp
     tmp = x
     for j in range(start, start + steps):
-        adrs.set_hash_address(j)
+        _PACK_U32(adrs_buf, 28, j)
         tmp = th.f(pk_seed, adrs, tmp)
     return tmp
 
@@ -315,21 +463,101 @@ def _wots_pk_gen(
     th: _TweakableHash,
 ) -> bytes:
     """FIPS 205 Algorithm 6: wots_pkGen."""
-    sk_adrs = adrs.copy()
-    sk_adrs.set_type_and_clear(_ADRS_WOTS_PRF)
-    sk_adrs.set_key_pair_address(adrs.get_key_pair_address())
-    work_adrs = adrs.copy()
-    tmp = bytearray()
+    n = params.n
     steps = params.w - 1
-    for i in range(params.len_wots):
-        sk_adrs.set_chain_address(i)
-        sk = th.prf(pk_seed, sk_seed, sk_adrs)
-        work_adrs.set_chain_address(i)
-        tmp.extend(_chain(sk, 0, steps, pk_seed, work_adrs, th))
+    len_wots = params.len_wots
+    keypair = adrs.get_key_pair_address()
+    tmp = bytearray(len_wots * n)
+
+    if th._is_shake:
+        prf_buf, f_buf = _init_wots_buffers(pk_seed, sk_seed, adrs._buf, keypair, n)
+        chain_off = n + 24
+        hash_off = n + 28
+        msg_off = n + _ADRS_LEN
+        msg_end = msg_off + n
+        shake = hashlib.shake_256
+        for i in range(len_wots):
+            _PACK_U32(prf_buf, chain_off, i)
+            node = shake(prf_buf).digest(n)
+            _PACK_U32(f_buf, chain_off, i)
+            for j in range(steps):
+                _PACK_U32(f_buf, hash_off, j)
+                f_buf[msg_off:msg_end] = node
+                node = shake(f_buf).digest(n)
+            tmp[i * n : (i + 1) * n] = node
+    else:
+        sk_adrs = adrs.copy()
+        sk_adrs.set_type_and_clear(_ADRS_WOTS_PRF)
+        sk_adrs.set_key_pair_address(keypair)
+        work_adrs = adrs.copy()
+        for i in range(len_wots):
+            sk_adrs.set_chain_address(i)
+            sk = th.prf(pk_seed, sk_seed, sk_adrs)
+            work_adrs.set_chain_address(i)
+            tmp[i * n : (i + 1) * n] = _chain(sk, 0, steps, pk_seed, work_adrs, th)
+
     wots_pk_adrs = adrs.copy()
     wots_pk_adrs.set_type_and_clear(_ADRS_WOTS_PK)
-    wots_pk_adrs.set_key_pair_address(adrs.get_key_pair_address())
+    wots_pk_adrs.set_key_pair_address(keypair)
     return th.t_l(pk_seed, wots_pk_adrs, bytes(tmp))
+
+
+def _wots_sign_and_pk(
+    msg: bytes,
+    sk_seed: bytes,
+    pk_seed: bytes,
+    adrs: _Adrs,
+    params: SlhDsaParams,
+    th: _TweakableHash,
+) -> tuple[bytes, bytes]:
+    """Compute both WOTS+ signature and WOTS+ public key in a single chain pass."""
+    digits = _wots_msg_and_csum(msg, params)
+    n = params.n
+    steps = params.w - 1
+    len_wots = params.len_wots
+    keypair = adrs.get_key_pair_address()
+    sig = bytearray(len_wots * n)
+    pk_tmp = bytearray(len_wots * n)
+
+    if th._is_shake:
+        prf_buf, f_buf = _init_wots_buffers(pk_seed, sk_seed, adrs._buf, keypair, n)
+        chain_off = n + 24
+        hash_off = n + 28
+        msg_off = n + _ADRS_LEN
+        msg_end = msg_off + n
+        shake = hashlib.shake_256
+        for i, step_count in enumerate(digits):
+            _PACK_U32(prf_buf, chain_off, i)
+            node = shake(prf_buf).digest(n)
+            _PACK_U32(f_buf, chain_off, i)
+            for j in range(step_count):
+                _PACK_U32(f_buf, hash_off, j)
+                f_buf[msg_off:msg_end] = node
+                node = shake(f_buf).digest(n)
+            sig[i * n : (i + 1) * n] = node
+            for j in range(step_count, steps):
+                _PACK_U32(f_buf, hash_off, j)
+                f_buf[msg_off:msg_end] = node
+                node = shake(f_buf).digest(n)
+            pk_tmp[i * n : (i + 1) * n] = node
+    else:
+        sk_adrs = adrs.copy()
+        sk_adrs.set_type_and_clear(_ADRS_WOTS_PRF)
+        sk_adrs.set_key_pair_address(keypair)
+        work_adrs = adrs.copy()
+        for i, step_count in enumerate(digits):
+            sk_adrs.set_chain_address(i)
+            sk = th.prf(pk_seed, sk_seed, sk_adrs)
+            work_adrs.set_chain_address(i)
+            sig_i = _chain(sk, 0, step_count, pk_seed, work_adrs, th)
+            sig[i * n : (i + 1) * n] = sig_i
+            pk_i = _chain(sig_i, step_count, steps - step_count, pk_seed, work_adrs, th)
+            pk_tmp[i * n : (i + 1) * n] = pk_i
+
+    wots_pk_adrs = adrs.copy()
+    wots_pk_adrs.set_type_and_clear(_ADRS_WOTS_PK)
+    wots_pk_adrs.set_key_pair_address(keypair)
+    return bytes(sig), th.t_l(pk_seed, wots_pk_adrs, bytes(pk_tmp))
 
 
 def _wots_sign(
@@ -341,18 +569,8 @@ def _wots_sign(
     th: _TweakableHash,
 ) -> bytes:
     """FIPS 205 Algorithm 7: wots_sign."""
-    digits = _wots_msg_and_csum(msg, params)
-    sk_adrs = adrs.copy()
-    sk_adrs.set_type_and_clear(_ADRS_WOTS_PRF)
-    sk_adrs.set_key_pair_address(adrs.get_key_pair_address())
-    work_adrs = adrs.copy()
-    sig = bytearray()
-    for i, step_count in enumerate(digits):
-        sk_adrs.set_chain_address(i)
-        sk = th.prf(pk_seed, sk_seed, sk_adrs)
-        work_adrs.set_chain_address(i)
-        sig.extend(_chain(sk, 0, step_count, pk_seed, work_adrs, th))
-    return bytes(sig)
+    sig, _pk = _wots_sign_and_pk(msg, sk_seed, pk_seed, adrs, params, th)
+    return sig
 
 
 def _wots_pk_from_sig(
@@ -366,13 +584,13 @@ def _wots_pk_from_sig(
     """FIPS 205 Algorithm 8: wots_pkFromSig."""
     digits = _wots_msg_and_csum(msg, params)
     work_adrs = adrs.copy()
-    tmp = bytearray()
     n = params.n
     w_minus_1 = params.w - 1
+    tmp = bytearray(params.len_wots * n)
     for i, d_val in enumerate(digits):
         work_adrs.set_chain_address(i)
         sig_i = sig[i * n : (i + 1) * n]
-        tmp.extend(_chain(sig_i, d_val, w_minus_1 - d_val, pk_seed, work_adrs, th))
+        tmp[i * n : (i + 1) * n] = _chain(sig_i, d_val, w_minus_1 - d_val, pk_seed, work_adrs, th)
     wots_pk_adrs = adrs.copy()
     wots_pk_adrs.set_type_and_clear(_ADRS_WOTS_PK)
     wots_pk_adrs.set_key_pair_address(adrs.get_key_pair_address())
@@ -388,18 +606,86 @@ def _xmss_node(
     params: SlhDsaParams,
     th: _TweakableHash,
 ) -> bytes:
-    """FIPS 205 Algorithm 9: xmss_node."""
-    work_adrs = adrs.copy()
+    """FIPS 205 Algorithm 9: xmss_node (iterative bottom-up Merkle traversal)."""
+    n = params.n
+    wots_adrs = adrs.copy()
+    wots_adrs.set_type_and_clear(_ADRS_WOTS_HASH)
     if z == 0:
-        work_adrs.set_type_and_clear(_ADRS_WOTS_HASH)
-        work_adrs.set_key_pair_address(i)
-        return _wots_pk_gen(sk_seed, pk_seed, work_adrs, params, th)
-    lnode = _xmss_node(sk_seed, 2 * i, z - 1, pk_seed, adrs, params, th)
-    rnode = _xmss_node(sk_seed, 2 * i + 1, z - 1, pk_seed, adrs, params, th)
-    work_adrs.set_type_and_clear(_ADRS_TREE)
-    work_adrs.set_tree_height(z)
-    work_adrs.set_tree_index(i)
-    return th.h(pk_seed, work_adrs, lnode + rnode)
+        wots_adrs.set_key_pair_address(i)
+        return _wots_pk_gen(sk_seed, pk_seed, wots_adrs, params, th)
+
+    tree_adrs = adrs.copy()
+    tree_adrs.set_type_and_clear(_ADRS_TREE)
+    start_leaf = i << z
+    count = 1 << z
+    stack: list[tuple[int, bytes]] = []
+    pair_buf = bytearray(2 * n)
+
+    for offset in range(count):
+        leaf = start_leaf + offset
+        wots_adrs.set_key_pair_address(leaf)
+        node = _wots_pk_gen(sk_seed, pk_seed, wots_adrs, params, th)
+        height = 0
+        while stack and stack[-1][0] == height:
+            _prev_h, lnode = stack.pop()
+            height += 1
+            tree_adrs.set_tree_height(height)
+            tree_adrs.set_tree_index(leaf >> height)
+            pair_buf[:n] = lnode
+            pair_buf[n:] = node
+            node = th.h(pk_seed, tree_adrs, pair_buf)
+        stack.append((height, node))
+    return stack[0][1]
+
+
+def _xmss_sign_and_root(
+    msg: bytes,
+    sk_seed: bytes,
+    idx: int,
+    pk_seed: bytes,
+    adrs: _Adrs,
+    params: SlhDsaParams,
+    th: _TweakableHash,
+) -> tuple[bytes, bytes]:
+    """Single-pass iterative XMSS signature, auth path, and root computation."""
+    n = params.n
+    hp = params.hp
+    count = 1 << hp
+    wots_adrs = adrs.copy()
+    wots_adrs.set_type_and_clear(_ADRS_WOTS_HASH)
+    tree_adrs = adrs.copy()
+    tree_adrs.set_type_and_clear(_ADRS_TREE)
+
+    auth: list[bytes] = [b""] * hp
+    wots_sig = b""
+    stack: list[tuple[int, bytes]] = []
+    pair_buf = bytearray(2 * n)
+
+    for leaf in range(count):
+        wots_adrs.set_key_pair_address(leaf)
+        if leaf == idx:
+            wots_sig, node = _wots_sign_and_pk(msg, sk_seed, pk_seed, wots_adrs, params, th)
+        else:
+            node = _wots_pk_gen(sk_seed, pk_seed, wots_adrs, params, th)
+
+        if leaf == (idx ^ 1):
+            auth[0] = node
+
+        height = 0
+        while stack and stack[-1][0] == height:
+            _prev_h, lnode = stack.pop()
+            height += 1
+            tree_idx = leaf >> height
+            tree_adrs.set_tree_height(height)
+            tree_adrs.set_tree_index(tree_idx)
+            pair_buf[:n] = lnode
+            pair_buf[n:] = node
+            node = th.h(pk_seed, tree_adrs, pair_buf)
+            if height < hp and tree_idx == ((idx >> height) ^ 1):
+                auth[height] = node
+        stack.append((height, node))
+
+    return wots_sig + b"".join(auth), stack[0][1]
 
 
 def _xmss_sign(
@@ -412,15 +698,8 @@ def _xmss_sign(
     th: _TweakableHash,
 ) -> bytes:
     """FIPS 205 Algorithm 10: xmss_sign."""
-    auth = bytearray()
-    for j in range(params.hp):
-        sibling = (idx >> j) ^ 1
-        auth.extend(_xmss_node(sk_seed, sibling, j, pk_seed, adrs, params, th))
-    wots_adrs = adrs.copy()
-    wots_adrs.set_type_and_clear(_ADRS_WOTS_HASH)
-    wots_adrs.set_key_pair_address(idx)
-    sig = _wots_sign(msg, sk_seed, pk_seed, wots_adrs, params, th)
-    return sig + bytes(auth)
+    sig, _root = _xmss_sign_and_root(msg, sk_seed, idx, pk_seed, adrs, params, th)
+    return sig
 
 
 def _xmss_pk_from_sig(
@@ -445,16 +724,22 @@ def _xmss_pk_from_sig(
 
     tree_adrs = adrs.copy()
     tree_adrs.set_type_and_clear(_ADRS_TREE)
-    tree_adrs.set_tree_index(idx)
+    pair_buf = bytearray(2 * n)
+    tree_idx = idx
     for k in range(params.hp):
         tree_adrs.set_tree_height(k + 1)
         auth_k = auth[k * n : (k + 1) * n]
         if ((idx >> k) & 1) == 0:
-            tree_adrs.set_tree_index(tree_adrs.get_tree_index() >> 1)
-            node = th.h(pk_seed, tree_adrs, node + auth_k)
+            tree_idx >>= 1
+            tree_adrs.set_tree_index(tree_idx)
+            pair_buf[:n] = node
+            pair_buf[n:] = auth_k
         else:
-            tree_adrs.set_tree_index((tree_adrs.get_tree_index() - 1) >> 1)
-            node = th.h(pk_seed, tree_adrs, auth_k + node)
+            tree_idx = (tree_idx - 1) >> 1
+            tree_adrs.set_tree_index(tree_idx)
+            pair_buf[:n] = auth_k
+            pair_buf[n:] = node
+        node = th.h(pk_seed, tree_adrs, pair_buf)
     return node
 
 
@@ -470,9 +755,8 @@ def _ht_sign(
     """FIPS 205 Algorithm 12: ht_sign."""
     adrs = _Adrs()
     adrs.set_tree_address(idx_tree)
-    sig_tmp = _xmss_sign(msg, sk_seed, idx_leaf, pk_seed, adrs, params, th)
+    sig_tmp, root = _xmss_sign_and_root(msg, sk_seed, idx_leaf, pk_seed, adrs, params, th)
     sig_ht = bytearray(sig_tmp)
-    root = _xmss_pk_from_sig(idx_leaf, sig_tmp, msg, pk_seed, adrs, params, th)
 
     hp_mask = (1 << params.hp) - 1
     for j in range(1, params.d):
@@ -480,10 +764,8 @@ def _ht_sign(
         idx_tree >>= params.hp
         adrs.set_layer_address(j)
         adrs.set_tree_address(idx_tree)
-        sig_tmp = _xmss_sign(root, sk_seed, idx_leaf, pk_seed, adrs, params, th)
+        sig_tmp, root = _xmss_sign_and_root(root, sk_seed, idx_leaf, pk_seed, adrs, params, th)
         sig_ht.extend(sig_tmp)
-        if j < params.d - 1:
-            root = _xmss_pk_from_sig(idx_leaf, sig_tmp, root, pk_seed, adrs, params, th)
     return bytes(sig_ht)
 
 
@@ -530,6 +812,58 @@ def _fors_sk_gen(
     return th.prf(pk_seed, sk_seed, sk_adrs)
 
 
+def _fors_tree_sign_and_root_shake(
+    base_leaf: int,
+    target_idx: int,
+    a: int,
+    n: int,
+    prf_buf: bytearray,
+    f_buf: bytearray,
+    h_buf: bytearray,
+) -> tuple[bytes, list[bytes], bytes]:
+    """Single-pass iterative FORS tree traversal for SHAKE256 parameter sets."""
+    tree_leaves = 1 << a
+    idx_off = n + 28
+    ht_off = n + 24
+    msg_off = n + _ADRS_LEN
+    msg_end = msg_off + n
+    h_right_off = msg_off + n
+    h_end = h_right_off + n
+    shake = hashlib.shake_256
+
+    sk_target = b""
+    auth: list[bytes] = [b""] * a
+    stack: list[tuple[int, bytes]] = []
+
+    for leaf in range(tree_leaves):
+        g_idx = base_leaf + leaf
+        _PACK_U32(prf_buf, idx_off, g_idx)
+        sk = shake(prf_buf).digest(n)
+        if leaf == target_idx:
+            sk_target = sk
+
+        _PACK_U32(f_buf, idx_off, g_idx)
+        f_buf[msg_off:msg_end] = sk
+        node = shake(f_buf).digest(n)
+        if leaf == (target_idx ^ 1):
+            auth[0] = node
+
+        height = 0
+        while stack and stack[-1][0] == height:
+            _prev_h, lnode = stack.pop()
+            height += 1
+            _PACK_U32(h_buf, ht_off, height)
+            _PACK_U32(h_buf, idx_off, g_idx >> height)
+            h_buf[msg_off:h_right_off] = lnode
+            h_buf[h_right_off:h_end] = node
+            node = shake(h_buf).digest(n)
+            if height < a and (leaf >> height) == ((target_idx >> height) ^ 1):
+                auth[height] = node
+        stack.append((height, node))
+
+    return sk_target, auth, stack[0][1]
+
+
 def _fors_node(
     sk_seed: bytes,
     i: int,
@@ -538,19 +872,129 @@ def _fors_node(
     adrs: _Adrs,
     th: _TweakableHash,
 ) -> bytes:
-    """FIPS 205 Algorithm 15: fors_node."""
-    if z == 0:
-        sk = _fors_sk_gen(sk_seed, pk_seed, adrs, i, th)
-        leaf_adrs = adrs.copy()
-        leaf_adrs.set_tree_height(0)
-        leaf_adrs.set_tree_index(i)
-        return th.f(pk_seed, leaf_adrs, sk)
-    lnode = _fors_node(sk_seed, 2 * i, z - 1, pk_seed, adrs, th)
-    rnode = _fors_node(sk_seed, 2 * i + 1, z - 1, pk_seed, adrs, th)
-    node_adrs = adrs.copy()
-    node_adrs.set_tree_height(z)
-    node_adrs.set_tree_index(i)
-    return th.h(pk_seed, node_adrs, lnode + rnode)
+    """FIPS 205 Algorithm 15: fors_node (iterative bottom-up Merkle traversal)."""
+    n = th._n
+    sk_adrs = adrs.copy()
+    sk_adrs.set_type_and_clear(_ADRS_FORS_PRF)
+    sk_adrs.set_key_pair_address(adrs.get_key_pair_address())
+    work_adrs = adrs.copy()
+    start_leaf = i << z
+    count = 1 << z
+    stack: list[tuple[int, bytes]] = []
+    pair_buf = bytearray(2 * n)
+
+    for offset in range(count):
+        leaf = start_leaf + offset
+        sk_adrs.set_tree_index(leaf)
+        sk = th.prf(pk_seed, sk_seed, sk_adrs)
+        work_adrs.set_tree_height(0)
+        work_adrs.set_tree_index(leaf)
+        node = th.f(pk_seed, work_adrs, sk)
+        height = 0
+        while stack and stack[-1][0] == height:
+            _prev_h, lnode = stack.pop()
+            height += 1
+            work_adrs.set_tree_height(height)
+            work_adrs.set_tree_index(leaf >> height)
+            pair_buf[:n] = lnode
+            pair_buf[n:] = node
+            node = th.h(pk_seed, work_adrs, pair_buf)
+        stack.append((height, node))
+    return stack[0][1]
+
+
+def _fors_sign_and_pk(
+    md: bytes,
+    sk_seed: bytes,
+    pk_seed: bytes,
+    adrs: _Adrs,
+    params: SlhDsaParams,
+    th: _TweakableHash,
+) -> tuple[bytes, bytes]:
+    """Compute both FORS signature and FORS public key in a single pass."""
+    a = params.a
+    n = params.n
+    indices = _base_2b(md, a, params.k)
+    sig_fors = bytearray()
+    roots = bytearray(params.k * n)
+    tree_leaves = 1 << a
+
+    if th._is_shake:
+        kp = adrs.get_key_pair_address()
+        prf_buf = bytearray(n + _ADRS_LEN + n)
+        prf_buf[:n] = pk_seed
+        prf_buf[n : n + _ADRS_LEN] = adrs._buf
+        _PACK_U32(prf_buf, n + 16, _ADRS_FORS_PRF)
+        prf_buf[n + 20 : n + 32] = _ZERO_12
+        _PACK_U32(prf_buf, n + 20, kp)
+        prf_buf[n + _ADRS_LEN :] = sk_seed
+
+        f_buf = bytearray(n + _ADRS_LEN + n)
+        f_buf[:n] = pk_seed
+        f_buf[n : n + _ADRS_LEN] = adrs._buf
+        _PACK_U32(f_buf, n + 24, 0)
+
+        h_buf = bytearray(n + _ADRS_LEN + 2 * n)
+        h_buf[:n] = pk_seed
+        h_buf[n : n + _ADRS_LEN] = adrs._buf
+
+        for i, idx in enumerate(indices):
+            sk_target, auth, root_i = _fors_tree_sign_and_root_shake(
+                i * tree_leaves,
+                idx,
+                a,
+                n,
+                prf_buf,
+                f_buf,
+                h_buf,
+            )
+            sig_fors.extend(sk_target)
+            for auth_node in auth:
+                sig_fors.extend(auth_node)
+            roots[i * n : (i + 1) * n] = root_i
+    else:
+        sk_adrs = adrs.copy()
+        sk_adrs.set_type_and_clear(_ADRS_FORS_PRF)
+        sk_adrs.set_key_pair_address(adrs.get_key_pair_address())
+        work_adrs = adrs.copy()
+        pair_buf = bytearray(2 * n)
+        for i, idx in enumerate(indices):
+            base_leaf = i * tree_leaves
+            sk_target = b""
+            auth = [b""] * a
+            stack: list[tuple[int, bytes]] = []
+            for leaf in range(tree_leaves):
+                g_idx = base_leaf + leaf
+                sk_adrs.set_tree_index(g_idx)
+                sk = th.prf(pk_seed, sk_seed, sk_adrs)
+                if leaf == idx:
+                    sk_target = sk
+                work_adrs.set_tree_height(0)
+                work_adrs.set_tree_index(g_idx)
+                node = th.f(pk_seed, work_adrs, sk)
+                if leaf == (idx ^ 1):
+                    auth[0] = node
+                height = 0
+                while stack and stack[-1][0] == height:
+                    _prev_h, lnode = stack.pop()
+                    height += 1
+                    work_adrs.set_tree_height(height)
+                    work_adrs.set_tree_index(g_idx >> height)
+                    pair_buf[:n] = lnode
+                    pair_buf[n:] = node
+                    node = th.h(pk_seed, work_adrs, pair_buf)
+                    if height < a and (leaf >> height) == ((idx >> height) ^ 1):
+                        auth[height] = node
+                stack.append((height, node))
+            sig_fors.extend(sk_target)
+            for auth_node in auth:
+                sig_fors.extend(auth_node)
+            roots[i * n : (i + 1) * n] = stack[0][1]
+
+    fors_pk_adrs = adrs.copy()
+    fors_pk_adrs.set_type_and_clear(_ADRS_FORS_ROOTS)
+    fors_pk_adrs.set_key_pair_address(adrs.get_key_pair_address())
+    return bytes(sig_fors), th.t_l(pk_seed, fors_pk_adrs, bytes(roots))
 
 
 def _fors_sign(
@@ -562,15 +1006,8 @@ def _fors_sign(
     th: _TweakableHash,
 ) -> bytes:
     """FIPS 205 Algorithm 16: fors_sign."""
-    indices = _base_2b(md, params.a, params.k)
-    sig_fors = bytearray()
-    tree_leaves = 1 << params.a
-    for i, idx in enumerate(indices):
-        sig_fors.extend(_fors_sk_gen(sk_seed, pk_seed, adrs, i * tree_leaves + idx, th))
-        for j in range(params.a):
-            s = (idx >> j) ^ 1
-            sig_fors.extend(_fors_node(sk_seed, (i << (params.a - j)) + s, j, pk_seed, adrs, th))
-    return bytes(sig_fors)
+    sig_fors, _pk = _fors_sign_and_pk(md, sk_seed, pk_seed, adrs, params, th)
+    return sig_fors
 
 
 def _fors_pk_from_sig(
@@ -586,26 +1023,33 @@ def _fors_pk_from_sig(
     n = params.n
     a = params.a
     tree_leaves = 1 << a
-    roots = bytearray()
+    roots = bytearray(params.k * n)
+    pair_buf = bytearray(2 * n)
     offset = 0
     work_adrs = adrs.copy()
     for i, idx in enumerate(indices):
         sk = sig_fors[offset : offset + n]
         offset += n
+        tree_idx = i * tree_leaves + idx
         work_adrs.set_tree_height(0)
-        work_adrs.set_tree_index(i * tree_leaves + idx)
+        work_adrs.set_tree_index(tree_idx)
         node = th.f(pk_seed, work_adrs, sk)
         for j in range(a):
             auth_j = sig_fors[offset : offset + n]
             offset += n
             work_adrs.set_tree_height(j + 1)
             if ((idx >> j) & 1) == 0:
-                work_adrs.set_tree_index(work_adrs.get_tree_index() >> 1)
-                node = th.h(pk_seed, work_adrs, node + auth_j)
+                tree_idx >>= 1
+                work_adrs.set_tree_index(tree_idx)
+                pair_buf[:n] = node
+                pair_buf[n:] = auth_j
             else:
-                work_adrs.set_tree_index((work_adrs.get_tree_index() - 1) >> 1)
-                node = th.h(pk_seed, work_adrs, auth_j + node)
-        roots.extend(node)
+                tree_idx = (tree_idx - 1) >> 1
+                work_adrs.set_tree_index(tree_idx)
+                pair_buf[:n] = auth_j
+                pair_buf[n:] = node
+            node = th.h(pk_seed, work_adrs, pair_buf)
+        roots[i * n : (i + 1) * n] = node
     fors_pk_adrs = adrs.copy()
     fors_pk_adrs.set_type_and_clear(_ADRS_FORS_ROOTS)
     fors_pk_adrs.set_key_pair_address(adrs.get_key_pair_address())
@@ -614,7 +1058,7 @@ def _fors_pk_from_sig(
 
 def _encode_pure_message(message: bytes, context: bytes) -> bytes:
     """FIPS 205 Section 10.2 pure-mode domain separation M' = 0x00 || len(ctx) || ctx || M."""
-    if len(context) > 255:
+    if len(context) > _MAX_CONTEXT_LEN:
         raise ValueError("SLH-DSA context string must be at most 255 bytes")
     return b"\x00" + bytes((len(context),)) + context + message
 
@@ -651,7 +1095,7 @@ def generate_keypair(
     if len(s_seed) != n or len(s_prf) != n or len(p_seed) != n:
         raise ValueError(f"SLH-DSA seeds must each be {n} bytes")
 
-    th = _TweakableHash(params)
+    th = _TweakableHash(params, p_seed)
     adrs = _Adrs()
     adrs.set_layer_address(params.d - 1)
     pk_root = _xmss_node(s_seed, 0, params.hp, p_seed, adrs, params, th)
@@ -690,7 +1134,7 @@ def sign(
         opt_rand = secrets.token_bytes(n)
 
     m_prime = _encode_pure_message(message, context)
-    th = _TweakableHash(params)
+    th = _TweakableHash(params, pk_seed)
 
     r = th.prf_msg(sk_prf, opt_rand, m_prime)
     digest = th.h_msg(r, pk_seed, pk_root, m_prime)
@@ -701,8 +1145,7 @@ def sign(
     adrs.set_type_and_clear(_ADRS_FORS_TREE)
     adrs.set_key_pair_address(idx_leaf)
 
-    sig_fors = _fors_sign(md, sk_seed, pk_seed, adrs, params, th)
-    pk_fors = _fors_pk_from_sig(sig_fors, md, pk_seed, adrs, params, th)
+    sig_fors, pk_fors = _fors_sign_and_pk(md, sk_seed, pk_seed, adrs, params, th)
     sig_ht = _ht_sign(pk_fors, sk_seed, pk_seed, idx_tree, idx_leaf, params, th)
     return r + sig_fors + sig_ht
 
@@ -726,7 +1169,7 @@ def verify(
 
     if len(public_key) != params.pk_bytes or len(signature) != params.sig_bytes:
         return False
-    if len(context) > 255:
+    if len(context) > _MAX_CONTEXT_LEN:
         return False
 
     n = params.n
@@ -734,7 +1177,7 @@ def verify(
     pk_root = public_key[n : 2 * n]
 
     m_prime = _encode_pure_message(message, context)
-    th = _TweakableHash(params)
+    th = _TweakableHash(params, pk_seed)
 
     r = signature[0:n]
     fors_len = params.k * (1 + params.a) * n

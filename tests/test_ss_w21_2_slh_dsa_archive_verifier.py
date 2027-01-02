@@ -13,7 +13,6 @@ from smartscript_depot.verification.pqc_slh_dsa import (
     SLH_DSA_SHAKE_256S,
     SUPPORTED_SLH_DSA_PARAMS,
     compute_public_key_fingerprint_sha384,
-    generate_keypair,
     is_approved_slh_dsa_param_set,
 )
 from smartscript_depot.verification.slh_dsa_archive_verifier import (
@@ -44,13 +43,10 @@ FIXED_VERIFIED_UTC = "2027-01-01T00:00:01Z"
 
 
 @pytest.fixture(scope="module")
-def sha2_256f_signed() -> tuple[bytes, bytes, SLHDSAArchiveEnvelope]:
-    pk, sk = generate_keypair(
-        "slh-dsa-sha2-256f",
-        sk_seed=b"\x01" * 32,
-        sk_prf=b"\x02" * 32,
-        pk_seed=b"\x03" * 32,
-    )
+def sha2_256f_signed(
+    slh_dsa_sha2_256f_keypair: tuple[bytes, bytes],
+) -> tuple[bytes, bytes, SLHDSAArchiveEnvelope]:
+    pk, sk = slh_dsa_sha2_256f_keypair
     envelope = sign_slh_dsa_archive(
         SAMPLE_PAYLOAD,
         secret_key=sk,
@@ -65,13 +61,10 @@ def sha2_256f_signed() -> tuple[bytes, bytes, SLHDSAArchiveEnvelope]:
 
 
 @pytest.fixture(scope="module")
-def shake_256s_signed() -> tuple[bytes, bytes, SLHDSAArchiveEnvelope]:
-    pk, sk = generate_keypair(
-        "slh-dsa-shake-256s",
-        sk_seed=b"\x11" * 32,
-        sk_prf=b"\x22" * 32,
-        pk_seed=b"\x33" * 32,
-    )
+def shake_256s_signed(
+    slh_dsa_shake_256s_keypair: tuple[bytes, bytes],
+) -> tuple[bytes, bytes, SLHDSAArchiveEnvelope]:
+    pk, sk = slh_dsa_shake_256s_keypair
     envelope = sign_slh_dsa_archive(
         SAMPLE_PAYLOAD,
         secret_key=sk,
