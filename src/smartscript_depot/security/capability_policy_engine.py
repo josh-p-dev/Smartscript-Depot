@@ -14,6 +14,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
 from smartscript_depot.security.trust_decay_quarantine import (
@@ -31,8 +32,17 @@ __all__ = [
     "CapabilityPolicyVerdict",
     "FindingDecision",
     "PolicyAction",
+    "PolicyLoadError",
     "evaluate_capability_policy",
+    "evaluate_manifest_permissions",
+    "extract_manifest_permission_findings",
+    "load_capability_policy",
+    "load_capability_policy_from_dict",
 ]
+
+
+class PolicyLoadError(ValueError):
+    """Raised when a capability policy file or payload is missing or invalid."""
 
 
 class PolicyAction(str, Enum):
@@ -615,4 +625,355 @@ def evaluate_capability_policy(
         trust_now=trust_now,
         trust_half_life_days=trust_half_life_days,
         trust_quarantine_threshold=trust_quarantine_threshold,
+    )
+
+
+def _validate_non_empty_str(value: Any, *, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise PolicyLoadError(f"Policy field '{field_name}' must be a non-empty string.")
+    return value.strip()
+
+
+def _validate_pattern_list(
+    raw: Any,
+    *,
+    field_name: str,
+    required: bool,
+    default: tuple[str, ...],
+) -> tuple[str, ...]:
+    if raw is None:
+        if required:
+            raise PolicyLoadError(f"Policy field '{field_name}' is required and cannot be empty.")
+        return default
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            raise PolicyLoadError(f"Policy field '{field_name}' cannot be blank.")
+        return (cleaned,)
+    if not isinstance(raw, (list, tuple)):
+        raise PolicyLoadError(
+            f"Policy field '{field_name}' must be a string or list of strings."
+        )
+    cleaned_items: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            raise PolicyLoadError(
+                f"Policy field '{field_name}' must contain only non-empty strings."
+            )
+        cleaned_items.append(item.strip())
+    if not cleaned_items:
+        if required:
+            raise PolicyLoadError(f"Policy field '{field_name}' must contain at least one entry.")
+        return default
+    return tuple(cleaned_items)
+
+
+def load_capability_policy_from_dict(data: Mapping[str, Any]) -> CapabilityPolicy:
+    """Parse and strictly validate a JSON-compatible policy mapping (fail-closed)."""
+    if not isinstance(data, Mapping):
+        raise PolicyLoadError("Policy payload must be a JSON object.")
+
+    policy_id = _validate_non_empty_str(data.get("policy_id"), field_name="policy_id")
+
+    default_raw = data.get("default_action", PolicyAction.DENY.value)
+    try:
+        default_action = _coerce_action(default_raw)
+    except (TypeError, ValueError) as exc:
+        raise PolicyLoadError(f"Invalid policy default_action: {exc}") from exc
+
+    raw_rules = data.get("rules", [])
+    if not isinstance(raw_rules, (list, tuple)):
+        raise PolicyLoadError("Policy field 'rules' must be a list of rule objects.")
+
+    rules: list[CapabilityPolicyRule] = []
+    for idx, raw_rule in enumerate(raw_rules):
+        if not isinstance(raw_rule, Mapping):
+            raise PolicyLoadError(f"Policy rule at index {idx} must be a JSON object.")
+        rule_id = _validate_non_empty_str(
+            raw_rule.get("rule_id"),
+            field_name=f"rules[{idx}].rule_id",
+        )
+        try:
+            action = _coerce_action(raw_rule.get("action"))
+        except (TypeError, ValueError) as exc:
+            raise PolicyLoadError(
+                f"Invalid action in policy rule '{rule_id}': {exc}"
+            ) from exc
+
+        capabilities = _validate_pattern_list(
+            raw_rule.get("capabilities"),
+            field_name=f"rules[{idx}].capabilities",
+            required=True,
+            default=(),
+        )
+        pack_patterns = _validate_pattern_list(
+            raw_rule.get("pack_patterns"),
+            field_name=f"rules[{idx}].pack_patterns",
+            required=False,
+            default=("*",),
+        )
+        org_scopes = _validate_pattern_list(
+            raw_rule.get("org_scopes"),
+            field_name=f"rules[{idx}].org_scopes",
+            required=False,
+            default=("*",),
+        )
+        risk_levels = _validate_pattern_list(
+            raw_rule.get("risk_levels"),
+            field_name=f"rules[{idx}].risk_levels",
+            required=False,
+            default=("*",),
+        )
+        reason_raw = raw_rule.get("reason", "")
+        if not isinstance(reason_raw, str):
+            raise PolicyLoadError(f"Policy field 'rules[{idx}].reason' must be a string.")
+
+        rules.append(
+            CapabilityPolicyRule(
+                rule_id=rule_id,
+                action=action,
+                capabilities=capabilities,
+                pack_patterns=pack_patterns,
+                org_scopes=org_scopes,
+                risk_levels=risk_levels,
+                reason=reason_raw,
+            )
+        )
+
+    return CapabilityPolicy(
+        policy_id=policy_id,
+        rules=tuple(rules),
+        default_action=default_action,
+    )
+
+
+def load_capability_policy(path: str | Path) -> CapabilityPolicy:
+    """Load and validate a JSON capability policy file from disk (fail-closed)."""
+    policy_path = Path(path)
+    if not policy_path.is_file():
+        raise PolicyLoadError(f"Policy file not found: {policy_path}")
+    try:
+        raw_text = policy_path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise PolicyLoadError(f"Failed to read policy file {policy_path}: {exc}") from exc
+    try:
+        parsed = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise PolicyLoadError(f"Malformed JSON in policy file {policy_path}: {exc}") from exc
+    if not isinstance(parsed, Mapping):
+        raise PolicyLoadError(f"Policy file {policy_path} must contain a JSON object.")
+    return load_capability_policy_from_dict(parsed)
+
+
+_PERMISSION_CATEGORY_PREFIXES: dict[str, str] = {
+    "fs": "fs",
+    "filesystem": "fs",
+    "net": "net",
+    "network": "net",
+    "subprocess": "process",
+    "process": "process",
+    "shell": "process",
+    "exec": "process",
+    "secret": "secret",
+    "secrets": "secret",
+}
+
+_STEP_KIND_CAPABILITIES: dict[str, str] = {
+    "http": "net",
+    "net": "net",
+    "jev_s1": "net",
+    "s1": "net",
+    "embedded_s2": "net",
+    "s2": "net",
+    "s2_fast": "net",
+    "s2_deep": "net",
+    "process": "process",
+    "subprocess": "process",
+    "shell": "process",
+    "exec": "process",
+    "fs_write": "fs_write",
+    "write_file": "fs_write",
+    "fs_read": "read_only",
+    "read_file": "read_only",
+}
+
+_REMOTE_STEP_TIERS: frozenset[str] = frozenset({"s1_gate", "s2_deep", "s2_fast", "remote", "cloud"})
+_PROCESS_PARAM_KEYS: frozenset[str] = frozenset({"command", "cmd", "shell", "argv", "subprocess"})
+_NET_PARAM_KEYS: frozenset[str] = frozenset({"url", "endpoint", "uri", "webhook", "host"})
+_FS_WRITE_PARAM_KEYS: frozenset[str] = frozenset(
+    {"write_path", "output_path", "dest_path", "target_path"}
+)
+_FS_READ_PARAM_KEYS: frozenset[str] = frozenset({"read_path", "input_path", "source_path"})
+
+
+def _iter_declared_caps(raw: Any, *, category_prefix: str = "") -> list[str]:
+    caps: list[str] = []
+    if isinstance(raw, str):
+        token = raw.strip()
+        if token:
+            caps.append(f"{category_prefix}:{token}" if category_prefix and ":" not in token else token)
+        return caps
+    if isinstance(raw, bool):
+        if raw and category_prefix:
+            caps.append(category_prefix)
+        return caps
+    if isinstance(raw, Mapping):
+        for key, value in raw.items():
+            key_norm = str(key).strip().lower()
+            prefix = _PERMISSION_CATEGORY_PREFIXES.get(key_norm, key_norm)
+            caps.extend(_iter_declared_caps(value, category_prefix=prefix))
+        return caps
+    if isinstance(raw, Iterable):
+        for item in raw:
+            caps.extend(_iter_declared_caps(item, category_prefix=category_prefix))
+    return caps
+
+
+def extract_manifest_permission_findings(
+    manifest: Mapping[str, Any],
+) -> tuple[CapabilityFinding, ...]:
+    """Extract declared and inferred fs, network, subprocess, and capability findings."""
+    findings: list[CapabilityFinding] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def _add(
+        capability: str,
+        *,
+        source: str,
+        node_path: str = "manifest",
+        symbol: str = "",
+        message: str = "",
+    ) -> None:
+        cap = capability.strip()
+        if not cap:
+            return
+        key = (cap.lower(), source, node_path)
+        if key in seen:
+            return
+        seen.add(key)
+        findings.append(
+            CapabilityFinding(
+                capability=cap,
+                source=source,
+                symbol=symbol,
+                node_path=node_path,
+                message=message,
+            )
+        )
+
+    for field in ("capabilities", "permissions", "effect_row", "effects", "abilities"):
+        if field in manifest and manifest[field] is not None:
+            for cap in _iter_declared_caps(manifest[field]):
+                _add(
+                    cap,
+                    source=f"manifest_{field}",
+                    node_path=f"manifest.{field}",
+                    message=f"Declared in manifest.{field}",
+                )
+
+    steps = manifest.get("steps")
+    if isinstance(steps, list):
+        for idx, step in enumerate(steps):
+            if not isinstance(step, Mapping):
+                continue
+            step_id = str(step.get("id") or step.get("name") or f"step_{idx}")
+            node_path = f"steps[{idx}]:{step_id}"
+
+            for field in ("capabilities", "permissions", "effect_row", "effects"):
+                if field in step and step[field] is not None:
+                    for cap in _iter_declared_caps(step[field]):
+                        _add(
+                            cap,
+                            source=f"step_{field}",
+                            node_path=node_path,
+                            symbol=step_id,
+                            message=f"Declared on step '{step_id}' ({field})",
+                        )
+
+            kind = str(step.get("kind") or step.get("type") or "").strip().lower()
+            if kind in _STEP_KIND_CAPABILITIES:
+                _add(
+                    _STEP_KIND_CAPABILITIES[kind],
+                    source="step_kind_inferred",
+                    node_path=node_path,
+                    symbol=kind,
+                    message=f"Inferred from step kind '{kind}'",
+                )
+
+            tier = str(step.get("tier") or "").strip().lower()
+            if tier in _REMOTE_STEP_TIERS:
+                _add(
+                    "net",
+                    source="step_tier_inferred",
+                    node_path=node_path,
+                    symbol=tier,
+                    message=f"Inferred network access from remote tier '{tier}'",
+                )
+
+            params = step.get("params")
+            if isinstance(params, Mapping):
+                for pkey, pval in params.items():
+                    if pval is None or pval == "" or pval is False:
+                        continue
+                    pkey_norm = str(pkey).strip().lower()
+                    if pkey_norm in _PROCESS_PARAM_KEYS:
+                        _add(
+                            "process",
+                            source="step_params_inferred",
+                            node_path=node_path,
+                            symbol=pkey_norm,
+                            message=f"Inferred subprocess execution from param '{pkey_norm}'",
+                        )
+                    elif pkey_norm in _NET_PARAM_KEYS:
+                        _add(
+                            "net",
+                            source="step_params_inferred",
+                            node_path=node_path,
+                            symbol=pkey_norm,
+                            message=f"Inferred network access from param '{pkey_norm}'",
+                        )
+                    elif pkey_norm in _FS_WRITE_PARAM_KEYS:
+                        _add(
+                            "fs_write",
+                            source="step_params_inferred",
+                            node_path=node_path,
+                            symbol=pkey_norm,
+                            message=f"Inferred filesystem write from param '{pkey_norm}'",
+                        )
+                    elif pkey_norm in _FS_READ_PARAM_KEYS:
+                        _add(
+                            "read_only",
+                            source="step_params_inferred",
+                            node_path=node_path,
+                            symbol=pkey_norm,
+                            message=f"Inferred filesystem read from param '{pkey_norm}'",
+                        )
+
+    return tuple(findings)
+
+
+def evaluate_manifest_permissions(
+    manifest: Mapping[str, Any],
+    policy: CapabilityPolicy,
+    *,
+    pack_id: str = "",
+    org_scope: str = "*",
+    risk_level: str = "*",
+    extra_findings: Iterable[CapabilityFinding] = (),
+) -> CapabilityPolicyVerdict:
+    """Extract manifest permission findings and evaluate them against *policy*."""
+    extracted = list(extract_manifest_permission_findings(manifest))
+    seen = {(f.capability.lower(), f.source, f.node_path) for f in extracted}
+    for finding in extra_findings:
+        key = (finding.capability.lower(), finding.source, finding.node_path)
+        if key not in seen:
+            seen.add(key)
+            extracted.append(finding)
+
+    resolved_pack_id = pack_id or str(manifest.get("uri") or manifest.get("name") or "")
+    return CapabilityPolicyEngine(policy).evaluate(
+        extracted,
+        pack_id=resolved_pack_id,
+        org_scope=org_scope,
+        risk_level=risk_level,
     )
