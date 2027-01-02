@@ -11,7 +11,7 @@ from smartscript_depot.core.dag import (
     NestedUseCycleError,
     topological_sort_steps,
 )
-from smartscript_depot.core.registry import PackRegistry
+from smartscript_depot.core.registry import PackRegistry, PackTrustError
 from smartscript_depot.core.verdicts import (
     ALIGNMENT_VERDICTS,
     AlignmentVerdict,
@@ -128,21 +128,37 @@ class DagExecutor:
         blood_accelerator: BloodS0Accelerator | None = None,
         *,
         offline: bool = False,
+        pqc_strict: bool = False,
     ) -> None:
-        self.registry = registry if registry is not None else PackRegistry()
+        self.registry = registry if registry is not None else PackRegistry(pqc_strict=pqc_strict)
         self.router = router
         self.blood_accelerator = (
             blood_accelerator if blood_accelerator is not None else BloodS0Accelerator()
         )
         self.offline = bool(offline)
+        self.pqc_strict = bool(pqc_strict)
 
     def _resolve_manifest(
         self,
         uri_or_path_or_manifest: str | DagManifest,
+        *,
+        pqc_strict: bool | None = None,
     ) -> DagManifest:
+        strict = (
+            (self.pqc_strict or bool(getattr(self.registry, "pqc_strict", False)))
+            if pqc_strict is None
+            else bool(pqc_strict)
+        )
         if isinstance(uri_or_path_or_manifest, DagManifest):
+            if strict:
+                msg = "PQC_UNSIGNED_PACK: inline DagManifest cannot be verified under pqc_strict=True"
+                raise PackTrustError(msg)
             return uri_or_path_or_manifest
-        return self.registry.load_manifest(uri_or_path_or_manifest, resolve_inheritance=True)
+        return self.registry.load_manifest(
+            uri_or_path_or_manifest,
+            resolve_inheritance=True,
+            pqc_strict=strict,
+        )
 
     def _run_s0(
         self,
