@@ -1,6 +1,7 @@
-"""Unmocked adversarial tamper test suite for RSI-SS2-2 (#438, Epic #436).
+"""Adversarial tamper test suite for RSI-SS2-2 (#438, Epic #436).
 
-Exercises real subprocess CLI invocation (``python -m smartscript_depot.bridge.cli``)
+Exercises in-process CLI invocation (``smartscript_depot.bridge.cli.main``),
+one dedicated real subprocess CLI smoke test (``python -m smartscript_depot.bridge.cli``),
 and direct Python APIs (``verify_signature_gate``, ``verify_manifest_static``,
 ``seal_proof_certificate``, ``verify_proof_certificate``, ``verify_contribution``,
 and ``PackRegistry(pqc_strict=True)``) using genuine FIPS 205 SLH-DSA cryptography.
@@ -11,7 +12,9 @@ Pure Python 3.11+ stdlib + pytest only. Zero mocks or stubs.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
+import io
 import json
 import os
 import subprocess
@@ -21,6 +24,7 @@ from typing import Any
 
 import pytest
 
+from smartscript_depot.bridge import cli as cli_mod
 from smartscript_depot.core.registry import PackRegistry, PackTrustError
 from smartscript_depot.security.verify_signature_gate import (
     strip_signature_claims,
@@ -87,6 +91,26 @@ def _write_public_key_json(path: Path, *, pk: bytes, key_id: str, alg: str = DEF
     return _write_json(path, payload)
 
 
+def _run_cli_inproc(args: list[str]) -> subprocess.CompletedProcess[str]:
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    try:
+        with (
+            contextlib.redirect_stdout(stdout_buf),
+            contextlib.redirect_stderr(stderr_buf),
+        ):
+            rc = cli_mod.main(args)
+    except SystemExit as exc:
+        code = exc.code
+        rc = code if isinstance(code, int) else (0 if code is None else 1)
+    return subprocess.CompletedProcess(
+        args=["smartscript_depot.bridge.cli", *args],
+        returncode=int(rc),
+        stdout=stdout_buf.getvalue(),
+        stderr=stderr_buf.getvalue(),
+    )
+
+
 def _run_cli_subprocess(args: list[str]) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     existing_pp = env.get("PYTHONPATH", "")
@@ -104,7 +128,7 @@ def _run_cli_subprocess(args: list[str]) -> subprocess.CompletedProcess[str]:
 
 
 def _run_cli_verify_json(args: list[str]) -> tuple[int, dict[str, Any]]:
-    proc = _run_cli_subprocess(["verify", *args, "--json"])
+    proc = _run_cli_inproc(["verify", *args, "--json"])
     payload = json.loads(proc.stdout) if proc.stdout.strip() else {}
     return proc.returncode, payload
 
@@ -178,7 +202,7 @@ def test_forged_coto_pack_fails_closed_across_cli_and_apis(
 
     pack_path = _write_json(tmp_path / f"forged_{placement}.smartscript.json", pack)
 
-    # Subprocess CLI --json (WITHOUT --require-signature or --pqc-strict)
+    # In-process CLI --json (WITHOUT --require-signature or --pqc-strict)
     rc_json, out_json = _run_cli_verify_json([str(pack_path)])
     assert rc_json == 1
     assert out_json["ok"] is False
@@ -187,8 +211,8 @@ def test_forged_coto_pack_fails_closed_across_cli_and_apis(
     assert isinstance(out_json["signature_reason"], str)
     assert len(out_json["signature_reason"]) > 0
 
-    # Subprocess CLI human-readable (no --json)
-    proc_human = _run_cli_subprocess(["verify", str(pack_path)])
+    # In-process CLI human-readable (no --json)
+    proc_human = _run_cli_inproc(["verify", str(pack_path)])
     assert proc_human.returncode == 1
 
     # Direct verify_signature_gate
@@ -651,3 +675,30 @@ def test_valid_fips205_signed_pack_end_to_end_positive_control(
     )
     loaded = strict_registry.load_manifest(str(pack_path))
     assert loaded.id == "local.signed.valid"
+
+
+# ---------------------------------------------------------------------------
+# 6. Real Subprocess CLI Smoke Test (Fail-Closed End-to-End)
+# ---------------------------------------------------------------------------
+
+
+def test_forged_pack_subprocess_smoke_fails_closed(tmp_path: Path) -> None:
+    """Dedicated real subprocess smoke test proving CLI fails closed on forged pack."""
+    pack = _base_pack("local.forged.subprocess_smoke", command="echo TAMPERED")
+    pack.update(
+        {
+            "alg": _FORGED_ALG,
+            "sig_b64": _FORGED_SIG_B64,
+            "sha384": _ZERO_SHA384,
+        }
+    )
+    pack_path = _write_json(tmp_path / "forged_smoke.smartscript.json", pack)
+
+    proc = _run_cli_subprocess(["verify", str(pack_path), "--json"])
+    assert proc.returncode == 1
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is False
+    assert payload["static_policy_ok"] is True
+    assert payload["signature_verified"] is False
+    assert isinstance(payload["signature_reason"], str)
+    assert payload["signature_reason"]

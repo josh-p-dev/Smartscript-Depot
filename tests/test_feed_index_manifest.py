@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import importlib.util
 import json
 import re
-import subprocess
-import sys
 from pathlib import Path
+from typing import Any
 
 from smartscript_depot.feed import (
     DEPOT_INDEX_SCHEMA_VERSION,
@@ -214,14 +214,21 @@ def test_hmac_signing_and_verification() -> None:
     assert missing_sig_report.errors
 
 
+def _load_build_depot_index_module() -> Any:
+    spec = importlib.util.spec_from_file_location("build_depot_index", SCRIPT_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def test_cli_build_and_verify_end_to_end(tmp_path: Path) -> None:
+    cli_mod = _load_build_depot_index_module()
     output_path = tmp_path / "depot_index.v1.json"
     checksums_path = tmp_path / "SHA256SUMS.txt"
 
-    build_proc = subprocess.run(
+    build_rc = cli_mod.main(
         [
-            sys.executable,
-            str(SCRIPT_PATH),
             "--packs-dir",
             str(PACKS_DIR),
             "--output",
@@ -230,12 +237,9 @@ def test_cli_build_and_verify_end_to_end(tmp_path: Path) -> None:
             str(checksums_path),
             "--generated-utc",
             FIXED_UTC,
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
+        ]
     )
-    assert build_proc.returncode == 0, build_proc.stderr
+    assert build_rc == 0
     assert output_path.is_file()
     assert checksums_path.is_file()
 
@@ -244,36 +248,26 @@ def test_cli_build_and_verify_end_to_end(tmp_path: Path) -> None:
     checksum_line = checksums_path.read_text(encoding="utf-8").strip()
     assert checksum_line == f"{expected_sha256}  {output_path.name}"
 
-    verify_proc = subprocess.run(
+    verify_rc = cli_mod.main(
         [
-            sys.executable,
-            str(SCRIPT_PATH),
             "--packs-dir",
             str(PACKS_DIR),
             "--verify",
             str(output_path),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
+        ]
     )
-    assert verify_proc.returncode == 0, verify_proc.stderr
+    assert verify_rc == 0
 
     tampered_data = json.loads(manifest_bytes.decode("utf-8"))
     tampered_data["etag"] = "0" * 64
     output_path.write_text(json.dumps(tampered_data), encoding="utf-8")
 
-    tampered_verify_proc = subprocess.run(
+    tampered_verify_rc = cli_mod.main(
         [
-            sys.executable,
-            str(SCRIPT_PATH),
             "--packs-dir",
             str(PACKS_DIR),
             "--verify",
             str(output_path),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
+        ]
     )
-    assert tampered_verify_proc.returncode != 0
+    assert tampered_verify_rc != 0
