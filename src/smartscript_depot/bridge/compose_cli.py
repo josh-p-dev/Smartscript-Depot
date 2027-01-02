@@ -11,6 +11,8 @@ pipeline:
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import json
 import time
 from collections.abc import Mapping, Sequence
@@ -20,6 +22,7 @@ from typing import Any
 
 from smartscript_depot.bridge._cli_shared import (
     add_common_cli_args,
+    airlock_and_resolve,
     emit_error,
     emit_json_or_text,
     normalize_argv,
@@ -43,7 +46,6 @@ from smartscript_depot.core.registry import (
     PackNotFoundError,
     PackRegistry,
     PackTrustError,
-    validate_entry_point_path,
 )
 from smartscript_depot.explain import build_dry_run_plan
 from smartscript_depot.feed.index_manifest import (
@@ -148,6 +150,10 @@ def _parse_inputs(
 def _build_registry(
     packs_dirs: Sequence[str] | None = None,
     registry_roots: Sequence[str] | None = None,
+    *,
+    pqc_strict: bool = False,
+    trust_store_dir: str | None = None,
+    public_key: str | None = None,
 ) -> tuple[PackRegistry, list[tuple[str, Path]]]:
     reg_roots: list[tuple[str, Path]] = []
     for spec in registry_roots or ():
@@ -168,20 +174,59 @@ def _build_registry(
     registry = PackRegistry(
         include_defaults=True,
         discover_plugins=False,
-        pqc_strict=False,
+        pqc_strict=pqc_strict,
+        trust_store_dir=trust_store_dir,
     )
+    if public_key is not None:
+        from smartscript_depot.verification.pqc_key_rotation import load_public_key
+
+        pk_bytes, key_id, _alg = load_public_key(public_key)
+        registry.register_trusted_key(key_id, pk_bytes)
     for ns, root_dir in reg_roots:
         registry.register_root(ns, root_dir)
     return registry, reg_roots
 
 
-def _airlock_and_resolve(target: str, registry: PackRegistry) -> Path:
-    registry._airlock_uri_input(target)
-    if not target.startswith("depot://"):
-        validate_entry_point_path(target)
-    resolved = registry.resolve_uri(target)
-    registry._airlock_resolved_path(target, resolved)
-    return resolved
+def _verify_selected_packs_pqc_strict(
+    selected: Sequence[_SelectedPack],
+    registry: PackRegistry,
+    *,
+    envelope_path: str | None = None,
+) -> None:
+    if envelope_path is not None:
+        from smartscript_depot.verification.pqc_envelope import PackEnvelopeV2
+
+        env_file = Path(envelope_path)
+        try:
+            env_data = json.loads(env_file.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError) as exc:
+            msg = f"PQC_ENVELOPE_INVALID: failed to read envelope {env_file.name!r}: {exc}"
+            raise PackTrustError(msg) from exc
+        if not isinstance(env_data, dict):
+            msg = f"PQC_ENVELOPE_INVALID: envelope {env_file.name!r} must be a JSON object"
+            raise PackTrustError(msg)
+        sig_str = PackEnvelopeV2.from_dict(env_data).signature_b64.strip()
+        if not sig_str:
+            msg = "PQC_ENVELOPE_INVALID: PackEnvelopeV2 is missing required 'signature_b64'"
+            raise PackTrustError(msg)
+        try:
+            decoded = base64.b64decode(sig_str, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            msg = "PQC_ENVELOPE_INVALID: PackEnvelopeV2 contains malformed base64 in 'signature_b64'"
+            raise PackTrustError(msg) from exc
+        if not decoded:
+            msg = "PQC_ENVELOPE_INVALID: PackEnvelopeV2 'signature_b64' decoded to empty bytes"
+            raise PackTrustError(msg)
+        if len(selected) == 1:
+            resolved_target = selected[0].source_path.resolve()
+            orig_loader = registry._load_envelope_for_pack
+            registry._load_envelope_for_pack = (  # type: ignore[method-assign]
+                lambda path, raw_bytes: (env_data, raw_bytes)
+                if path.resolve() == resolved_target
+                else orig_loader(path, raw_bytes)
+            )
+    for pack in selected:
+        registry.verify_pack_path(str(pack.source_path))
 
 
 def _load_resolved_pack(
@@ -192,7 +237,7 @@ def _load_resolved_pack(
     match_score: float,
     match_source: str,
 ) -> _SelectedPack:
-    pack_path = _airlock_and_resolve(target, registry)
+    pack_path = airlock_and_resolve(target, registry)
     raw_text = pack_path.read_text(encoding="utf-8-sig")
     try:
         raw_obj = json.loads(raw_text)
@@ -207,7 +252,7 @@ def _load_resolved_pack(
     registry._airlock_manifest_refs(manifest, pack_root=pack_path.parent)
     if manifest.extends:
         def _load_parent(ref: str) -> DagManifest:
-            parent_path = _airlock_and_resolve(ref, registry)
+            parent_path = airlock_and_resolve(ref, registry)
             parent_manifest = load_manifest_from_file(parent_path)
             registry._airlock_manifest_refs(parent_manifest, pack_root=parent_path.parent)
             return parent_manifest
@@ -275,32 +320,20 @@ def _discover_matching_packs(
     if not initial_matches:
         for entry in catalog:
             uri = str(entry.get("uri") or "")
-            name = str(entry.get("name") or "")
-            description = str(entry.get("description") or "")
-            tags = tuple(str(t) for t in (entry.get("tags") or ()))
-            capabilities = tuple(str(c) for c in (entry.get("capabilities") or ()))
-            cand_text = " ".join(
-                part
-                for part in (
-                    uri,
-                    name,
-                    description,
-                    " ".join(tags),
-                    " ".join(capabilities),
-                )
-                if part
+            parts = (
+                uri,
+                str(entry.get("name") or ""),
+                str(entry.get("description") or ""),
+                " ".join(str(t) for t in (entry.get("tags") or ())),
+                " ".join(str(c) for c in (entry.get("capabilities") or ())),
             )
-            sim = default_semantic_similarity(goal, cand_text)
+            sim = default_semantic_similarity(goal, " ".join(p for p in parts if p))
             if sim > 0.0:
-                target = str(entry.get("source_path") or entry.get("path") or uri)
-                ranked_targets.append((round(sim, 6), uri, target))
-        ranked_targets.sort(key=lambda row: (-row[0], row[1]))
+                ranked_targets.append((round(sim, 6), uri, str(entry.get("source_path") or entry.get("path") or uri)))
     else:
         for item in initial_matches:
-            score = _score_candidate(goal, item)
-            target = str(getattr(item, "source_path", "") or item.uri)
-            ranked_targets.append((score, item.uri, target))
-        ranked_targets.sort(key=lambda row: (-row[0], row[1]))
+            ranked_targets.append((_score_candidate(goal, item), item.uri, str(getattr(item, "source_path", "") or item.uri)))
+    ranked_targets.sort(key=lambda row: (-row[0], row[1]))
 
     if limit is not None:
         ranked_targets = ranked_targets[:limit]
@@ -325,30 +358,18 @@ def _discover_matching_packs(
 
 def _extract_effect_findings(manifest: DagManifest) -> list[CapabilityFinding]:
     effect_result = check_manifest_effects(manifest)
-    findings: list[CapabilityFinding] = []
-    for eff in effect_result.inferred_effects:
-        token = str(eff).strip()
-        if token:
-            findings.append(
-                CapabilityFinding(
-                    capability=token,
-                    source="effect_checker_inferred",
-                    node_path="manifest",
-                    message="Inferred by static effect checker",
-                )
-            )
+    findings = [
+        CapabilityFinding(capability=t, source="effect_checker_inferred", node_path="manifest", message="Inferred by static effect checker")
+        for eff in effect_result.inferred_effects
+        if (t := str(eff).strip())
+    ]
     for violation in effect_result.violations:
-        for esc in getattr(violation, "escalated_effects", ()):
-            token = str(esc).strip()
-            if token:
-                findings.append(
-                    CapabilityFinding(
-                        capability=token,
-                        source="effect_checker_violation",
-                        node_path=str(getattr(violation, "node_path", "manifest")),
-                        message=str(getattr(violation, "message", "")),
-                    )
-                )
+        node_path, message = str(getattr(violation, "node_path", "manifest")), str(getattr(violation, "message", ""))
+        findings.extend(
+            CapabilityFinding(capability=t, source="effect_checker_violation", node_path=node_path, message=message)
+            for esc in getattr(violation, "escalated_effects", ())
+            if (t := str(esc).strip())
+        )
     return findings
 
 
@@ -358,39 +379,23 @@ def _evaluate_pack_policy_gate(
 ) -> dict[str, Any]:
     extra_findings = _extract_effect_findings(pack.manifest)
     ast_findings = static_ast_safety_scan(pack.raw_text)
-    for reason in ast_findings:
-        extra_findings.append(
-            CapabilityFinding(
-                capability=f"ast_safety:{reason}",
-                source="static_ast_safety_scan",
-                node_path="manifest",
-                message=f"Static AST safety violation: {reason}",
-            )
-        )
-
+    extra_findings.extend(
+        CapabilityFinding(capability=f"ast_safety:{r}", source="static_ast_safety_scan", node_path="manifest", message=f"Static AST safety violation: {r}")
+        for r in ast_findings
+    )
     risk_level = str(pack.raw_manifest.get("risk_level") or "*")
     verdict = evaluate_manifest_permissions(
-        pack.raw_manifest,
-        policy,
-        pack_id=pack.uri,
-        org_scope="*",
-        risk_level=risk_level,
-        extra_findings=extra_findings,
+        pack.raw_manifest, policy, pack_id=pack.uri, org_scope="*", risk_level=risk_level, extra_findings=extra_findings
     )
-    allowed = verdict.verdict == PolicyAction.ALLOW and not ast_findings
-    denied_reasons = list(verdict.denied_reasons)
-    for reason in ast_findings:
-        denied_reasons.append(f"static_ast_safety_scan:{reason}")
-
     return {
         "pack_id": pack.uri,
         "policy_id": policy.policy_id,
         "policy_digest": verdict.policy_digest,
         "precedence": PRECEDENCE_RULE,
         "verdict": PolicyAction.DENY.value if ast_findings else verdict.verdict.value,
-        "allowed": allowed,
+        "allowed": verdict.verdict == PolicyAction.ALLOW and not ast_findings,
         "ast_safety_findings": ast_findings,
-        "denied_reasons": denied_reasons,
+        "denied_reasons": [*verdict.denied_reasons, *(f"static_ast_safety_scan:{r}" for r in ast_findings)],
         "decisions": [d.to_dict() for d in verdict.decisions],
     }
 
@@ -430,8 +435,9 @@ def _execute_pack_chain(
     registry: PackRegistry,
     initial_inputs: Mapping[str, Any],
     offline: bool,
+    pqc_strict: bool = False,
 ) -> ChainExecutionReceipt:
-    executor = DagExecutor(registry=registry, offline=offline, pqc_strict=False)
+    executor = DagExecutor(registry=registry, offline=offline, pqc_strict=pqc_strict)
     chain_steps: list[ChainStepSpec] = []
     prev_step_id: str | None = None
 
@@ -441,6 +447,7 @@ def _execute_pack_chain(
         def _make_runner(
             target_manifest: DagManifest,
             target_uri: str,
+            target_source_path: Path,
             prior_id: str | None,
         ) -> Any:
             def _run(step_inputs: dict[str, Any]) -> dict[str, Any]:
@@ -452,7 +459,10 @@ def _execute_pack_chain(
                     if isinstance(prior_outputs, Mapping):
                         for k, v in prior_outputs.items():
                             ctx.setdefault(str(k), v)
-                receipt = executor.execute(target_manifest, context=ctx, offline=offline)
+                exec_target: str | DagManifest = (
+                    str(target_source_path) if pqc_strict else target_manifest
+                )
+                receipt = executor.execute(exec_target, context=ctx, offline=offline)
                 is_failed = receipt.status in {"error", "failed", "halted"}
                 return {
                     "ok": not is_failed,
@@ -479,7 +489,7 @@ def _execute_pack_chain(
         chain_steps.append(
             ChainStepSpec(
                 step_id=step_id,
-                runner=_make_runner(pack.manifest, pack.uri, prev_step_id),
+                runner=_make_runner(pack.manifest, pack.uri, pack.source_path, prev_step_id),
                 depends_on=depends_on,
                 input_map=input_map,
                 on_rollback=_make_rollback(pack.uri),
@@ -495,6 +505,43 @@ def _execute_pack_chain(
     )
 
 
+def _build_compose_report(
+    *,
+    ok: bool,
+    mode: str,
+    goal: str,
+    executed_at_utc: str,
+    elapsed_ms: float,
+    policy: CapabilityPolicy,
+    policy_path: str | None,
+    policy_reports: list[dict[str, Any]],
+    violations: list[dict[str, Any]],
+    plan_digest: str,
+    plan_stages: list[dict[str, Any]],
+    execution: dict[str, Any] | None,
+    receipt_payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    return {
+        "schema_version": COMPOSE_SCHEMA_VERSION,
+        "ok": ok,
+        "mode": mode,
+        "goal": goal,
+        "executed_at_utc": executed_at_utc,
+        "elapsed_ms": elapsed_ms,
+        "policy_gate": {
+            "passed": not violations,
+            "policy_id": policy.policy_id,
+            "policy_source": str(policy_path) if policy_path else "builtin:compose-default-read-only",
+            "precedence": PRECEDENCE_RULE,
+            "pack_verdicts": policy_reports,
+            "violations": violations,
+        },
+        "plan": {"plan_digest_sha384": plan_digest, "stage_count": len(plan_stages), "stages": plan_stages},
+        "execution": execution,
+        "receipt_digest_sha384": sha384_canonical_json(receipt_payload),
+    }
+
+
 def compose_packs(
     goal: str,
     *,
@@ -507,151 +554,62 @@ def compose_packs(
     dry_run: bool = False,
     initial_inputs: Mapping[str, Any] | None = None,
     offline: bool = False,
+    pqc_strict: bool = False,
+    envelope: str | None = None,
+    public_key: str | None = None,
+    trust_store_dir: str | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Run the 4-stage multi-pack composition pipeline and return (report, exit_code)."""
     t0 = time.perf_counter()
-    registry, reg_roots = _build_registry(packs_dirs=packs_dirs, registry_roots=registry_roots)
-
-    if packs:
-        selected = [
-            _load_resolved_pack(
-                target,
-                registry,
-                stage_index=idx,
-                match_score=1.0,
-                match_source="explicit_pack",
-            )
-            for idx, target in enumerate(packs, start=1)
-        ]
-    else:
-        selected = _discover_matching_packs(
-            goal,
-            registry=registry,
-            packs_dirs=packs_dirs,
-            reg_roots=reg_roots,
-            index_path=index_path,
-            limit=limit,
-        )
-
-    policy = (
-        load_capability_policy(policy_path)
-        if policy_path is not None
-        else DEFAULT_READ_ONLY_POLICY
+    registry, reg_roots = _build_registry(
+        packs_dirs=packs_dirs,
+        registry_roots=registry_roots,
+        pqc_strict=pqc_strict,
+        trust_store_dir=trust_store_dir,
+        public_key=public_key,
     )
+    selected = (
+        [_load_resolved_pack(t, registry, stage_index=i, match_score=1.0, match_source="explicit_pack") for i, t in enumerate(packs, start=1)]
+        if packs
+        else _discover_matching_packs(goal, registry=registry, packs_dirs=packs_dirs, reg_roots=reg_roots, index_path=index_path, limit=limit)
+    )
+    if pqc_strict:
+        _verify_selected_packs_pqc_strict(selected, registry, envelope_path=envelope)
+
+    policy = load_capability_policy(policy_path) if policy_path is not None else DEFAULT_READ_ONLY_POLICY
     policy_reports = [_evaluate_pack_policy_gate(pack, policy) for pack in selected]
     violations = [rep for rep in policy_reports if not rep["allowed"]]
-
-    plan_stages = [
-        _build_plan_stage(pack, rep, registry)
-        for pack, rep in zip(selected, policy_reports, strict=True)
-    ]
-    plan_payload = {
-        "goal": goal,
-        "policy_id": policy.policy_id,
-        "stages": plan_stages,
-    }
-    plan_digest = sha384_canonical_json(plan_payload)
+    plan_stages = [_build_plan_stage(pack, rep, registry) for pack, rep in zip(selected, policy_reports, strict=True)]
+    plan_digest = sha384_canonical_json({"goal": goal, "policy_id": policy.policy_id, "stages": plan_stages})
     executed_at_utc = utc_now_iso()
-
-    if violations:
-        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-        report: dict[str, Any] = {
-            "schema_version": COMPOSE_SCHEMA_VERSION,
-            "ok": False,
-            "mode": "dry_run" if dry_run else "live",
-            "goal": goal,
-            "executed_at_utc": executed_at_utc,
-            "elapsed_ms": elapsed_ms,
-            "policy_gate": {
-                "passed": False,
-                "policy_id": policy.policy_id,
-                "policy_source": str(policy_path) if policy_path else "builtin:compose-default-read-only",
-                "precedence": PRECEDENCE_RULE,
-                "pack_verdicts": policy_reports,
-                "violations": violations,
-            },
-            "plan": {
-                "plan_digest_sha384": plan_digest,
-                "stage_count": len(plan_stages),
-                "stages": plan_stages,
-            },
-            "execution": None,
-            "receipt_digest_sha384": sha384_canonical_json(
-                {"ok": False, "plan_digest_sha384": plan_digest, "violations": violations}
-            ),
-        }
-        return report, 1
-
-    if dry_run:
-        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-        report = {
-            "schema_version": COMPOSE_SCHEMA_VERSION,
-            "ok": True,
-            "mode": "dry_run",
-            "goal": goal,
-            "executed_at_utc": executed_at_utc,
-            "elapsed_ms": elapsed_ms,
-            "policy_gate": {
-                "passed": True,
-                "policy_id": policy.policy_id,
-                "policy_source": str(policy_path) if policy_path else "builtin:compose-default-read-only",
-                "precedence": PRECEDENCE_RULE,
-                "pack_verdicts": policy_reports,
-                "violations": [],
-            },
-            "plan": {
-                "plan_digest_sha384": plan_digest,
-                "stage_count": len(plan_stages),
-                "stages": plan_stages,
-            },
-            "execution": None,
-            "receipt_digest_sha384": sha384_canonical_json(
-                {"ok": True, "mode": "dry_run", "plan_digest_sha384": plan_digest}
-            ),
-        }
-        return report, 0
-
-    chain_receipt = _execute_pack_chain(
-        selected,
-        registry=registry,
-        initial_inputs=initial_inputs or {},
-        offline=offline,
-    )
-    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-    exec_ok = chain_receipt.status == "succeeded"
-    exec_dict = chain_receipt.to_dict()
-    receipt_digest = sha384_canonical_json(
-        {
-            "ok": exec_ok,
-            "plan_digest_sha384": plan_digest,
-            "chain_provenance_sha384": chain_receipt.chain_provenance_sha384,
-            "status": chain_receipt.status,
-        }
-    )
-    report = {
-        "schema_version": COMPOSE_SCHEMA_VERSION,
-        "ok": exec_ok,
-        "mode": "live",
+    common_kw: dict[str, Any] = {
         "goal": goal,
         "executed_at_utc": executed_at_utc,
-        "elapsed_ms": elapsed_ms,
-        "policy_gate": {
-            "passed": True,
-            "policy_id": policy.policy_id,
-            "policy_source": str(policy_path) if policy_path else "builtin:compose-default-read-only",
-            "precedence": PRECEDENCE_RULE,
-            "pack_verdicts": policy_reports,
-            "violations": [],
-        },
-        "plan": {
-            "plan_digest_sha384": plan_digest,
-            "stage_count": len(plan_stages),
-            "stages": plan_stages,
-        },
-        "execution": exec_dict,
-        "receipt_digest_sha384": receipt_digest,
+        "policy": policy,
+        "policy_path": policy_path,
+        "policy_reports": policy_reports,
+        "violations": violations,
+        "plan_digest": plan_digest,
+        "plan_stages": plan_stages,
     }
-    return report, (0 if exec_ok else 1)
+    if violations:
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        return _build_compose_report(**common_kw, ok=False, mode="dry_run" if dry_run else "live", elapsed_ms=elapsed_ms, execution=None, receipt_payload={"ok": False, "plan_digest_sha384": plan_digest, "violations": violations}), 1
+    if dry_run:
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        return _build_compose_report(**common_kw, ok=True, mode="dry_run", elapsed_ms=elapsed_ms, execution=None, receipt_payload={"ok": True, "mode": "dry_run", "plan_digest_sha384": plan_digest}), 0
+
+    chain_receipt = _execute_pack_chain(selected, registry=registry, initial_inputs=initial_inputs or {}, offline=offline, pqc_strict=pqc_strict)
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    exec_ok = chain_receipt.status == "succeeded"
+    return _build_compose_report(
+        **common_kw,
+        ok=exec_ok,
+        mode="live",
+        elapsed_ms=elapsed_ms,
+        execution=chain_receipt.to_dict(),
+        receipt_payload={"ok": exec_ok, "plan_digest_sha384": plan_digest, "chain_provenance_sha384": chain_receipt.chain_provenance_sha384, "status": chain_receipt.status},
+    ), (0 if exec_ok else 1)
 
 
 def format_compose_plain(report: Mapping[str, Any]) -> str:
@@ -722,6 +680,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--input", dest="inputs", action="append", default=None, help="Initial input as key=value (repeatable).")
     parser.add_argument("--inputs-json", default=None, help="JSON object string of initial inputs.")
     parser.add_argument("--offline", action="store_true", help="Execute packs in offline mode without external model routers.")
+    parser.add_argument("--pqc-strict", action="store_true", help="Enforce fail-closed FIPS 205 SLH-DSA PQC verification for all composed packs.")
+    parser.add_argument("--envelope", default=None, help="Path to detached PackEnvelopeV2 JSON file for PQC verification.")
+    parser.add_argument("--public-key", default=None, help="Path to FIPS 205 SLH-DSA *.pk.json public key file for PQC verification.")
+    parser.add_argument("--trust-store-dir", default=None, help="Directory containing pinned *.pk.json public keys for PQC verification.")
     return parser
 
 
@@ -746,6 +708,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             dry_run=bool(args.dry_run),
             initial_inputs=initial_inputs,
             offline=bool(args.offline),
+            pqc_strict=bool(args.pqc_strict),
+            envelope=args.envelope,
+            public_key=args.public_key,
+            trust_store_dir=args.trust_store_dir,
         )
     except (
         ValueError,
