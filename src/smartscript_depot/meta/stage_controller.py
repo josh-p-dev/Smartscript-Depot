@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import tempfile
@@ -135,6 +136,19 @@ class ActiveDoPinStore:
     def save_pin(self, pin: Mapping[str, Any]) -> None:
         _atomic_write_json(self._pin_path, pin)
 
+    def snapshot_pin(self) -> dict[str, Any] | None:
+        """Return a deep copy of the current pin state on disk, or None if absent."""
+        if not self._pin_path.exists():
+            return None
+        return copy.deepcopy(self.load_pin())
+
+    def restore_pin(self, snapshot: Mapping[str, Any] | None) -> bool:
+        """Atomically restore a pin snapshot; return False when snapshot is None."""
+        if snapshot is None:
+            return False
+        _atomic_write_json(self._pin_path, copy.deepcopy(dict(snapshot)))
+        return True
+
     def record_outcome(self, success: bool) -> dict[str, Any]:
         pin = self.load_pin()
         if success:
@@ -226,6 +240,68 @@ class StageController:
     def capability_gaps_logged(self) -> int:
         with self._lock:
             return self._capability_gaps_logged
+
+    def snapshot_state(self) -> dict[str, Any]:
+        """Return a thread-safe deep snapshot of the controller state."""
+        with self._lock:
+            return {
+                "stage": self._stage,
+                "window_size": self._window_size,
+                "window": [dict(item) for item in self._window],
+                "active_leases": {
+                    lease_id: lease.to_dict() for lease_id, lease in self._active_leases.items()
+                },
+                "consecutive_error_counts": dict(self._consecutive_error_counts),
+                "last_error_signature": self._last_error_signature,
+                "capability_gaps_logged": self._capability_gaps_logged,
+            }
+
+    def restore_state(self, snapshot: Mapping[str, Any]) -> bool:
+        """Restore controller state from a snapshot under lock and persist to disk."""
+        with self._lock:
+            stage = snapshot.get("stage")
+            if not isinstance(stage, int) or stage not in _VALID_STAGES:
+                return False
+            self._stage = stage
+            raw_window = snapshot.get("window", [])
+            self._window = deque(
+                (
+                    {
+                        "succeeded": bool(item.get("succeeded", False)),
+                        "escaped": bool(item.get("escaped", False)),
+                    }
+                    for item in raw_window
+                    if isinstance(item, Mapping)
+                ),
+                maxlen=self._window_size,
+            )
+            raw_leases = snapshot.get("active_leases", {})
+            restored_leases: dict[str, EscapeLease] = {}
+            if isinstance(raw_leases, Mapping):
+                for lease_id, raw in raw_leases.items():
+                    if isinstance(raw, Mapping):
+                        restored_leases[str(lease_id)] = EscapeLease(
+                            lease_id=str(raw.get("lease_id", lease_id)),
+                            scope=str(raw.get("scope", "read_only")),
+                            reason=str(raw.get("reason", "")),
+                            turns_remaining=int(raw.get("turns_remaining", 1)),
+                            read_only=bool(raw.get("read_only", True)),
+                            issued_utc=str(raw.get("issued_utc", _utc_now_iso())),
+                        )
+            self._active_leases = restored_leases
+            raw_errors = snapshot.get("consecutive_error_counts", {})
+            self._consecutive_error_counts = (
+                {str(k): int(v) for k, v in raw_errors.items()}
+                if isinstance(raw_errors, Mapping)
+                else {}
+            )
+            last_sig = snapshot.get("last_error_signature")
+            self._last_error_signature = str(last_sig) if last_sig is not None else None
+            gaps = snapshot.get("capability_gaps_logged", self._capability_gaps_logged)
+            if isinstance(gaps, int) and gaps >= 0:
+                self._capability_gaps_logged = gaps
+            self._persist_state()
+            return True
 
     def _load_state(self, state_path: Path) -> None:
         with self._lock:

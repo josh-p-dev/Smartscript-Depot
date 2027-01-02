@@ -1,0 +1,587 @@
+"""Live multi-pack chain DAG execution runtime with LIFO rollback and SHA-384 provenance."""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import heapq
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any
+
+from smartscript_depot.constitution.kernel import canonical_json_bytes
+from smartscript_depot.meta.composer import SmartScriptComposer, validate_opaque_s0_leaf
+from smartscript_depot.meta.stage_controller import ActiveDoPinStore, StageController
+
+
+class ChainValidationError(ValueError):
+    """Raised when a pack chain DAG fails structural or dependency validation."""
+
+    def __init__(self, message: str, *, code: str = "CHAIN_VALIDATION_ERROR") -> None:
+        self.code = code
+        super().__init__(message)
+
+
+class ChainStepError(RuntimeError):
+    """Raised or wrapped when an individual chain step fails execution."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        step_id: str,
+        code: str = "CHAIN_STEP_ERROR",
+    ) -> None:
+        self.step_id = step_id
+        self.code = code
+        super().__init__(message)
+
+
+@dataclass
+class ChainStepSpec:
+    """Declarative specification for one executable step in a multi-pack chain DAG."""
+
+    step_id: str
+    runner: Callable[[dict[str, Any]], Any]
+    depends_on: tuple[str, ...] = ()
+    input_map: dict[str, str] | None = None
+    static_inputs: dict[str, Any] = field(default_factory=dict)
+    on_rollback: Callable[[dict[str, Any], Any], Any] | None = None
+    opaque_leaf_meta: dict[str, Any] | None = None
+    safety_source: str = ""
+
+
+PackChainStep = ChainStepSpec
+
+
+@dataclass
+class StepExecutionReceipt:
+    """Provenance-bound execution receipt for a single chain step."""
+
+    step_id: str
+    status: str
+    started_utc: str
+    completed_utc: str
+    input_sha384: str
+    output_sha384: str
+    prev_provenance_sha384: str
+    dep_provenance_sha384s: dict[str, str]
+    step_provenance_sha384: str
+    error: str | None = None
+    output_preview: Any = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "step_id": self.step_id,
+            "status": self.status,
+            "started_utc": self.started_utc,
+            "completed_utc": self.completed_utc,
+            "input_sha384": self.input_sha384,
+            "output_sha384": self.output_sha384,
+            "prev_provenance_sha384": self.prev_provenance_sha384,
+            "dep_provenance_sha384s": dict(self.dep_provenance_sha384s),
+            "step_provenance_sha384": self.step_provenance_sha384,
+            "error": self.error,
+            "output_preview": copy.deepcopy(self.output_preview),
+        }
+
+
+@dataclass
+class RollbackReceipt:
+    """Audit record for a single step rollback invocation."""
+
+    step_id: str
+    status: str
+    timestamp_utc: str
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "step_id": self.step_id,
+            "status": self.status,
+            "timestamp_utc": self.timestamp_utc,
+            "error": self.error,
+        }
+
+
+@dataclass
+class ChainExecutionReceipt:
+    """End-to-end execution, rollback, and SHA-384 provenance receipt for a pack chain."""
+
+    chain_id: str
+    status: str
+    execution_order: list[str]
+    started_utc: str
+    completed_utc: str
+    failed_step_id: str | None
+    error: str | None
+    step_receipts: list[StepExecutionReceipt]
+    rollback_receipts: list[RollbackReceipt]
+    pin_rolled_back: bool
+    stage_rolled_back: bool
+    chain_provenance_sha384: str
+    step_outputs: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "chain_id": self.chain_id,
+            "status": self.status,
+            "execution_order": list(self.execution_order),
+            "started_utc": self.started_utc,
+            "completed_utc": self.completed_utc,
+            "failed_step_id": self.failed_step_id,
+            "error": self.error,
+            "step_receipts": [r.to_dict() for r in self.step_receipts],
+            "rollback_receipts": [r.to_dict() for r in self.rollback_receipts],
+            "pin_rolled_back": self.pin_rolled_back,
+            "stage_rolled_back": self.stage_rolled_back,
+            "chain_provenance_sha384": self.chain_provenance_sha384,
+            "step_outputs": copy.deepcopy(self.step_outputs),
+        }
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _sha384_canonical(payload: Any) -> str:
+    return hashlib.sha384(canonical_json_bytes(payload)).hexdigest()
+
+
+def _normalize_for_json(value: Any) -> Any:
+    """Convert arbitrary values into a deterministic JSON-compatible structure."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, Mapping):
+        return {str(k): _normalize_for_json(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(value, (list, tuple)):
+        return [_normalize_for_json(item) for item in value]
+    return repr(value)
+
+
+def _compute_step_provenance(
+    *,
+    step_id: str,
+    status: str,
+    input_sha384: str,
+    output_sha384: str,
+    prev_provenance_sha384: str,
+    dep_provenance_sha384s: dict[str, str],
+) -> str:
+    return _sha384_canonical(
+        {
+            "step_id": step_id,
+            "status": status,
+            "input_sha384": input_sha384,
+            "output_sha384": output_sha384,
+            "prev_provenance_sha384": prev_provenance_sha384,
+            "dep_provenance_sha384s": dict(sorted(dep_provenance_sha384s.items())),
+        }
+    )
+
+
+def _compute_chain_provenance(
+    *,
+    chain_id: str,
+    status: str,
+    step_receipts: Sequence[StepExecutionReceipt],
+    rollback_receipts: Sequence[RollbackReceipt],
+    pin_rolled_back: bool,
+    stage_rolled_back: bool,
+) -> str:
+    return _sha384_canonical(
+        {
+            "chain_id": chain_id,
+            "status": status,
+            "step_provenances": [r.step_provenance_sha384 for r in step_receipts],
+            "rollback_summary": {
+                "steps": [{"step_id": r.step_id, "status": r.status} for r in rollback_receipts],
+                "pin_rolled_back": pin_rolled_back,
+                "stage_rolled_back": stage_rolled_back,
+            },
+        }
+    )
+
+
+def _validate_step_declarations(steps: Sequence[ChainStepSpec]) -> dict[str, ChainStepSpec]:
+    by_id: dict[str, ChainStepSpec] = {}
+    for step in steps:
+        if not isinstance(step.step_id, str) or not step.step_id.strip():
+            raise ChainValidationError("step_id must be a non-empty string", code="EMPTY_STEP_ID")
+        if step.step_id in by_id:
+            raise ChainValidationError(
+                f"duplicate step_id: {step.step_id}",
+                code="DUPLICATE_STEP_ID",
+            )
+        by_id[step.step_id] = step
+
+    for step in steps:
+        dep_set = set(step.depends_on)
+        if step.step_id in dep_set:
+            raise ChainValidationError(
+                f"step '{step.step_id}' cannot depend on itself",
+                code="SELF_DEPENDENCY",
+            )
+        for dep_id in step.depends_on:
+            if dep_id not in by_id:
+                raise ChainValidationError(
+                    f"step '{step.step_id}' references missing dependency '{dep_id}'",
+                    code="MISSING_DEPENDENCY",
+                )
+        if step.input_map:
+            for target_key, ref in step.input_map.items():
+                if not isinstance(ref, str) or not ref.strip():
+                    raise ChainValidationError(
+                        f"step '{step.step_id}' input_map['{target_key}'] must be a non-empty string",
+                        code="INVALID_INPUT_MAP_REF",
+                    )
+                dep_id = ref.split(".", 1)[0]
+                if dep_id not in dep_set:
+                    raise ChainValidationError(
+                        f"step '{step.step_id}' input_map['{target_key}'] references undeclared dependency '{dep_id}'",
+                        code="UNDECLARED_INPUT_DEPENDENCY",
+                    )
+    return by_id
+
+
+def topological_sort_steps(steps: Sequence[ChainStepSpec]) -> list[ChainStepSpec]:
+    """Validate DAG invariants and return steps in deterministic Kahn + min-heap order."""
+    by_id = _validate_step_declarations(steps)
+    in_degree: dict[str, int] = {}
+    dependents: dict[str, list[str]] = {sid: [] for sid in by_id}
+
+    for step in steps:
+        unique_deps = set(step.depends_on)
+        in_degree[step.step_id] = len(unique_deps)
+        for dep_id in unique_deps:
+            dependents[dep_id].append(step.step_id)
+
+    heap: list[str] = [sid for sid, deg in in_degree.items() if deg == 0]
+    heapq.heapify(heap)
+
+    ordered: list[ChainStepSpec] = []
+    while heap:
+        current = heapq.heappop(heap)
+        ordered.append(by_id[current])
+        for nxt in dependents[current]:
+            in_degree[nxt] -= 1
+            if in_degree[nxt] == 0:
+                heapq.heappush(heap, nxt)
+
+    if len(ordered) != len(by_id):
+        remaining = sorted(set(by_id) - {s.step_id for s in ordered})
+        raise ChainValidationError(
+            f"cycle detected in chain DAG involving steps: {', '.join(remaining)}",
+            code="CYCLE_DETECTED",
+        )
+    return ordered
+
+
+def _resolve_dot_path(ref: str, step_outputs: Mapping[str, Any]) -> Any:
+    parts = ref.split(".")
+    dep_id = parts[0]
+    if dep_id not in step_outputs:
+        raise KeyError(f"dependency output not found for '{dep_id}'")
+    current = step_outputs[dep_id]
+    for segment in parts[1:]:
+        if isinstance(current, Mapping) and segment in current:
+            current = current[segment]
+        else:
+            raise KeyError(f"cannot resolve '{segment}' in reference '{ref}'")
+    return copy.deepcopy(current)
+
+
+def _build_step_input(
+    step: ChainStepSpec,
+    step_outputs: Mapping[str, Any],
+    initial_inputs: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    merged: dict[str, Any] = {}
+    if initial_inputs:
+        merged.update(copy.deepcopy(dict(initial_inputs)))
+    if step.static_inputs:
+        merged.update(copy.deepcopy(dict(step.static_inputs)))
+    if step.input_map:
+        for target_key, ref in sorted(step.input_map.items()):
+            merged[target_key] = _resolve_dot_path(ref, step_outputs)
+    return merged
+
+
+def _detect_error_output(output: Any) -> tuple[bool, str]:
+    if not isinstance(output, Mapping):
+        return False, ""
+    if output.get("ok") is False:
+        reason = output.get("error") or output.get("message") or "step returned ok=False"
+        return True, str(reason)
+    if output.get("status") == "error":
+        reason = output.get("error") or output.get("message") or "step returned status='error'"
+        return True, str(reason)
+    return False, ""
+
+
+def _validate_step_guards(
+    step: ChainStepSpec,
+    composer: SmartScriptComposer | None,
+) -> None:
+    if step.opaque_leaf_meta is not None:
+        if composer is not None:
+            composer.validate_chain_step(
+                {"kind": "opaque_s0_leaf", **step.opaque_leaf_meta},
+                source_text=step.safety_source,
+            )
+            return
+        validate_opaque_s0_leaf(step.opaque_leaf_meta)
+    if composer is not None and step.safety_source:
+        composer.validate_chain_step(
+            {"step_id": step.step_id, "static_inputs": step.static_inputs},
+            source_text=step.safety_source,
+        )
+
+
+def _execute_lifo_rollbacks(
+    completed: Sequence[tuple[ChainStepSpec, dict[str, Any], Any]],
+) -> list[RollbackReceipt]:
+    receipts: list[RollbackReceipt] = []
+    for step, step_input, step_output in reversed(completed):
+        if step.on_rollback is None:
+            continue
+        try:
+            step.on_rollback(copy.deepcopy(step_input), copy.deepcopy(step_output))
+        except Exception as exc:  # noqa: BLE001
+            receipts.append(
+                RollbackReceipt(
+                    step_id=step.step_id,
+                    status="rollback_error",
+                    timestamp_utc=_utc_now_iso(),
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+            )
+        else:
+            receipts.append(
+                RollbackReceipt(
+                    step_id=step.step_id,
+                    status="rolled_back",
+                    timestamp_utc=_utc_now_iso(),
+                )
+            )
+    return receipts
+
+
+def run_pack_chain(
+    steps: Sequence[ChainStepSpec],
+    *,
+    chain_id: str = "chain",
+    initial_inputs: Mapping[str, Any] | None = None,
+    composer: SmartScriptComposer | None = None,
+    pin_store: ActiveDoPinStore | None = None,
+    stage_controller: StageController | None = None,
+) -> ChainExecutionReceipt:
+    """Execute a validated pack chain DAG with deterministic passing, rollback, and SHA-384 provenance."""
+    ordered = topological_sort_steps(steps)
+    execution_order = [s.step_id for s in ordered]
+
+    for step in ordered:
+        _validate_step_guards(step, composer)
+
+    pin_snapshot = pin_store.snapshot_pin() if pin_store is not None else None
+    stage_snapshot = stage_controller.snapshot_state() if stage_controller is not None else None
+
+    started_utc = _utc_now_iso()
+    step_outputs: dict[str, Any] = {}
+    step_provenances: dict[str, str] = {}
+    step_receipts: list[StepExecutionReceipt] = []
+    completed: list[tuple[ChainStepSpec, dict[str, Any], Any]] = []
+    prev_prov = ""
+    failed_step_id: str | None = None
+    failure_error: str | None = None
+
+    for step in ordered:
+        step_started = _utc_now_iso()
+        dep_provs = {dep_id: step_provenances[dep_id] for dep_id in sorted(set(step.depends_on))}
+        try:
+            step_input = _build_step_input(step, step_outputs, initial_inputs)
+            input_sha = _sha384_canonical(_normalize_for_json(step_input))
+        except Exception as exc:  # noqa: BLE001
+            err_msg = f"{type(exc).__name__}: {exc}"
+            input_sha = _sha384_canonical({"step_id": step.step_id, "input_error": err_msg})
+            out_payload = {"error": err_msg, "status": "error"}
+            out_sha = _sha384_canonical(out_payload)
+            prov = _compute_step_provenance(
+                step_id=step.step_id,
+                status="failed",
+                input_sha384=input_sha,
+                output_sha384=out_sha,
+                prev_provenance_sha384=prev_prov,
+                dep_provenance_sha384s=dep_provs,
+            )
+            step_receipts.append(
+                StepExecutionReceipt(
+                    step_id=step.step_id,
+                    status="failed",
+                    started_utc=step_started,
+                    completed_utc=_utc_now_iso(),
+                    input_sha384=input_sha,
+                    output_sha384=out_sha,
+                    prev_provenance_sha384=prev_prov,
+                    dep_provenance_sha384s=dep_provs,
+                    step_provenance_sha384=prov,
+                    error=err_msg,
+                    output_preview=out_payload,
+                )
+            )
+            failed_step_id = step.step_id
+            failure_error = err_msg
+            break
+
+        try:
+            output = step.runner(copy.deepcopy(step_input))
+        except Exception as exc:  # noqa: BLE001
+            err_msg = f"{type(exc).__name__}: {exc}"
+            out_payload = {"error": err_msg, "status": "error"}
+            out_sha = _sha384_canonical(out_payload)
+            prov = _compute_step_provenance(
+                step_id=step.step_id,
+                status="failed",
+                input_sha384=input_sha,
+                output_sha384=out_sha,
+                prev_provenance_sha384=prev_prov,
+                dep_provenance_sha384s=dep_provs,
+            )
+            step_receipts.append(
+                StepExecutionReceipt(
+                    step_id=step.step_id,
+                    status="failed",
+                    started_utc=step_started,
+                    completed_utc=_utc_now_iso(),
+                    input_sha384=input_sha,
+                    output_sha384=out_sha,
+                    prev_provenance_sha384=prev_prov,
+                    dep_provenance_sha384s=dep_provs,
+                    step_provenance_sha384=prov,
+                    error=err_msg,
+                    output_preview=out_payload,
+                )
+            )
+            failed_step_id = step.step_id
+            failure_error = err_msg
+            break
+
+        is_err, err_reason = _detect_error_output(output)
+        normalized_out = _normalize_for_json(output)
+        out_sha = _sha384_canonical(normalized_out)
+        status = "failed" if is_err else "succeeded"
+        prov = _compute_step_provenance(
+            step_id=step.step_id,
+            status=status,
+            input_sha384=input_sha,
+            output_sha384=out_sha,
+            prev_provenance_sha384=prev_prov,
+            dep_provenance_sha384s=dep_provs,
+        )
+        step_receipts.append(
+            StepExecutionReceipt(
+                step_id=step.step_id,
+                status=status,
+                started_utc=step_started,
+                completed_utc=_utc_now_iso(),
+                input_sha384=input_sha,
+                output_sha384=out_sha,
+                prev_provenance_sha384=prev_prov,
+                dep_provenance_sha384s=dep_provs,
+                step_provenance_sha384=prov,
+                error=err_reason if is_err else None,
+                output_preview=normalized_out,
+            )
+        )
+        if is_err:
+            failed_step_id = step.step_id
+            failure_error = err_reason
+            break
+
+        step_outputs[step.step_id] = output
+        step_provenances[step.step_id] = prov
+        prev_prov = prov
+        completed.append((step, step_input, output))
+
+    rollback_receipts: list[RollbackReceipt] = []
+    pin_rolled_back = False
+    stage_rolled_back = False
+    chain_status = "succeeded"
+
+    if failed_step_id is not None:
+        chain_status = "failed"
+        rollback_receipts = _execute_lifo_rollbacks(completed)
+        if pin_store is not None and pin_snapshot is not None:
+            pin_rolled_back = pin_store.restore_pin(pin_snapshot)
+        if stage_controller is not None and stage_snapshot is not None:
+            stage_rolled_back = stage_controller.restore_state(stage_snapshot)
+
+    chain_prov = _compute_chain_provenance(
+        chain_id=chain_id,
+        status=chain_status,
+        step_receipts=step_receipts,
+        rollback_receipts=rollback_receipts,
+        pin_rolled_back=pin_rolled_back,
+        stage_rolled_back=stage_rolled_back,
+    )
+    return ChainExecutionReceipt(
+        chain_id=chain_id,
+        status=chain_status,
+        execution_order=execution_order,
+        started_utc=started_utc,
+        completed_utc=_utc_now_iso(),
+        failed_step_id=failed_step_id,
+        error=failure_error,
+        step_receipts=step_receipts,
+        rollback_receipts=rollback_receipts,
+        pin_rolled_back=pin_rolled_back,
+        stage_rolled_back=stage_rolled_back,
+        chain_provenance_sha384=chain_prov,
+        step_outputs=step_outputs,
+    )
+
+
+class PackChainRunner:
+    """Reusable facade binding optional composer, pin store, and stage controller."""
+
+    def __init__(
+        self,
+        *,
+        composer: SmartScriptComposer | None = None,
+        pin_store: ActiveDoPinStore | None = None,
+        stage_controller: StageController | None = None,
+    ) -> None:
+        self.composer = composer
+        self.pin_store = pin_store
+        self.stage_controller = stage_controller
+
+    def run(
+        self,
+        steps: Sequence[ChainStepSpec],
+        *,
+        chain_id: str = "chain",
+        initial_inputs: Mapping[str, Any] | None = None,
+    ) -> ChainExecutionReceipt:
+        return run_pack_chain(
+            steps,
+            chain_id=chain_id,
+            initial_inputs=initial_inputs,
+            composer=self.composer,
+            pin_store=self.pin_store,
+            stage_controller=self.stage_controller,
+        )
+
+
+__all__ = [
+    "ChainExecutionReceipt",
+    "ChainStepError",
+    "ChainStepSpec",
+    "ChainValidationError",
+    "PackChainRunner",
+    "PackChainStep",
+    "RollbackReceipt",
+    "StepExecutionReceipt",
+    "run_pack_chain",
+    "topological_sort_steps",
+]

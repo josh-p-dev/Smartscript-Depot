@@ -334,6 +334,19 @@ class SmartScriptComposer:
             raise SecurityPromotionDeniedError("SECURITY_PROMOTION_DENIED", reasons=reasons)
         return {"ok": True, "fenced_source": fenced}
 
+    def validate_chain_step(
+        self,
+        step: Mapping[str, Any],
+        *,
+        source_text: str = "",
+    ) -> dict[str, Any]:
+        """Validate a chain step against security guards and opaque S0 leaf typing."""
+        payload_text = json.dumps(dict(step), sort_keys=True, default=str)
+        security = self.guard_security(payload_text=payload_text, source_text=source_text)
+        if step.get("kind") == "opaque_s0_leaf":
+            validate_opaque_s0_leaf(step)
+        return {"ok": True, "fenced_source": security["fenced_source"]}
+
     def compose(
         self,
         intent: str,
