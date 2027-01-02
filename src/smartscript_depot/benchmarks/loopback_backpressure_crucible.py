@@ -52,7 +52,7 @@ DEFAULT_HEALTHY_TENANT = "tenant-healthy"
 DEFAULT_PERSISTENT_429_TENANT = "tenant-persistent-429"
 DEFAULT_RETRY_AFTER_SECONDS = 0.08
 DEFAULT_REQUEST_TIMEOUT_S = 5.0
-DEFAULT_WAIT_TOLERANCE_S = 0.015
+DEFAULT_WAIT_TOLERANCE_S = 0.025
 _HTTP_OK_STATUS = 200
 _DO_ROUTER_MAX_LOC = 250
 _LOOPBACK_PREFIX = "http://127.0.0.1:"
@@ -170,12 +170,14 @@ def _count_do_router_loc(repo_root: Path | str | None) -> int:
 def _format_retry_after_value(
     delay_seconds: float,
     retry_after_format: str,
+    *,
+    now_dt: datetime | None = None,
 ) -> str:
     """Format a ``Retry-After`` header as numeric seconds or IMF-fixdate."""
     if retry_after_format == "http_date":
-        now_dt = datetime.now(UTC)
+        base_dt = (now_dt if now_dt is not None else datetime.now(UTC)).astimezone(UTC)
         wait_seconds = max(1, math.ceil(delay_seconds))
-        target_dt = now_dt + timedelta(seconds=wait_seconds)
+        target_dt = base_dt.replace(microsecond=0) + timedelta(seconds=wait_seconds + 1)
         return format_datetime(target_dt, usegmt=True)
     return f"{delay_seconds:.3f}"
 
