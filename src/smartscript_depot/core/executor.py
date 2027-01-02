@@ -18,7 +18,25 @@ from smartscript_depot.core.verdicts import (
     ConstitutionalVerdictV1,
     SmartScriptRunReceipt,
 )
-from smartscript_depot.native.blood_bridge import BloodS0Accelerator
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily expose BloodS0Accelerator for callers and test monkeypatching."""
+    if name == "BloodS0Accelerator":
+        from smartscript_depot.native.blood_bridge import BloodS0Accelerator
+
+        globals()["BloodS0Accelerator"] = BloodS0Accelerator
+        return BloodS0Accelerator
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _default_blood_accelerator() -> Any:
+    accel_cls = globals().get("BloodS0Accelerator")
+    if accel_cls is None:
+        from smartscript_depot.native.blood_bridge import BloodS0Accelerator
+
+        accel_cls = BloodS0Accelerator
+    return accel_cls()
 
 
 def _try_create_default_router() -> Any:
@@ -125,18 +143,26 @@ class DagExecutor:
         self,
         registry: PackRegistry | None = None,
         router: Any = None,
-        blood_accelerator: BloodS0Accelerator | None = None,
+        blood_accelerator: Any = None,
         *,
         offline: bool = False,
         pqc_strict: bool = False,
     ) -> None:
         self.registry = registry if registry is not None else PackRegistry(pqc_strict=pqc_strict)
         self.router = router
-        self.blood_accelerator = (
-            blood_accelerator if blood_accelerator is not None else BloodS0Accelerator()
-        )
+        self._blood_accelerator: Any = blood_accelerator
         self.offline = bool(offline)
         self.pqc_strict = bool(pqc_strict)
+
+    @property
+    def blood_accelerator(self) -> Any:
+        if self._blood_accelerator is None:
+            self._blood_accelerator = _default_blood_accelerator()
+        return self._blood_accelerator
+
+    @blood_accelerator.setter
+    def blood_accelerator(self, value: Any) -> None:
+        self._blood_accelerator = value
 
     def _resolve_manifest(
         self,
