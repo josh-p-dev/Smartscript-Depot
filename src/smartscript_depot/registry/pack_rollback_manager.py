@@ -474,3 +474,64 @@ def execute_deterministic_rollback(
         reason="Deterministic rollback completed",
         executed_at=executed_at,
     )
+
+
+_STRAY_TEMP_PREFIXES = (".rollback-lock-", ".upgrade-lock-")
+
+
+def persist_rollback_snapshot(
+    snapshot: RollbackSnapshot,
+    snapshot_path: Path | str,
+) -> Path:
+    """Atomically persist *snapshot* as canonical JSON to *snapshot_path*."""
+    target = Path(snapshot_path)
+    _atomic_write_json(target, snapshot.to_dict())
+    return target
+
+
+def cleanup_stray_rollback_temp_files(directory: Path | str) -> tuple[str, ...]:
+    """Remove interrupted rollback/upgrade partial temp files in *directory*.
+
+    Scans strictly for files matching ``.rollback-lock-*.tmp`` or
+    ``.upgrade-lock-*.tmp``, unlinks them, and returns their sorted filenames.
+    """
+    target_dir = Path(directory)
+    if not target_dir.is_dir():
+        return ()
+
+    removed: list[str] = []
+    for entry in sorted(target_dir.iterdir(), key=lambda p: p.name):
+        if (
+            entry.is_file()
+            and entry.name.startswith(_STRAY_TEMP_PREFIXES)
+            and entry.name.endswith(".tmp")
+        ):
+            entry.unlink(missing_ok=True)
+            removed.append(entry.name)
+    return tuple(removed)
+
+
+def recover_interrupted_upgrade(
+    snapshot: RollbackSnapshot | Mapping[str, Any] | Path | str,
+    active_lockfile_path: Path | str,
+    blob_store: Path | str | Mapping[str, bytes | Path],
+    *,
+    cleanup_temp_files: bool = True,
+) -> RollbackReceipt:
+    """Verify snapshot + blobs, atomically restore lockfile, and clean stray temps.
+
+    Fails closed without mutating *active_lockfile_path* or removing stray
+    temporary files when snapshot integrity or pinned blob verification fails.
+    """
+    receipt = execute_deterministic_rollback(
+        snapshot,
+        active_lockfile_path,
+        blob_store,
+    )
+    if receipt.rolled_back and cleanup_temp_files:
+        cleanup_stray_rollback_temp_files(Path(active_lockfile_path).parent)
+        if isinstance(snapshot, (Path, str)):
+            snap_parent = Path(snapshot).parent
+            if snap_parent != Path(active_lockfile_path).parent:
+                cleanup_stray_rollback_temp_files(snap_parent)
+    return receipt
