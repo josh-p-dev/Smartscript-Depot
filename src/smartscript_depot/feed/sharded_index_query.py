@@ -17,6 +17,17 @@ from pathlib import Path
 from typing import Any
 
 from smartscript_depot.core.canonical import canonical_json_bytes, sha256_canonical
+from smartscript_depot.feed._index_fast_search import (
+    FAST_SEARCH_SCHEMA_VERSION,
+    FastSearchHit,
+    FastSearchReceipt,
+    InvertedPackSearchIndex,
+    compute_catalog_dir_mtime_ns,
+    compute_manifest_fingerprint,
+    search_catalog_dir_fast,
+    search_federated_packs_fast,
+    search_sharded_index_fast,
+)
 from smartscript_depot.feed.sharded_index_v2 import (
     _DIGEST_AND_SIG_FIELDS,
     DEPOT_INDEX_SHARD_V2_SCHEMA_VERSION,
@@ -31,13 +42,22 @@ from smartscript_depot.feed.sharded_index_v2 import (
 )
 
 __all__ = [
+    "FAST_SEARCH_SCHEMA_VERSION",
+    "FastSearchHit",
+    "FastSearchReceipt",
     "FederatedMirrorRegistry",
     "IncrementalReindexReceipt",
+    "InvertedPackSearchIndex",
     "MirrorAttemptReceipt",
     "MirrorResolutionReceipt",
     "OrgMirrorEndpoint",
     "ShardedIndexQueryEngine",
+    "compute_catalog_dir_mtime_ns",
+    "compute_manifest_fingerprint",
     "incremental_reindex_pack",
+    "search_catalog_dir_fast",
+    "search_federated_packs_fast",
+    "search_sharded_index_fast",
     "verify_sharded_manifest_sha384",
 ]
 
@@ -431,6 +451,8 @@ class ShardedIndexQueryEngine:
         self._pack_namespace: dict[str, str] = {}
         self._pack_tags: dict[str, frozenset[str]] = {}
         self._pack_uris: dict[str, frozenset[str]] = {}
+        self._fast_search_index: InvertedPackSearchIndex | None = None
+        self._catalog_dir: Path | None = None
 
         for ns, shard_obj in shard_manifests.items():
             if not isinstance(shard_obj, Mapping):
@@ -490,7 +512,9 @@ class ShardedIndexQueryEngine:
             shard_manifests[str(ns)] = shard_obj
 
         root_data["shard_manifests"] = shard_manifests
-        return cls(root_data)
+        engine = cls(root_data)
+        engine._catalog_dir = root_dir
+        return engine
 
     @classmethod
     def from_federated_mirrors(
@@ -715,6 +739,7 @@ class ShardedIndexQueryEngine:
             self._index_pack(target_ns, stored_entry)
 
         self._root_manifest = updated_root
+        self._fast_search_index = None
 
         return IncrementalReindexReceipt(
             affected_namespaces=tuple(sorted(affected_set)),
@@ -727,6 +752,63 @@ class ShardedIndexQueryEngine:
         )
 
 
+    def warm_search_index(self) -> InvertedPackSearchIndex:
+        """Build or refresh the warm inverted-token search index for this engine."""
+        digest = compute_manifest_fingerprint(self._root_manifest)
+        mtime_ns = (
+            compute_catalog_dir_mtime_ns(self._catalog_dir)
+            if self._catalog_dir is not None and self._catalog_dir.is_dir()
+            else None
+        )
+        if self._fast_search_index is not None and self._fast_search_index.is_fresh(
+            expected_digest=digest,
+            expected_mtime_ns=mtime_ns,
+        ):
+            return self._fast_search_index
+        rebuilt = InvertedPackSearchIndex.from_root_manifest(
+            self._root_manifest,
+            source_mtime_ns=mtime_ns,
+            scope="local",
+        )
+        self._fast_search_index = rebuilt
+        return rebuilt
+
+    def search_fast(
+        self,
+        query: str = "",
+        *,
+        namespace: str | None = None,
+        tag: str | None = None,
+        capability: str | None = None,
+        trust_tier: str | None = None,
+        limit: int | None = None,
+        use_fast_path: bool = True,
+        fallback_on_cold: bool = False,
+    ) -> FastSearchReceipt:
+        """Sub-50ms warm inverted-token pack search with freshness check and clean fallback."""
+        mtime_ns = (
+            compute_catalog_dir_mtime_ns(self._catalog_dir)
+            if self._catalog_dir is not None and self._catalog_dir.is_dir()
+            else None
+        )
+        receipt, updated_index = search_sharded_index_fast(
+            self._root_manifest,
+            query,
+            warm_index=self._fast_search_index,
+            namespace=namespace,
+            tag=tag,
+            capability=capability,
+            trust_tier=trust_tier,
+            limit=limit,
+            use_fast_path=use_fast_path,
+            fallback_on_cold=fallback_on_cold,
+            source_mtime_ns=mtime_ns,
+        )
+        if updated_index is not None:
+            self._fast_search_index = updated_index
+        return receipt
+
+
 class FederatedMirrorRegistry:
     """Priority-ordered multi-org mirror resolver with SHA-384 fail-closed verification."""
 
@@ -734,6 +816,7 @@ class FederatedMirrorRegistry:
         self._mirrors: tuple[OrgMirrorEndpoint, ...] = tuple(
             sorted(mirrors, key=lambda m: (m.priority, m.org_id, m.mirror_id))
         )
+        self._fast_search_index: InvertedPackSearchIndex | None = None
 
     def resolve(
         self,
@@ -841,3 +924,44 @@ class FederatedMirrorRegistry:
         if mirror.root_manifest is not None:
             return mirror.root_manifest, None
         return None, "mirror_missing_manifest"
+
+    def search_fast(
+        self,
+        query: str = "",
+        *,
+        namespace: str | None = None,
+        tag: str | None = None,
+        capability: str | None = None,
+        trust_tier: str | None = None,
+        limit: int | None = None,
+        use_fast_path: bool = True,
+        verify_sha384: bool = False,
+    ) -> FastSearchReceipt:
+        """Search packs across all available federated mirrors with deterministic ranking."""
+        sources: list[tuple[str, str, Mapping[str, Any]]] = []
+        for mirror in self._mirrors:
+            if not mirror.available:
+                continue
+            manifest, fetch_err = self._load_mirror_manifest(mirror)
+            if fetch_err is not None or manifest is None:
+                continue
+            if verify_sha384:
+                ok, _sha, _err = verify_sharded_manifest_sha384(manifest)
+                if not ok:
+                    continue
+            sources.append((mirror.org_id, mirror.mirror_id, manifest))
+
+        receipt, updated_index = search_federated_packs_fast(
+            sources,
+            query,
+            warm_index=self._fast_search_index,
+            namespace=namespace,
+            tag=tag,
+            capability=capability,
+            trust_tier=trust_tier,
+            limit=limit,
+            use_fast_path=use_fast_path,
+        )
+        if updated_index is not None:
+            self._fast_search_index = updated_index
+        return receipt
